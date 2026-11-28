@@ -25,6 +25,12 @@ using System.Text;
 public static class NativeFlutterInputUi {
     [StructLayout(LayoutKind.Sequential)]
     public struct Rect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GuiThreadInfo {
+        public uint Size, Flags;
+        public IntPtr Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+        public Rect CaretRect;
+    }
     private delegate bool EnumWindowsCallback(IntPtr window, IntPtr parameter);
     private delegate bool EnumChildWindowsCallback(IntPtr window, IntPtr parameter);
     public struct SessionTabState {
@@ -46,6 +52,26 @@ public static class NativeFlutterInputUi {
     private static extern int GetClassName(IntPtr window, StringBuilder className, int maxCount);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetWindowTextW")]
     private static extern int GetWindowText(IntPtr window, StringBuilder text, int maxCount);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+    private static extern IntPtr GetWindowLongPtr(IntPtr window, int index);
+    public sealed class WindowDescription {
+        public long Window, Parent, Root;
+        public uint ProcessId, ThreadId;
+        public string ClassName, Style;
+        public bool Exists;
+    }
+    public static WindowDescription DescribeWindow(IntPtr window) {
+        var result = new WindowDescription { Window = window.ToInt64(), Exists = IsWindow(window) };
+        if (!result.Exists) return result;
+        result.ThreadId = GetWindowThreadProcessId(window, out result.ProcessId);
+        result.Parent = GetParent(window).ToInt64();
+        result.Root = GetAncestor(window, 2).ToInt64();
+        result.Style = unchecked((uint)GetWindowLongPtr(window, -16).ToInt64()).ToString("X8");
+        var className = new StringBuilder(128);
+        GetClassName(window, className, className.Capacity);
+        result.ClassName = className.ToString();
+        return result;
+    }
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr OpenProcess(uint access, bool inheritHandle, uint processId);
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -68,13 +94,102 @@ public static class NativeFlutterInputUi {
     [DllImport("user32.dll")]
     public static extern bool GetWindowRect(IntPtr window, out Rect rect);
     [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(IntPtr window, IntPtr after,
+        int x, int y, int width, int height, uint flags);
+    public static void ProbeFullscreenDisplayChange(IntPtr window) {
+        Rect monitor = MonitorBounds(window);
+        // Resize only the test application's window. No physical display
+        // settings or global messages are changed by this simulated event.
+        if (!SetWindowPos(window, IntPtr.Zero, monitor.Left + 60, monitor.Top + 60,
+            640, 480, 0x0004 | 0x0010 | 0x0200))
+            throw new InvalidOperationException("Cannot prepare fullscreen topology probe.");
+        SendMessageW(window, 0x007E, (IntPtr)32,
+            (IntPtr)((monitor.Right - monitor.Left) | ((monitor.Bottom - monitor.Top) << 16)));
+    }
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern IntPtr SendDpiMessage(IntPtr window, uint message, IntPtr wparam, ref Rect suggested);
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr window);
+    public static void ProbeFullscreenDpiSuggestion(IntPtr window) {
+        Rect monitor = MonitorBounds(window);
+        var suggested = new Rect { Left = monitor.Left + 80, Top = monitor.Top + 80,
+            Right = monitor.Left + 720, Bottom = monitor.Top + 560 };
+        uint dpi = GetDpiForWindow(window);
+        // Exercise the runner's message handler using the current DPI. This
+        // neither changes Windows scaling nor broadcasts to other windows.
+        SendDpiMessage(window, 0x02E0, (IntPtr)(dpi | (dpi << 16)), ref suggested);
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo { public uint Size; public Rect Monitor, Work; public uint Flags; }
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr window, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool GetMonitorInfoW(IntPtr monitor, ref MonitorInfo info);
+    public static Rect MonitorBounds(IntPtr window) {
+        var info = new MonitorInfo { Size = (uint)Marshal.SizeOf(typeof(MonitorInfo)) };
+        if (!GetMonitorInfoW(MonitorFromWindow(window, 2), ref info))
+            throw new InvalidOperationException("Cannot read the window monitor bounds.");
+        return info.Monitor;
+    }
+    public static Rect ProbeNormalDisplayWorkArea(IntPtr window, bool workAreaMessage) {
+        var info = new MonitorInfo { Size = (uint)Marshal.SizeOf(typeof(MonitorInfo)) };
+        if (!GetMonitorInfoW(MonitorFromWindow(window, 2), ref info))
+            throw new InvalidOperationException("Cannot read the display work area.");
+        // Leave plenty of visible content but move the title bar off the work
+        // area. The old content-overlap check incorrectly accepts this window.
+        if (!SetWindowPos(window, IntPtr.Zero, info.Work.Left + 20, info.Work.Top - 100,
+            640, 480, 0x0004 | 0x0010 | 0x0200))
+            throw new InvalidOperationException("Cannot prepare the work-area probe.");
+        if (workAreaMessage) SendMessageW(window, 0x001A, (IntPtr)0x002F, IntPtr.Zero);
+        else SendMessageW(window, 0x007E, (IntPtr)32,
+            (IntPtr)((info.Monitor.Right - info.Monitor.Left) | ((info.Monitor.Bottom - info.Monitor.Top) << 16)));
+        return info.Work;
+    }
+    [DllImport("user32.dll")]
+    public static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")]
+    public static extern bool IsZoomed(IntPtr window);
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Placement {
+        public uint Length, Flags, ShowCommand;
+        public Point MinPosition, MaxPosition;
+        public Rect Normal;
+    }
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowPlacement(IntPtr window, ref Placement placement);
+    public static Placement ReadPlacement(IntPtr window) {
+        var placement = new Placement { Length = (uint)Marshal.SizeOf(typeof(Placement)) };
+        if (!GetWindowPlacement(window, ref placement))
+            throw new InvalidOperationException("Cannot read window placement.");
+        return placement;
+    }
+    [DllImport("oleacc.dll")]
+    private static extern int AccessibleObjectFromWindow(IntPtr window, uint objectId,
+        ref Guid interfaceId, [MarshalAs(UnmanagedType.Interface)] out object accessible);
+    public static void RequestFlutterAccessibility(IntPtr view) {
+        var iid = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+        object accessible;
+        AccessibleObjectFromWindow(view, 0xFFFFFFFC, ref iid, out accessible);
+        if (accessible != null && Marshal.IsComObject(accessible)) Marshal.ReleaseComObject(accessible);
+    }
+    [DllImport("user32.dll")]
     public static extern IntPtr SendMessageW(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
     [DllImport("user32.dll")]
     public static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmFlush();
     [DllImport("user32.dll")]
     public static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    private static extern bool GetGUIThreadInfo(uint threadId, ref GuiThreadInfo info);
+    public static IntPtr FocusedWindow(IntPtr window) {
+        uint processId;
+        var threadId = GetWindowThreadProcessId(window, out processId);
+        var info = new GuiThreadInfo { Size = (uint)Marshal.SizeOf(typeof(GuiThreadInfo)) };
+        return threadId != 0 && GetGUIThreadInfo(threadId, ref info) ? info.Focus : IntPtr.Zero;
+    }
     [DllImport("user32.dll")]
     public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")]
@@ -283,6 +398,75 @@ public static class NativeFlutterInputUi {
 }
 '@
 
+Add-Type -AssemblyName Accessibility
+Add-Type -ReferencedAssemblies ([Accessibility.IAccessible].Assembly.Location) @'
+using System;
+using System.Runtime.InteropServices;
+using Accessibility;
+public static class NativeFlutterMsaa {
+    public static string LastNames = "";
+    [DllImport("oleacc.dll")]
+    private static extern int AccessibleObjectFromWindow(IntPtr window, uint id,
+        ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IAccessible accessible);
+    [DllImport("oleacc.dll")]
+    private static extern int AccessibleChildren(IAccessible parent, int start, int count,
+        [Out, MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 2)] object[] children, out int obtained);
+    public sealed class Button {
+        public string Name;
+        public int X, Y;
+        internal IAccessible Accessible;
+        internal object Child;
+        public void Invoke() { Accessible.accDoDefaultAction(Child); }
+    }
+    private static Button Match(IAccessible accessible, object child, bool exit) {
+        string name = accessible.get_accName(child) ?? "";
+        if (LastNames.Length < 12000 && name.Length != 0) LastNames += " | " + name;
+        string normalized = name.Replace("\n", " ").Trim();
+        bool matches = exit ? normalized.StartsWith("\u9000\u51fa\u5168\u5c4f") || normalized.StartsWith("Exit fullscreen")
+                            : normalized.StartsWith("\u5168\u5c4f") || normalized.StartsWith("Fullscreen");
+        if (!matches) return null;
+        int state = Convert.ToInt32(accessible.get_accState(child));
+        if ((state & (0x8000 | 0x10000)) != 0) return null;
+        int x, y, width, height;
+        accessible.accLocation(out x, out y, out width, out height, child);
+        if (width <= 0 || height <= 0) return null;
+        return new Button { Name = name, X = x + width / 2, Y = y + height / 2,
+            Accessible = accessible, Child = child };
+    }
+    private static Button Walk(IAccessible accessible, bool exit, int depth, ref int remaining) {
+        if (depth > 40 || --remaining < 0) return null;
+        if (LastNames.Length < 12000) LastNames += " [depth=" + depth + ",children=" + accessible.accChildCount + "]";
+        var own = Match(accessible, 0, exit);
+        if (own != null) return own;
+        int count = Math.Min(accessible.accChildCount, remaining);
+        if (count <= 0) return null;
+        var children = new object[count];
+        int obtained;
+        if (AccessibleChildren(accessible, 0, count, children, out obtained) < 0) return null;
+        for (int i = 0; i < obtained; ++i) {
+            var nested = children[i] as IAccessible;
+            if (nested == null && children[i] != null) {
+                try { nested = accessible.get_accChild(children[i]) as IAccessible; }
+                catch (COMException) { }
+            }
+            var found = nested != null ? Walk(nested, exit, depth + 1, ref remaining)
+                                       : Match(accessible, children[i], exit);
+            if (found != null) return found;
+        }
+        return null;
+    }
+    public static Button Find(IntPtr view, bool exit) {
+        LastNames = "";
+        var iid = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+        IAccessible root;
+        int status = AccessibleObjectFromWindow(view, 0xFFFFFFFC, ref iid, out root);
+        if (status < 0) Marshal.ThrowExceptionForHR(status);
+        int remaining = 4096;
+        return root == null ? null : Walk(root, exit, 0, ref remaining);
+    }
+}
+'@
+
 function Capture-Window([IntPtr]$Window, [string]$Path) {
     $rect = New-Object NativeFlutterInputUi+Rect
     if (-not [NativeFlutterInputUi]::GetWindowRect($Window, [ref]$rect)) {
@@ -299,6 +483,16 @@ function Capture-Window([IntPtr]$Window, [string]$Path) {
         $graphics.ReleaseHdc($dc)
     }
     try {
+        if ([NativeFlutterInputUi]::GetForegroundWindow() -eq $Window) {
+            # PrintWindow can omit Flutter's GPU surface even while the native
+            # header is captured. Preserve it for comparison and use presented
+            # pixels for assertions on our foreground test window.
+            $printPath = [IO.Path]::ChangeExtension($Path, 'print-window.png')
+            $bitmap.Save($printPath, [Drawing.Imaging.ImageFormat]::Png)
+            [void][NativeFlutterInputUi]::DwmFlush()
+            $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0,
+                [Drawing.Size]::new($rect.Right - $rect.Left, $rect.Bottom - $rect.Top))
+        }
         $bitmap.Save($Path, [Drawing.Imaging.ImageFormat]::Png)
     } finally {
         $graphics.Dispose()
@@ -375,6 +569,240 @@ function Get-SessionRenderTarget([int]$Index) {
     }
 }
 
+function Find-FullscreenButton([IntPtr]$Window, [IntPtr]$View, [bool]$Exit) {
+    [NativeFlutterInputUi]::RequestFlutterAccessibility($View)
+    $rootWindow = [NativeFlutterInputUi]::GetAncestor($Window, 2)
+    $isTab = $rootWindow -ne $Window
+    $refreshToolbarAt = [DateTime]::UtcNow
+    $pattern = if ($Exit) { '(?i)^(\u9000\u51fa\u5168\u5c4f|exit full\s?screen)(\s|$)' }
+        else { '(?i)^(\u5168\u5c4f|full\s?screen)(\s|$)' }
+    $deadline = [DateTime]::UtcNow.AddSeconds(8)
+    do {
+        # Enabling semantics is asynchronous. Keep this test view's toolbar
+        # hovered while Flutter publishes the newly requested tree.
+        $viewBounds = Get-WindowBounds $View
+        $hoverX = [int](($viewBounds.Right - $viewBounds.Left) / 2)
+        if ($isTab -and [DateTime]::UtcNow -ge $refreshToolbarAt) {
+            Show-Toolbar $rootWindow $View ($viewBounds.Right - $viewBounds.Left) $ArtifactDirectory
+            $refreshToolbarAt = [DateTime]::UtcNow.AddSeconds(1)
+        }
+        [void][NativeFlutterInputUi]::SetCursorPos($viewBounds.Left + $hoverX, $viewBounds.Top + 30)
+        [void][NativeFlutterInputUi]::SendMessageW($View, 0x0200, [IntPtr]::Zero,
+            [IntPtr]([int64]$hoverX -bor ([int64]20 -shl 16)))
+        $msaa = [NativeFlutterMsaa]::Find($View, $Exit)
+        if ($null -ne $msaa) {
+            return [pscustomobject]@{ Element = $null; Msaa = $msaa; Name = $msaa.Name }
+        }
+        $root = [Windows.Automation.AutomationElement]::FromHandle($Window)
+        $elements = $root.FindAll([Windows.Automation.TreeScope]::Descendants,
+            [Windows.Automation.Condition]::TrueCondition)
+        foreach ($element in $elements) {
+            if ([string]$element.Current.Name -notmatch $pattern) { continue }
+            if ($element.Current.IsOffscreen) { continue }
+            $point = $element.GetClickablePoint()
+            $rect = New-Object NativeFlutterInputUi+Rect
+            [void][NativeFlutterInputUi]::GetWindowRect($View, [ref]$rect)
+            return [pscustomobject]@{ Element = $element; Name = $element.Current.Name
+                ClientX = [int]($point.X - $rect.Left); ClientY = [int]($point.Y - $rect.Top) }
+        }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    $names = @($elements | ForEach-Object { [string]$_.Current.Name } |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join ' | '
+    Capture-Window ([NativeFlutterInputUi]::GetAncestor($Window, 2)) `
+        (Join-Path $ArtifactDirectory 'fullscreen-button-failure.png')
+    throw "Fullscreen button state exit=$Exit did not appear in window $Window; names=$names; MSAA=$([NativeFlutterMsaa]::LastNames)."
+}
+
+function Get-WindowBounds([IntPtr]$Window) {
+    $rect = New-Object NativeFlutterInputUi+Rect
+    if (-not [NativeFlutterInputUi]::GetWindowRect($Window, [ref]$rect)) {
+        throw "Could not read window bounds: $Window"
+    }
+    return $rect
+}
+
+function Test-SameBounds($Actual, $Expected) {
+    return [Math]::Abs($Actual.Left - $Expected.Left) -le 2 -and
+        [Math]::Abs($Actual.Top - $Expected.Top) -le 2 -and
+        [Math]::Abs($Actual.Right - $Expected.Right) -le 2 -and
+        [Math]::Abs($Actual.Bottom - $Expected.Bottom) -le 2
+}
+
+function Wait-FullscreenWindow([IntPtr]$Window, [bool]$Enabled, $Saved) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(8)
+    do {
+        $description = [NativeFlutterInputUi]::DescribeWindow($Window)
+        $style = [Convert]::ToUInt32($description.Style, 16)
+        $bounds = Get-WindowBounds $Window
+        if ($Enabled) {
+            $expected = [NativeFlutterInputUi]::MonitorBounds($Window)
+            if (($style -band 0x00CF0000) -eq 0 -and
+                ($style -band 0x40000000) -eq 0 -and
+                (Test-SameBounds $bounds $expected)) { return }
+        } elseif ($description.Style -eq $Saved.Style -and
+            (Test-SameBounds $bounds $Saved.Bounds)) { return }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    Capture-Window $Window (Join-Path $ArtifactDirectory 'fullscreen-failure.png')
+    throw "Fullscreen window state failed: enabled=$Enabled, hwnd=$Window, style=$($description.Style), bounds=$($bounds | ConvertTo-Json -Compress)."
+}
+
+function Test-TabHostFullscreen {
+    $target = Get-SessionRenderTarget 0
+    $hostWindow = ([NativeFlutterInputUi]::FindSessionTabs($ProcessId)).Host
+    if (-not [NativeFlutterInputUi]::BringToForeground($hostWindow)) {
+        throw 'Could not focus the host before fullscreen verification.'
+    }
+    $saved = [pscustomobject]@{ Style = ([NativeFlutterInputUi]::DescribeWindow($hostWindow)).Style
+        Bounds = (Get-WindowBounds $hostWindow) }
+    $childStyle = ([NativeFlutterInputUi]::DescribeWindow($target.Session)).Style
+    Show-Toolbar $hostWindow $target.View $target.Width $ArtifactDirectory
+    $button = Find-FullscreenButton $target.Session $target.View $false
+    Invoke-ToolbarKeyboardButton $button $target.View
+    Wait-FullscreenWindow $hostWindow $true $saved
+    if (([NativeFlutterInputUi]::DescribeWindow($target.Session)).Style -ne $childStyle) {
+        throw 'Fullscreen changed the embedded session child style.'
+    }
+    $result.fullscreen_targets_tab_host = $true
+    [NativeFlutterInputUi]::ProbeFullscreenDisplayChange($hostWindow)
+    Wait-FullscreenWindow $hostWindow $true $saved
+    $result.fullscreen_host_topology_recovered = $true
+    [NativeFlutterInputUi]::ProbeFullscreenDpiSuggestion($hostWindow)
+    Wait-FullscreenWindow $hostWindow $true $saved
+    $result.fullscreen_host_dpi_preserved = $true
+    Capture-Window $hostWindow (Join-Path $ArtifactDirectory 'fullscreen-tab-host.png')
+    $target = Get-SessionRenderTarget 1
+    Show-Toolbar $hostWindow $target.View $target.Width $ArtifactDirectory
+    $button = Find-FullscreenButton $target.Session $target.View $true
+    $result.fullscreen_state_shared_across_tabs = $true
+    Invoke-ToolbarKeyboardButton $button $target.View
+    Wait-FullscreenWindow $hostWindow $false $saved
+    $result.fullscreen_restores_host_bounds = $true
+    $target = Get-SessionRenderTarget 0
+    Show-Toolbar $hostWindow $target.View $target.Width $ArtifactDirectory
+    $null = Find-FullscreenButton $target.Session $target.View $false
+}
+
+function Test-DisplayFullscreen([IntPtr]$Window) {
+    if (-not [NativeFlutterInputUi]::BringToForeground($Window)) {
+        throw 'Could not focus the independent display before fullscreen verification.'
+    }
+    $hostWindow = ([NativeFlutterInputUi]::FindSessionTabs($ProcessId)).Host
+    $hostBounds = Get-WindowBounds $hostWindow
+    $hostStyle = ([NativeFlutterInputUi]::DescribeWindow($hostWindow)).Style
+    $saved = [pscustomobject]@{ Style = ([NativeFlutterInputUi]::DescribeWindow($Window)).Style
+        Bounds = (Get-WindowBounds $Window) }
+    $view = [IntPtr]([NativeFlutterInputUi]::FindFlutterViewWindow($Window))
+    $button = Find-FullscreenButton $Window $view $false
+    Invoke-ToolbarKeyboardButton $button $view
+    Wait-FullscreenWindow $Window $true $saved
+    [NativeFlutterInputUi]::ProbeFullscreenDisplayChange($Window)
+    Wait-FullscreenWindow $Window $true $saved
+    $result.fullscreen_display_topology_recovered = $true
+    [NativeFlutterInputUi]::ProbeFullscreenDpiSuggestion($Window)
+    Wait-FullscreenWindow $Window $true $saved
+    $result.fullscreen_display_dpi_preserved = $true
+    if (([NativeFlutterInputUi]::DescribeWindow($hostWindow)).Style -ne $hostStyle -or
+        -not (Test-SameBounds (Get-WindowBounds $hostWindow) $hostBounds)) {
+        throw 'Independent display fullscreen changed the tab host.'
+    }
+    $button = Find-FullscreenButton $Window $view $true
+    Invoke-ToolbarKeyboardButton $button $view
+    Wait-FullscreenWindow $Window $false $saved
+    $result.fullscreen_display_isolation = $true
+}
+
+function Test-DisplayWorkAreaRecovery([IntPtr]$Window, [bool]$WorkAreaMessage) {
+    $hostWindow = ([NativeFlutterInputUi]::FindSessionTabs($ProcessId)).Host
+    $hostBounds = Get-WindowBounds $hostWindow
+    $work = [NativeFlutterInputUi]::ProbeNormalDisplayWorkArea($Window, $WorkAreaMessage)
+    $deadline = [DateTime]::UtcNow.AddSeconds(8)
+    do {
+        $bounds = Get-WindowBounds $Window
+        if ($bounds.Top -ge $work.Top -and $bounds.Left -ge $work.Left -and
+            $bounds.Right -le $work.Right -and $bounds.Bottom -le $work.Bottom -and
+            $bounds.Right - $bounds.Left -eq 640 -and $bounds.Bottom - $bounds.Top -eq 480) {
+            if (-not (Test-SameBounds (Get-WindowBounds $hostWindow) $hostBounds)) {
+                throw 'Normal display recovery changed the tab host placement.'
+            }
+            if ($WorkAreaMessage) { $result.normal_display_workarea_notification_recovered = $true }
+            else { $result.normal_display_workarea_recovered = $true }
+            return
+        }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    Capture-Window $Window (Join-Path $ArtifactDirectory 'display-workarea-failure.png')
+    throw "Display title bar did not recover into its work area: bounds=$($bounds | ConvertTo-Json -Compress)."
+}
+
+function Test-DisplayPlacementState([IntPtr]$Window) {
+    function Trace-Placement([string]$Phase) {
+        Write-Output "Display placement $Phase : placement=$([NativeFlutterInputUi]::ReadPlacement($Window) | ConvertTo-Json -Compress), bounds=$((Get-WindowBounds $Window) | ConvertTo-Json -Compress)."
+    }
+    function Wait-PlacementState([string]$Expected) {
+        $deadline = [DateTime]::UtcNow.AddSeconds(3)
+        do {
+            $iconic = [NativeFlutterInputUi]::IsIconic($Window)
+            $zoomed = [NativeFlutterInputUi]::IsZoomed($Window)
+            if (($Expected -eq 'minimized' -and $iconic) -or
+                ($Expected -eq 'maximized' -and -not $iconic -and $zoomed) -or
+                ($Expected -eq 'restored' -and -not $iconic) -or
+                ($Expected -eq 'normal' -and -not $iconic -and -not $zoomed)) { return }
+            Start-Sleep -Milliseconds 50
+        } while ([DateTime]::UtcNow -lt $deadline)
+        throw "Display did not reach $Expected state (minimized=$iconic, maximized=$zoomed)."
+    }
+    $original = Get-WindowBounds $Window
+    Trace-Placement 'original'
+    [void][NativeFlutterInputUi]::ShowWindow($Window, 3)
+    Wait-PlacementState 'maximized'
+    Trace-Placement 'maximized'
+    $maximized = Get-WindowBounds $Window
+    [void][NativeFlutterInputUi]::SendMessageW($Window, 0x001A, [IntPtr]0x002F, [IntPtr]::Zero)
+    if (-not [NativeFlutterInputUi]::IsZoomed($Window) -or
+        -not (Test-SameBounds (Get-WindowBounds $Window) $maximized)) {
+        throw 'Work-area notification altered maximized display placement.'
+    }
+    [void][NativeFlutterInputUi]::ShowWindow($Window, 6)
+    Wait-PlacementState 'minimized'
+    Trace-Placement 'minimized'
+    [void][NativeFlutterInputUi]::SendMessageW($Window, 0x001A, [IntPtr]0x002F, [IntPtr]::Zero)
+    if (-not [NativeFlutterInputUi]::IsIconic($Window)) {
+        throw 'Work-area notification restored a minimized display.'
+    }
+    [void][NativeFlutterInputUi]::ShowWindow($Window, 9)
+    Wait-PlacementState 'restored'
+    Trace-Placement 'restored'
+    if ([NativeFlutterInputUi]::IsZoomed($Window)) {
+        [void][NativeFlutterInputUi]::ShowWindow($Window, 9)
+    }
+    Wait-PlacementState 'normal'
+    Trace-Placement 'normal'
+    $actual = Get-WindowBounds $Window
+    # Require both normal state and settled bounds; do not move/resize the
+    # window to make this restoration assertion pass.
+    $firstNormalBounds = $actual
+    $deadline = [DateTime]::UtcNow.AddSeconds(3)
+    $settled = 0
+    do {
+        $actual = Get-WindowBounds $Window
+        if (-not [NativeFlutterInputUi]::IsIconic($Window) -and
+            -not [NativeFlutterInputUi]::IsZoomed($Window) -and
+            (Test-SameBounds $actual $original)) { $settled++ }
+        else { $settled = 0 }
+        if ($settled -ge 2) { break }
+        Start-Sleep -Milliseconds 50
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if ($settled -lt 2) {
+        throw "Normal display placement was lost after work-area notifications: expected=$($original | ConvertTo-Json -Compress), initial=$($firstNormalBounds | ConvertTo-Json -Compress), actual=$($actual | ConvertTo-Json -Compress)."
+    }
+    if (-not (Test-SameBounds $firstNormalBounds $original)) {
+        Write-Output "Normal display bounds settled after state flags: initial=$($firstNormalBounds | ConvertTo-Json -Compress), final=$($actual | ConvertTo-Json -Compress)."
+    }
+    $result.normal_display_window_state_preserved = $true
+}
+
 function Open-SecondaryDisplayWindow(
     [int]$TabIndex,
     [int]$ExpectedWindowCount,
@@ -399,8 +827,22 @@ function Open-SecondaryDisplayWindow(
 
     # The Flutter PopupMenu is rendered inside FLUTTERVIEW and does not expose
     # menu items through UI Automation; click the final display action directly.
-    Send-PhysicalClick ($viewRect.Left + [int][Math]::Round($target.Width * 0.15)) `
-        ($viewRect.Top + [int][Math]::Round($target.Height * 0.64))
+    $openDisplayX = $viewRect.Left + [int][Math]::Round($target.Width * 0.15)
+    $openDisplayY = $viewRect.Top + [int][Math]::Round($target.Height * 0.64)
+    [ordered]@{
+        view = $target.View.ToInt64()
+        view_bounds = [ordered]@{
+            left = $viewRect.Left; top = $viewRect.Top
+            right = $viewRect.Right; bottom = $viewRect.Bottom
+        }
+        client_width = $target.Width
+        client_height = $target.Height
+        selection_point = [ordered]@{ x = $openDisplayX; y = $openDisplayY }
+    } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath `
+        (Join-Path $ArtifactDirectory 'flutter-display-menu-selection-point.json') -Encoding UTF8
+    Send-PhysicalClick $openDisplayX $openDisplayY
+    Start-Sleep -Milliseconds 350
+    Capture-Window $captureHandle (Join-Path $ArtifactDirectory 'flutter-display-menu-after-action.png')
 
     $deadline = [DateTime]::UtcNow.AddSeconds(20)
     do {
@@ -945,6 +1387,10 @@ function Show-Toolbar(
 }
 
 function Invoke-ToolbarKeyboardButton([object]$Button, [IntPtr]$ViewWindow) {
+    if ($null -ne $Button.PSObject.Properties['Msaa']) {
+        $Button.Msaa.Invoke()
+        return
+    }
     $pattern = $null
     if ($null -ne $Button.Element -and $Button.Element.TryGetCurrentPattern(
             [Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
@@ -1058,6 +1504,7 @@ $controlEnabled = $false
 $result = [ordered]@{
     control_on_clicked = $false
     control_on_verified = $false
+    header_navigation_input_isolation_verified = $false
     control_off_clicked = $false
     control_off_verified = $false
     remote_a_up_before_physical_cleanup = $false
@@ -1114,6 +1561,17 @@ $result = [ordered]@{
     display_b_survived_parent_disconnect = $false
     sibling_tab_survived_parent_disconnect = $false
     display_window_lifecycle_verified = $false
+    fullscreen_targets_tab_host = $false
+    fullscreen_state_shared_across_tabs = $false
+    fullscreen_restores_host_bounds = $false
+    fullscreen_display_isolation = $false
+    fullscreen_host_topology_recovered = $false
+    fullscreen_display_topology_recovered = $false
+    fullscreen_host_dpi_preserved = $false
+    fullscreen_display_dpi_preserved = $false
+    normal_display_workarea_recovered = $false
+    normal_display_workarea_notification_recovered = $false
+    normal_display_window_state_preserved = $false
     shortcut_preference_loaded = $false
     control_enabled_by_shortcut_verified = $false
     stats_shortcut_with_capture_verified = $false
@@ -1137,11 +1595,16 @@ try {
             @([NativeFlutterInputUi]::FindSessionWindows($state.Host)).Count -ne 2) {
             throw 'Display-window lifecycle verification requires exactly two live session tabs.'
         }
+        Test-TabHostFullscreen
         $displayA = Open-SecondaryDisplayWindow 0 1 'flutter-display-menu-a.png'
         $result.display_a_window_handle = $displayA.ToInt64()
         $state = Select-SessionTabIndex 1
         $displayB = Open-SecondaryDisplayWindow 1 2 'flutter-display-menu-b.png'
         $result.display_b_window_handle = $displayB.ToInt64()
+        Test-DisplayFullscreen $displayB
+        Test-DisplayWorkAreaRecovery $displayB $false
+        Test-DisplayWorkAreaRecovery $displayB $true
+        Test-DisplayPlacementState $displayB
 
         [void](Select-SessionTabIndex 0)
         Assert-OnlyDisplayVisible $displayA $displayB
@@ -1405,7 +1868,9 @@ try {
 
     Capture-Window $captureHandle (Join-Path $ArtifactDirectory 'flutter-input-before.png')
     Show-Toolbar $captureHandle $viewHandle $width $ArtifactDirectory
-    $keyboardButton = Find-ToolbarKeyboardButton $captureHandle $viewHandle $ArtifactDirectory
+    # UIA initialization can overlap a transient blank composited frame after
+    # expansion. Use the existing bounded wait before choosing a click target.
+    $keyboardButton = Wait-ToolbarRemoteControlState $viewHandle $false
     if ($keyboardButton.RemoteControlEnabled) {
         throw "Remote input control was already enabled before acceptance: '$($keyboardButton.Name)'."
     }
@@ -1420,6 +1885,25 @@ try {
     $result.control_on_indicator = $controlOnButton.Name
     $controlOnScreenshot = Join-Path $ArtifactDirectory 'flutter-input-control-on.png'
     Capture-Window $captureHandle $controlOnScreenshot
+
+    if ($MultiSessionTabs) {
+        & (Join-Path $PSScriptRoot 'native-flutter-header-input.ps1') `
+            -ProcessId $ProcessId -TabHost $tabState.Host -Tabs $tabState.Tabs `
+            -ViewWindow $viewHandle -ArtifactDirectory $ArtifactDirectory -TracePath $TracePath
+        $result.header_navigation_input_isolation_verified = $true
+        if ($env:CHAST_NATIVE_SPECIAL_KEYS -eq '1') {
+            & (Join-Path $PSScriptRoot 'native-flutter-special-keys.ps1') `
+                -SessionWindow $captureHandle -ViewWindow $viewHandle -Width $width `
+                -ArtifactDirectory $ArtifactDirectory -TracePath $TracePath
+            $result.special_keys_verified = $true
+        }
+        if ($env:CHAST_NATIVE_SEND_TEXT -eq '1') {
+            & (Join-Path $PSScriptRoot 'native-flutter-send-text.ps1') `
+                -SessionWindow $captureHandle -ViewWindow $viewHandle -Width $width `
+                -ArtifactDirectory $ArtifactDirectory -TracePath $TracePath
+            $result.send_text_verified = $true
+        }
+    }
 
     if (-not $MultiSessionTabs) {
         [void][NativeFlutterInputUi]::SetCursorPos($screen.X, $screen.Y)

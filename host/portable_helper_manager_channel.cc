@@ -8,6 +8,9 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <new>
+#include <process.h>
+#include <utility>
 #include <vector>
 
 namespace chast::host {
@@ -43,6 +46,40 @@ bool valid_request(uint64_t request_id, uint32_t timeout_ms,
                    std::string* error) {
   if (request_id == 0 || timeout_ms == 0)
     return fail(error, "portable helper manager request is uncorrelated or untimed");
+  return true;
+}
+
+bool send_manager_capture_frame_result(PortableHelperPipe& pipe,
+                                       uint64_t request_id, bool captured,
+                                       uint32_t timeout_ms,
+                                       std::string* error) {
+  if (error != nullptr) error->clear();
+  if (!valid_request(request_id, timeout_ms, error)) return false;
+  PortableHelperMessage response;
+  response.type = PortableHelperMessageType::ManagerCaptureFrameResult;
+  response.request_id = request_id;
+  response.payload = {captured ? kManagerSuccess : kManagerFailure};
+  return pipe.Send(std::move(response), timeout_ms, error);
+}
+
+bool receive_manager_capture_frame_result(PortableHelperPipe& pipe,
+                                         uint64_t request_id,
+                                         uint32_t timeout_ms, bool* captured,
+                                         std::string* error) {
+  if (error != nullptr) error->clear();
+  if (captured != nullptr) *captured = false;
+  if (captured == nullptr)
+    return fail(error, "portable helper manager capture result output is invalid");
+  if (!valid_request(request_id, timeout_ms, error)) return false;
+  PortableHelperMessage response;
+  if (!pipe.Receive(&response, timeout_ms, error)) return false;
+  ByteVectorWiper payload_wiper(response.payload);
+  if (response.type != PortableHelperMessageType::ManagerCaptureFrameResult ||
+      response.request_id != request_id || response.payload.size() != 1 ||
+      (response.payload[0] != kManagerSuccess &&
+       response.payload[0] != kManagerFailure))
+    return fail(error, "portable helper manager capture result is stale or malformed");
+  *captured = response.payload[0] == kManagerSuccess;
   return true;
 }
 
@@ -130,17 +167,158 @@ bool stop_session_noexcept(const PortableHelperManagerStopSession& stop,
     if (detail != nullptr) *detail = "manager has no helper cleanup callback";
     return false;
   }
-  try {
-    return stop(detail);
-  } catch (const std::exception& failure) {
-    if (detail != nullptr) *detail = failure.what();
-  } catch (...) {
-    if (detail != nullptr) *detail = "helper manager cleanup raised an exception";
+  // The parent closes a failed/uncorrelated RPC channel, so it cannot safely
+  // replay Stop. Keep the cleanup owner here until bounded retries complete,
+  // including when the host has already disconnected. Stop is idempotent and
+  // closes the session gate on its first attempt; no desktop requests are
+  // dispatched during cleanup. Each callback retains its own bounded waits.
+  constexpr unsigned kCleanupAttempts = 3;
+  for (unsigned attempt = 0; attempt < kCleanupAttempts; ++attempt) {
+    if (detail != nullptr) detail->clear();
+    try {
+      if (stop(detail)) {
+        if (detail != nullptr) detail->clear();
+        return true;
+      }
+    } catch (const std::exception& failure) {
+      if (detail != nullptr) *detail = failure.what();
+    } catch (...) {
+      if (detail != nullptr) *detail = "helper manager cleanup raised an exception";
+    }
+    if (attempt + 1 < kCleanupAttempts) Sleep(100);
   }
+  if (detail != nullptr && detail->empty())
+    *detail = "helper manager cleanup remains pending after bounded retries";
   return false;
 }
 
 }  // namespace
+
+namespace detail {
+namespace {
+
+struct ManagerProcessExitWatch final {
+  HANDLE process = nullptr;
+  DWORD process_id = 0;
+  PortableHelperManagerProcessNotice notice;
+};
+
+unsigned __stdcall watch_manager_process_exit(void* raw_context) noexcept {
+  std::unique_ptr<ManagerProcessExitWatch> context(
+      static_cast<ManagerProcessExitWatch*>(raw_context));
+  const DWORD waited = WaitForSingleObject(context->process, INFINITE);
+  DWORD exit_code = ERROR_GEN_FAILURE;
+  const bool exit_code_read = waited == WAIT_OBJECT_0 &&
+      GetExitCodeProcess(context->process, &exit_code) != FALSE;
+  CloseHandle(context->process);
+  context->process = nullptr;
+
+  if (context->notice) {
+    try {
+      std::string message;
+      if (waited == WAIT_OBJECT_0 && exit_code_read) {
+        message = "manager process exit observed (pid=" +
+            std::to_string(context->process_id) + ", exit_code=" +
+            std::to_string(exit_code) +
+            "); service recovery will inspect any remaining instance record";
+      } else {
+        message = "manager process exit monitor failed (pid=" +
+            std::to_string(context->process_id) + ", error=" +
+            std::to_string(waited == WAIT_FAILED ? GetLastError() :
+                                                   ERROR_GEN_FAILURE) + ")";
+      }
+      context->notice(message);
+    } catch (...) {
+      // Diagnostics must not change process or cleanup ownership.
+    }
+  }
+  return 0;
+}
+
+}  // namespace
+
+bool monitor_portable_helper_manager_process_until_exit(
+    HANDLE process, DWORD process_id,
+    const PortableHelperManagerProcessNotice& notice, std::string* error) {
+  if (error != nullptr) error->clear();
+  if (process == nullptr || process == INVALID_HANDLE_VALUE || process_id == 0 ||
+      GetProcessId(process) != process_id)
+    return fail(error, "manager process monitor scope is invalid");
+
+  ManagerProcessExitWatch* context = nullptr;
+  try {
+    context = new (std::nothrow) ManagerProcessExitWatch{
+        process, process_id, notice};
+  } catch (...) {
+    return fail(error, "cannot copy manager process exit observer");
+  }
+  if (context == nullptr)
+    return fail(error, "cannot allocate manager process exit monitor");
+  const uintptr_t thread = _beginthreadex(
+      nullptr, 0, watch_manager_process_exit, context, 0, nullptr);
+  if (thread == 0) {
+    delete context;
+    return fail(error, "cannot start manager process exit monitor");
+  }
+  CloseHandle(reinterpret_cast<HANDLE>(thread));
+  return true;
+}
+
+bool supervise_aborted_portable_helper_manager(
+    HANDLE* process, bool grant_was_sent, uint32_t timeout_ms,
+    const PortableHelperManagerProcessNotice& notice,
+    std::string* diagnostic, std::string* error) {
+  if (error != nullptr) error->clear();
+  if (diagnostic != nullptr) diagnostic->clear();
+  if (process == nullptr)
+    return fail(error, "missing aborted manager process handle output");
+  if (*process == nullptr) return true;
+  if (*process == INVALID_HANDLE_VALUE || timeout_ms == 0)
+    return fail(error, "aborted manager process scope or timeout is invalid");
+
+  const DWORD bounded_wait = timeout_ms < 5000u
+      ? static_cast<DWORD>(timeout_ms) : DWORD{5000};
+  DWORD waited = WaitForSingleObject(*process, bounded_wait);
+  bool termination_requested = false;
+  if (waited == WAIT_TIMEOUT && !grant_was_sent) {
+    termination_requested = true;
+    (void)TerminateProcess(*process, ERROR_CANCELLED);
+    waited = WaitForSingleObject(*process, 5000);
+  }
+  if (waited == WAIT_OBJECT_0) {
+    CloseHandle(*process);
+    *process = nullptr;
+    return true;
+  }
+
+  const DWORD process_id = GetProcessId(*process);
+  std::string pending_notice =
+      "startup-aborted manager remains alive after the bounded wait (pid=" +
+      std::to_string(process_id) + ", grant_sent=" +
+      (grant_was_sent ? "true" : "false") + ", termination_requested=" +
+      (termination_requested ? "true" : "false") +
+      "); manager cleanup continues in the child and service recovery will inspect any remaining record after exit";
+  if (diagnostic != nullptr) *diagnostic = pending_notice;
+  if (notice) {
+    try {
+      notice(pending_notice);
+    } catch (...) {
+    }
+  }
+
+  std::string monitor_error;
+  if (monitor_portable_helper_manager_process_until_exit(
+          *process, process_id, notice, &monitor_error)) {
+    *process = nullptr;
+    return true;
+  }
+  append_error(&pending_notice, "exit monitor unavailable: ", monitor_error);
+  if (diagnostic != nullptr) *diagnostic = pending_notice;
+  if (error != nullptr) *error = monitor_error;
+  return false;
+}
+
+}  // namespace detail
 
 bool send_portable_helper_manager_start(
     PortableHelperPipe& pipe, const PortableHelperGrant& grant,
@@ -420,18 +598,24 @@ bool run_portable_helper_manager_control_channel(
       } catch (...) {
         capture_error = "manager capture callback raised an exception";
       }
-      std::string reply_error;
-      const bool replied = captured && send_portable_helper_captured_frame(
-          pipe, grant, request.request_id, frame, startup_timeout_ms,
-          &reply_error);
+      std::string result_error;
+      const bool result_sent = send_manager_capture_frame_result(
+          pipe, request.request_id, captured, startup_timeout_ms,
+          &result_error);
+      std::string frame_error;
+      const bool frame_sent = captured && result_sent &&
+          send_portable_helper_captured_frame(
+              pipe, grant, request.request_id, frame, startup_timeout_ms,
+              &frame_error);
       if (!frame.png.empty())
         SecureZeroMemory(frame.png.data(), frame.png.size());
-      if (!replied) {
+      if (!captured || !result_sent || !frame_sent) {
         if (error != nullptr)
-          *error = capture_error.empty()
+          *error = capture_error.empty() && captured
               ? "portable helper manager could not relay a captured frame"
               : capture_error;
-        append_error(error, "capture relay failed: ", reply_error);
+        append_error(error, "capture result reply failed: ", result_error);
+        append_error(error, "capture frame relay failed: ", frame_error);
         std::string cleanup_error;
         if (!stop_session_noexcept(stop_session, &cleanup_error))
           append_error(error, "cleanup pending: ", cleanup_error);
@@ -529,8 +713,21 @@ bool PortableHelperManagerRpc::CaptureFrame(
   PortableHelperMessage request;
   request.type = PortableHelperMessageType::ManagerCaptureFrameRequest;
   request.request_id = request_id;
+  bool captured = false;
   if (!pipe_.Send(std::move(request), timeout_ms, &rpc_error) ||
-      !receive_portable_helper_captured_frame(
+      !receive_manager_capture_frame_result(
+          pipe_, request_id, timeout_ms, &captured, &rpc_error) ||
+      !captured) {
+    const std::string failure = rpc_error.empty()
+        ? "elevated manager reported that desktop capture failed"
+        : rpc_error;
+    if (!frame->png.empty()) {
+      SecureZeroMemory(frame->png.data(), frame->png.size());
+      frame->png.clear();
+    }
+    return fail_closed(failure, error);
+  }
+  if (!receive_portable_helper_captured_frame(
           pipe_, grant_, request_id, frame, timeout_ms, &rpc_error)) {
     if (!frame->png.empty()) {
       SecureZeroMemory(frame->png.data(), frame->png.size());
@@ -599,7 +796,7 @@ bool PortableHelperElevatedManagerSession::Start(
     PortableHelperLocalApprovalReceipt&& approval, uint32_t timeout_ms,
     Revalidate revalidate,
     std::unique_ptr<PortableHelperElevatedManagerSession>* session,
-    std::string* error, Launcher launcher) {
+    std::string* error, Launcher launcher, ProcessNotice process_notice) {
   if (error != nullptr) error->clear();
   if (session == nullptr)
     return fail(error, "missing elevated-manager session output");
@@ -609,7 +806,7 @@ bool PortableHelperElevatedManagerSession::Start(
   auto created = std::unique_ptr<PortableHelperElevatedManagerSession>(
       new PortableHelperElevatedManagerSession());
   if (!created->start(std::move(approval), timeout_ms, std::move(revalidate),
-                      launcher, error))
+                      launcher, process_notice, error))
     return false;
   *session = std::move(created);
   return true;
@@ -617,8 +814,10 @@ bool PortableHelperElevatedManagerSession::Start(
 
 bool PortableHelperElevatedManagerSession::start(
     PortableHelperLocalApprovalReceipt&& approval, uint32_t timeout_ms,
-    Revalidate revalidate, const Launcher& launcher, std::string* error) {
+    Revalidate revalidate, const Launcher& launcher,
+    const ProcessNotice& process_notice, std::string* error) {
   revalidate_ = std::move(revalidate);
+  process_notice_ = process_notice;
   if (!authorization_.BeginGrant(std::move(approval), &grant_, error))
     return false;
   if (!connection_is_live(error)) {
@@ -684,13 +883,23 @@ bool PortableHelperElevatedManagerSession::start(
                                bool grant_was_sent) {
     if (pipe_) pipe_->Close();
     revoke_parent_gate();
+    std::string manager_supervision_notice;
+    std::string manager_supervision_error;
     if (manager_process_ != nullptr) {
-      const DWORD bounded_wait = timeout_ms < 5000u
-          ? static_cast<DWORD>(timeout_ms) : DWORD{5000};
-      const DWORD waited = WaitForSingleObject(manager_process_, bounded_wait);
-      if (waited == WAIT_TIMEOUT && !grant_was_sent) {
-        (void)TerminateProcess(manager_process_, ERROR_CANCELLED);
-        (void)WaitForSingleObject(manager_process_, 5000);
+      try {
+        if (!detail::supervise_aborted_portable_helper_manager(
+                &manager_process_, grant_was_sent, timeout_ms,
+                process_notice, &manager_supervision_notice,
+                &manager_supervision_error) && process_notice) {
+          try {
+            process_notice("manager process exit supervision failed: " +
+                           manager_supervision_error);
+          } catch (...) {
+          }
+        }
+      } catch (...) {
+        manager_supervision_error =
+            "manager process exit supervision raised an exception";
       }
     }
     rpc_.reset();
@@ -699,7 +908,12 @@ bool PortableHelperElevatedManagerSession::start(
       CloseHandle(manager_process_);
       manager_process_ = nullptr;
     }
-    if (error != nullptr) *error = reason;
+    if (error != nullptr) {
+      *error = reason;
+      append_error(error, "manager supervision: ", manager_supervision_notice);
+      append_error(error, "manager supervision failed: ",
+                   manager_supervision_error);
+    }
     return false;
   };
 
@@ -795,9 +1009,27 @@ PortableHelperElevatedManagerSession::~PortableHelperElevatedManagerSession() {
   rpc_.reset();
   pipe_.reset();
   if (manager_process_ != nullptr) {
-    (void)WaitForSingleObject(manager_process_, 5000);
-    CloseHandle(manager_process_);
-    manager_process_ = nullptr;
+    std::string diagnostic;
+    std::string supervision_error;
+    bool supervised = false;
+    try {
+      supervised = detail::supervise_aborted_portable_helper_manager(
+          &manager_process_, true, 5000, process_notice_, &diagnostic,
+          &supervision_error);
+    } catch (...) {
+      supervision_error = "manager process exit supervision raised an exception";
+    }
+    if (!supervised && manager_process_ != nullptr) {
+      if (process_notice_) {
+        try {
+          process_notice_("manager process handle could not be transferred to its exit monitor: " +
+                          supervision_error);
+        } catch (...) {
+        }
+      }
+      CloseHandle(manager_process_);
+      manager_process_ = nullptr;
+    }
   }
 }
 

@@ -1,5 +1,6 @@
 #include "viewer_bridge.h"
 #include "../runner/runner_lifecycle_trace.h"
+#include "../runner/window_fullscreen.h"
 
 #include <commctrl.h>
 #include <commdlg.h>
@@ -540,6 +541,20 @@ void ViewerBridge::SetTabActive(bool active) {
     }
 }
 
+void ViewerBridge::NotifyHeaderContentFocus(bool reverse) {
+    if (channel_ && !shutting_down_)
+        channel_->InvokeMethod("sessionHeaderContentFocus",
+            std::make_unique<flutter::EncodableValue>(reverse));
+}
+
+bool ViewerBridge::RemoteKeyboardOwnsFocus() const {
+    // A requested capture also covers the Dart fallback when the physical
+    // hook is unavailable. Local controls release this ownership on focus loss.
+    return tab_active_.load(std::memory_order_relaxed) &&
+        key_capture_.load(std::memory_order_relaxed) &&
+        active_view_has_focus(window_);
+}
+
 void ViewerBridge::EnsureIdentity() {
     if (identity_loaded_) {
         return;
@@ -569,6 +584,17 @@ void ViewerBridge::HandleMethodCall(
     const flutter::MethodCall<flutter::EncodableValue>& call,
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
     const std::string& method = call.method_name();
+    auto read_topology_revision = [&](std::optional<uint64_t>& revision) {
+        const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+        if (!args || args->find(flutter::EncodableValue("topologyRevision")) == args->end()) return true;
+        int64_t value = -1;
+        if (!map_int(*args, "topologyRevision", &value) || value < 0) {
+            result->Error("bad_args", "topologyRevision must be nonnegative");
+            return false;
+        }
+        revision = static_cast<uint64_t>(value);
+        return true;
+    };
 
     if (display_stream_) {
         const auto access = display_window_access(
@@ -585,6 +611,8 @@ void ViewerBridge::HandleMethodCall(
     }
 
     if (method == "openDisplayWindow") {
+        std::optional<uint64_t> topology;
+        if (!read_topology_revision(topology)) return;
         const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
         int64_t value = -1;
         std::string peer_id;
@@ -610,6 +638,7 @@ void ViewerBridge::HandleMethodCall(
                                             return s.stream.stream_id == value;
                                         });
         if (value < 0 || value > UINT32_MAX ||
+            (topology && *topology != status.display_topology_revision) ||
             status.state != ViewerState::kStreaming ||
             !status.multiple_displays || found == status.display_streams.end()) {
             result->Success(flutter::EncodableValue(false)); return;
@@ -670,6 +699,18 @@ void ViewerBridge::HandleMethodCall(
         return;
     }
 
+    if (method == "focusSessionHeader") {
+        const auto* reverse = std::get_if<bool>(call.arguments());
+        if (!reverse) {
+            result->Error("bad_args", "focusSessionHeader expects a direction flag");
+            return;
+        }
+        result->Success(flutter::EncodableValue(
+            tab_active_.load(std::memory_order_relaxed) &&
+            active_view_has_focus(window_) && focus_session_header &&
+            focus_session_header(*reverse)));
+        return;
+    }
     if (method == "openSessionWindow") {
         std::string request;
         std::string label;
@@ -921,6 +962,8 @@ void ViewerBridge::HandleMethodCall(
     }
 
     if (method == "captureDisplays") {
+        std::optional<uint64_t> topology;
+        if (!read_topology_revision(topology)) return;
         const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
         int64_t request_id = 0;
         chast::CaptureDisplaysRequest request;
@@ -941,7 +984,7 @@ void ViewerBridge::HandleMethodCall(
             result->Error("bad_args", "captureDisplays requires an ID and display index lists"); return;
         }
         request.request_id = static_cast<uint32_t>(request_id);
-        result->Success(flutter::EncodableValue(viewer_->CaptureDisplays(std::move(request))));
+        result->Success(flutter::EncodableValue(viewer_->CaptureDisplays(std::move(request), topology)));
         return;
     }
     if (method == "bindDisplayOutput") {
@@ -1141,7 +1184,7 @@ void ViewerBridge::HandleMethodCall(
         map[key("filesOnly")] = flutter::EncodableValue(status.files_only);
         map[key("controlOnly")] = flutter::EncodableValue(status.control_only);
         map[key("sessionMode")] = flutter::EncodableValue(status.session_mode);
-        map[key("fullscreen")] = flutter::EncodableValue(fullscreen_);
+        map[key("fullscreen")] = flutter::EncodableValue(chast::WindowIsFullscreen(window_));
         map[key("inputEnabled")] = flutter::EncodableValue(status.input_enabled);
         map[key("permissions")] =
             flutter::EncodableValue(static_cast<int64_t>(status.permissions));
@@ -1344,6 +1387,9 @@ void ViewerBridge::HandleMethodCall(
         map[key("microphoneError")] = flutter::EncodableValue(status.microphone_error);
         map[key("voiceAuthorized")] = flutter::EncodableValue(status.voice_authorized);
         map[key("voiceEnabled")] = flutter::EncodableValue(status.voice_enabled);
+        map[key("voicePlaybackEnabled")] = flutter::EncodableValue(status.voice_playback_enabled);
+        map[key("voiceDevice")] = flutter::EncodableValue(status.voice_device);
+        map[key("voiceDeviceName")] = flutter::EncodableValue(status.voice_device_name);
         map[key("voicePending")] = flutter::EncodableValue(status.voice_pending);
         map[key("voicePackets")] =
             flutter::EncodableValue(static_cast<int64_t>(status.voice_packets));
@@ -1537,6 +1583,20 @@ void ViewerBridge::HandleMethodCall(
         }
         map[key("displaySwitches")] =
             flutter::EncodableValue(static_cast<int64_t>(status.display_switches));
+        map[key("displayTopologyRevision")] = flutter::EncodableValue(static_cast<int64_t>(status.display_topology_revision));
+        map[key("displayModesTopologyRevision")] = flutter::EncodableValue(static_cast<int64_t>(status.display_modes_topology_revision));
+        map[key("displayModesRequestId")] = flutter::EncodableValue(static_cast<int64_t>(status.display_modes_request_id));
+        map[key("displayModeRequestId")] = flutter::EncodableValue(static_cast<int64_t>(status.display_mode_request_id));
+        map[key("displayModeIndex")] = flutter::EncodableValue(static_cast<int64_t>(status.display_mode_index));
+        map[key("displayModeCode")] = flutter::EncodableValue(static_cast<int64_t>(status.display_mode_code));
+        map[key("displayFollowRequestId")] = flutter::EncodableValue(static_cast<int64_t>(status.display_follow_request_id));
+        map[key("displayFollowRequestFlags")] = flutter::EncodableValue(static_cast<int>(status.display_follow_request_flags));
+        map[key("displayFollowRequestCode")] = flutter::EncodableValue(status.display_follow_request_code);
+        map[key("displayFollowRequestError")] = flutter::EncodableValue(status.display_follow_request_error);
+        map[key("displayFollowNotifications")] = flutter::EncodableValue(static_cast<int64_t>(status.display_follow_notifications));
+        map[key("displaySwitchRequestId")] = flutter::EncodableValue(static_cast<int64_t>(status.display_switch_request_id));
+        map[key("displaySwitchIndex")] = flutter::EncodableValue(static_cast<int32_t>(status.display_switch_index));
+        map[key("displaySwitchCode")] = flutter::EncodableValue(status.display_switch_code);
         map[key("displaySwitchFailures")] =
             flutter::EncodableValue(static_cast<int64_t>(status.display_switch_failures));
         map[key("displaySwitchError")] =
@@ -1548,6 +1608,18 @@ void ViewerBridge::HandleMethodCall(
         map[key("displayModeFailures")] =
             flutter::EncodableValue(static_cast<int64_t>(status.display_mode_failures));
         map[key("displayModeError")] = flutter::EncodableValue(status.display_mode_error);
+        map[key("displayRecoveryReceived")] = flutter::EncodableValue(status.display_recovery_received);
+        map[key("displayRecoveryPending")] = flutter::EncodableValue(static_cast<int64_t>(status.display_recovery.pending));
+        map[key("displayRecoveryError")] = flutter::EncodableValue(status.display_recovery.reason);
+        map[key("displayRecoveryRestored")] = flutter::EncodableValue(static_cast<int64_t>(status.display_recovery.restored));
+        map[key("displayRecoverySkipped")] = flutter::EncodableValue(static_cast<int64_t>(status.display_recovery.skipped));
+        map[key("displayTopologyPending")] = flutter::EncodableValue(static_cast<int64_t>(status.display_recovery.topology_pending));
+        map[key("displayTopologyRestored")] = flutter::EncodableValue(static_cast<int64_t>(status.display_recovery.topology_restored));
+        map[key("displayTopologySkipped")] = flutter::EncodableValue(static_cast<int64_t>(status.display_recovery.topology_skipped));
+        map[key("displayTopologyError")] = flutter::EncodableValue(status.display_recovery.topology_reason);
+        map[key("displayModesBusy")] = flutter::EncodableValue(status.display_recovery.modes_busy);
+        map[key("displayTopologyBusy")] = flutter::EncodableValue(status.display_recovery.topology_busy);
+        map[key("displayOccupancyKnown")] = flutter::EncodableValue(status.display_recovery.occupancy_known);
         map[key("displayModesDisplay")] =
             flutter::EncodableValue(static_cast<int32_t>(status.display_modes_display));
         map[key("displayModesCode")] =
@@ -1644,7 +1716,7 @@ void ViewerBridge::HandleMethodCall(
             return;
         }
         SetFullscreen(*enable);
-        result->Success(flutter::EncodableValue(fullscreen_));
+        result->Success(flutter::EncodableValue(chast::WindowIsFullscreen(window_)));
         return;
     }
 
@@ -1656,6 +1728,8 @@ void ViewerBridge::HandleMethodCall(
         if (!SetKeyboardMode(*mode)) {
             result->Error("keyboard_unavailable", "The local input method is not available"); return;
         }
+        TraceRunnerLifecycle("viewer-keyboard-mode", window_, 0,
+            local_keyboard_.load() ? 2 : legacy_keyboard_.load() ? 1 : 0);
         result->Success(); return;
     }
     if (method == "setKeyCapture") {
@@ -1761,17 +1835,27 @@ void ViewerBridge::HandleMethodCall(
     }
 
     if (method == "switchDisplay") {
-        const auto* display = std::get_if<int32_t>(call.arguments());
-        if (display == nullptr ||
-            (*display != chast::kDisplayAuto && *display != chast::kDisplayAll &&
-             (*display < 0 || *display >= chast::kMaxDisplayCount))) {
+        std::optional<uint64_t> topology;
+        if (!read_topology_revision(topology)) return;
+        int64_t display = -1, request_id = 0;
+        if (const auto* index = std::get_if<int32_t>(call.arguments())) {
+            display = *index;
+        } else if (const auto* args = std::get_if<flutter::EncodableMap>(call.arguments())) {
+            if (!map_int(*args, "display", &display) ||
+                !map_int(*args, "requestId", &request_id) || request_id < 0) {
+                result->Error("bad_args", "switchDisplay wants a display and a positive requestId");
+                return;
+            }
+        }
+        if (display != chast::kDisplayAuto && display != chast::kDisplayAll &&
+             (display < 0 || display >= chast::kMaxDisplayCount)) {
             result->Error("bad_args",
                           "switchDisplay wants an announced index, auto or the merged view");
             return;
         }
         const bool queued =
             viewer_ != nullptr &&
-            viewer_->SwitchDisplay(static_cast<uint16_t>(*display));
+            viewer_->SwitchDisplay(static_cast<uint16_t>(display), static_cast<uint64_t>(request_id), topology);
         result->Success(flutter::EncodableValue(queued));
         return;
     }
@@ -1785,8 +1869,13 @@ void ViewerBridge::HandleMethodCall(
             result->Error("bad_args", "setDisplayFollow wants cursor and window booleans");
             return;
         }
+        int64_t request_id = 0;
+        const auto request_it = args->find(flutter::EncodableValue("requestId"));
+        if (request_it != args->end() && (!map_int(*args, "requestId", &request_id) || request_id <= 0)) {
+            result->Error("bad_args", "requestId must be positive"); return;
+        }
         const bool queued =
-            viewer_ != nullptr && viewer_->SetDisplayFollow(cursor, window);
+            viewer_ != nullptr && viewer_->SetDisplayFollow(cursor, window, static_cast<uint64_t>(request_id));
         result->Success(flutter::EncodableValue(queued));
         return;
     }
@@ -1864,19 +1953,26 @@ void ViewerBridge::HandleMethodCall(
     }
 
     if (method == "requestDisplayModes") {
-        const auto* display = std::get_if<int32_t>(call.arguments());
-        if (display == nullptr || *display < 0 || *display >= chast::kMaxDisplayCount) {
-            result->Error("bad_args", "requestDisplayModes wants an announced display index");
-            return;
+        std::optional<uint64_t> topology;
+        if (!read_topology_revision(topology)) return;
+        int64_t display = -1, request_id = 0;
+        if (const auto* index = std::get_if<int32_t>(call.arguments())) display = *index;
+        else if (const auto* args = std::get_if<flutter::EncodableMap>(call.arguments())) {
+            if (!map_int(*args, "display", &display) || !map_int(*args, "requestId", &request_id) || request_id < 0) {
+                result->Error("bad_args", "requestDisplayModes wants display and positive requestId"); return;
+            }
         }
-        const bool queued =
-            viewer_ != nullptr &&
-            viewer_->RequestDisplayModes(static_cast<uint16_t>(*display));
-        result->Success(flutter::EncodableValue(queued));
+        if (display < 0 || display >= chast::kMaxDisplayCount) {
+            result->Error("bad_args", "requestDisplayModes wants an announced display index"); return;
+        }
+        result->Success(flutter::EncodableValue(viewer_ && viewer_->RequestDisplayModes(
+            static_cast<uint16_t>(display), static_cast<uint64_t>(request_id), topology)));
         return;
     }
 
     if (method == "setDisplayMode") {
+        std::optional<uint64_t> topology;
+        if (!read_topology_revision(topology)) return;
         const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
         if (args == nullptr) {
             result->Error("bad_args", "setDisplayMode wants an argument map");
@@ -1894,11 +1990,16 @@ void ViewerBridge::HandleMethodCall(
                           "setDisplayMode wants display, width, height and refresh in range");
             return;
         }
+        int64_t request_id = 0;
+        const auto request_it = args->find(flutter::EncodableValue("requestId"));
+        if (request_it != args->end() && (!map_int(*args, "requestId", &request_id) || request_id < 0)) {
+            result->Error("bad_args", "requestId must be positive"); return;
+        }
         const bool queued = viewer_ != nullptr &&
                             viewer_->SetDisplayMode(static_cast<uint16_t>(display),
                                                     static_cast<uint16_t>(width),
                                                     static_cast<uint16_t>(height),
-                                                    static_cast<uint16_t>(refresh));
+                                                    static_cast<uint16_t>(refresh), static_cast<uint64_t>(request_id), topology);
         result->Success(flutter::EncodableValue(queued));
         return;
     }
@@ -2457,13 +2558,18 @@ void ViewerBridge::HandleMethodCall(
         const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
         bool aec = false;
         bool noise_suppression = false;
-        if (args == nullptr || !map_bool(*args, "aec", &aec) ||
-            !map_bool(*args, "noiseSuppression", &noise_suppression)) {
-            result->Error("bad_args", "setAudioProcessing wants aec and noiseSuppression");
+        const bool has_aec = args && args->contains(key("aec"));
+        const bool has_noise = args && args->contains(key("noiseSuppression"));
+        if ((!has_aec && !has_noise) ||
+            (has_aec && !map_bool(*args, "aec", &aec)) ||
+            (has_noise && !map_bool(*args, "noiseSuppression", &noise_suppression))) {
+            result->Error("bad_args", "setAudioProcessing wants aec and/or noiseSuppression booleans");
             return;
         }
         const bool applied =
-            viewer_ != nullptr && viewer_->SetAudioProcessing(aec, noise_suppression);
+            viewer_ != nullptr && viewer_->SetAudioProcessing(
+                has_aec ? std::optional<bool>(aec) : std::nullopt,
+                has_noise ? std::optional<bool>(noise_suppression) : std::nullopt);
         result->Success(flutter::EncodableValue(applied));
         return;
     }
@@ -2592,7 +2698,9 @@ void ViewerBridge::HandleMethodCall(
             result->Error("bad_args", "sendText wants the composed text");
             return;
         }
-        const bool queued = viewer_ != nullptr && viewer_->SendText(*text);
+        const bool queued = !shutting_down_ && tab_active_.load() && session_ &&
+            session_->SendText(this, session_generation_.load(),
+                               display_stream_, window_, *text);
         result->Success(flutter::EncodableValue(queued));
         return;
     }
@@ -3885,36 +3993,7 @@ void ViewerBridge::ClearCursor() {
 }
 
 void ViewerBridge::SetFullscreen(bool enable) {
-    if (window_ == nullptr || fullscreen_ == enable) {
-        return;
-    }
-    if (enable) {
-        saved_placement_.length = sizeof(saved_placement_);
-        if (!GetWindowPlacement(window_, &saved_placement_)) {
-            return;
-        }
-        saved_style_ = GetWindowLongPtrW(window_, GWL_STYLE);
-        const HMONITOR monitor = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO info{};
-        info.cbSize = sizeof(info);
-        if (!GetMonitorInfoW(monitor, &info)) {
-            return;
-        }
-        SetWindowLongPtrW(window_, GWL_STYLE,
-                          (saved_style_ & ~WS_OVERLAPPEDWINDOW) | WS_POPUP | WS_VISIBLE);
-        SetWindowPos(window_, HWND_TOP, info.rcMonitor.left, info.rcMonitor.top,
-                     info.rcMonitor.right - info.rcMonitor.left,
-                     info.rcMonitor.bottom - info.rcMonitor.top,
-                     SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
-        fullscreen_ = true;
-    } else {
-        SetWindowLongPtrW(window_, GWL_STYLE, saved_style_);
-        SetWindowPlacement(window_, &saved_placement_);
-        SetWindowPos(window_, nullptr, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER |
-                         SWP_FRAMECHANGED);
-        fullscreen_ = false;
-    }
+    chast::SetWindowFullscreen(window_, enable);
 }
 
 }  // namespace chast_viewer

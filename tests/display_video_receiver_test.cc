@@ -348,12 +348,428 @@ void engine_transport() {
     check(a->created == a->destroyed && b->created == b->destroyed && old->created == old->destroyed &&
           a->wrong_thread == 0 && b->wrong_thread == 0, "native shutdown joins every decoder worker before returning");
 }
+void display_switch_replies() {
+    QuicServerConfig config;
+    config.bind_address = "127.0.0.1"; config.port = port();
+    config.authenticate = [](const ClientRequest&) {
+        ClientAuthResult result; result.action = ClientAuthAction::Allow;
+        result.permissions = 0; return result;
+    };
+    std::string error;
+    auto host = QuicSession::create_server(config, &error);
+    check(host != nullptr, "create switch-reply QUIC endpoint");
+    auto announce_host = [&] {
+        return std::async(std::launch::async, [&] {
+            if (!host->wait_for_client(5s).ok()) return false;
+            auto info = description(0, 0, 640).info;
+            info.displays = {{"left", 0, 0, 640, 480, 0, true}, {"right", 640, 0, 800, 480, 0, false}};
+            return host->announce(info).ok();
+        });
+    };
+    auto announce = announce_host();
+    Sink sink;
+    ViewerEngine viewer(&sink, nullptr, [](const DecoderConfig& c, std::string*) {
+        return std::make_unique<Decoder>(c, std::make_shared<State>());
+    });
+    check(viewer.Start("127.0.0.1", config.port, 0, host->server_fingerprint()) && announce.get() &&
+          until([&] { return viewer.Snapshot().state == ViewerState::kStreaming; }),
+          "view-only engine connects for switch reply test");
+    uint16_t index = 0;
+    uint64_t first_id = 0, latest_id = 0;
+    auto fence = [&] {
+        const auto before = viewer.Snapshot().display_mode_lists;
+        DisplayModeList list; list.display = 0;
+        check(host->send_display_modes(list).ok() && until([&] {
+            return viewer.Snapshot().display_mode_lists > before;
+        }), "ordered control barrier reaches the native snapshot");
+    };
+    check(host->send_display_switch_result(0, DisplaySwitchCode::Ok, {}, 0).ok() &&
+          host->send_display_switch_result(0, DisplaySwitchCode::Failed, "unsolicited", 2).ok(),
+          "follow and unknown replies arrive before any explicit choice");
+    fence();
+    check(viewer.Snapshot().display_switches == 0 && viewer.Snapshot().display_switch_failures == 0 &&
+          viewer.Snapshot().display_switch_request_id == 0, "unsolicited replies cannot become explicit completions");
+    check(viewer.SwitchDisplay(1, 101) && until([&] { return host->take_display_switch_request(index, &first_id); }) && index == 1 && first_id != 0,
+          "host holds first switch without replying");
+    check(viewer.SwitchDisplay(0, 102) && until([&] { return host->take_display_switch_request(index, &latest_id); }) && index == 0 && latest_id > first_id,
+          "newer switch reaches host before old reply");
+    check(host->send_display_switch_result(1, DisplaySwitchCode::Ok, {}, first_id).ok(), "release old switch reply");
+    fence();
+    const auto stale = viewer.Snapshot();
+    check(stale.display_switches == 0 && stale.display_switch_failures == 0,
+          "old reply cannot complete the newest native switch");
+    check(host->send_display_switch_result(0, DisplaySwitchCode::Ok, {}, latest_id).ok(), "accept newest switch");
+    fence();
+    check(viewer.Snapshot().display_switches == 1 && viewer.Snapshot().display_switch_request_id == 102 &&
+          viewer.Snapshot().display_switch_index == 0 && viewer.Snapshot().display_switch_code == 0,
+          "accepted switch returns caller tag and target across QUIC");
+
+    uint64_t middle_id = 0;
+    auto send = [&](uint16_t target, uint64_t caller, uint64_t& wire) {
+        check(viewer.SwitchDisplay(target, caller) && until([&] { return host->take_display_switch_request(index, &wire); }) && index == target,
+              "each fast selection gets its own wire id");
+    };
+    send(1, 201, first_id); send(0, 202, middle_id); send(1, 203, latest_id);
+    check(host->send_display_switch_result(1, DisplaySwitchCode::Ok, {}, first_id).ok() &&
+          host->send_display_switch_result(0, DisplaySwitchCode::Failed, "old failure", middle_id).ok(),
+          "return both stale answers after selecting the same output again");
+    fence();
+    check(viewer.Snapshot().display_switches == 1 && viewer.Snapshot().display_switch_failures == 0,
+          "repeated target cannot make an old success or failure current");
+    check(host->send_display_switch_result(1, DisplaySwitchCode::Busy, "latest refusal", latest_id).ok() &&
+          host->send_display_switch_result(0, DisplaySwitchCode::Ok, {}, 0).ok() &&
+          host->send_display_switch_result(1, DisplaySwitchCode::Ok, {}, first_id).ok(),
+          "follow and obsolete events arrive immediately after the latest reply");
+    fence();
+    auto completed = viewer.Snapshot();
+    check(completed.display_switch_failures == 1 && completed.display_switch_request_id == 203 &&
+          completed.display_switch_index == 1 && completed.display_switch_code == static_cast<int>(DisplaySwitchCode::Busy) &&
+          completed.display_switch_error == "latest refusal", "latest refusal survives transport coalescing");
+    check(host->send_display_switch_result(1, DisplaySwitchCode::Ok, {}, latest_id).ok(), "send duplicate conflicting reply");
+    fence();
+    check(viewer.Snapshot().display_switches == 1 && viewer.Snapshot().display_switch_failures == 1,
+          "duplicate request id cannot complete twice");
+    send(0, 204, latest_id);
+    check(host->send_display_switch_result(1, DisplaySwitchCode::Ok, {}, latest_id).ok() &&
+          host->send_display_switch_result(0, DisplaySwitchCode::Ok, {}, latest_id + 100).ok(),
+          "inject wrong target and unknown future id");
+    fence();
+    check(viewer.Snapshot().display_switch_request_id == 203, "unrelated replies cannot consume the result slot");
+    check(host->send_display_switch_result(0, DisplaySwitchCode::Ok, {}, latest_id).ok(), "return matching answer after unrelated events");
+    fence();
+    check(viewer.Snapshot().display_switch_request_id == 204 && viewer.Snapshot().display_switches == 2 &&
+          viewer.Snapshot().display_switch_error.empty(), "correct answer still completes after mismatches");
+    send(1, 205, latest_id);
+    viewer.Stop();
+    check(!viewer.SwitchDisplay(1, 206), "stopped viewer rejects a new display choice");
+    host.reset();
+    config.port = port();
+    host = QuicSession::create_server(config, &error);
+    check(host != nullptr, "create fresh endpoint after stopping with a pending switch");
+    announce = announce_host();
+    check(viewer.Start("127.0.0.1", config.port, 0, host->server_fingerprint()) && announce.get() &&
+          until([&] { return viewer.Snapshot().state == ViewerState::kStreaming; }),
+          "same engine reconnects with a fresh display request scope");
+    const auto fresh = viewer.Snapshot();
+    check(fresh.display_switches == 0 && fresh.display_switch_failures == 0 &&
+          fresh.display_switch_request_id == 0 && fresh.display_switch_error.empty(),
+          "reconnect clears old result and pending request state");
+    send(1, 101, first_id);
+    check(host->send_display_switch_result(1, DisplaySwitchCode::Ok, {}, first_id).ok(),
+          "accept a reused caller tag on the new connection");
+    fence();
+    check(viewer.Snapshot().display_switches == 1 && viewer.Snapshot().display_switch_request_id == 101 &&
+          viewer.Snapshot().display_switch_index == 1, "new connection completes its own switch exactly once");
+    viewer.Stop();
 }
-int main(int argc, char**) {
+void display_control_replies(const std::string& kind) {
+    QuicServerConfig config;
+    config.bind_address = "127.0.0.1"; config.port = port();
+    config.allow_input = true;
+    config.dry_run_input = true;
+    config.authenticate = [](const ClientRequest&) {
+        ClientAuthResult result; result.action = ClientAuthAction::Allow;
+        result.permissions = kPermissionInput; return result;
+    };
+    std::string error;
+    auto host = QuicSession::create_server(config, &error);
+    check(host != nullptr, "create display-control QUIC endpoint");
+    auto info = description(0, 0, 640).info;
+    info.input_enabled = true;
+    info.display_topology_revision = 7;
+    info.displays = {{"left", 0, 0, 640, 480, 0, true}, {"right", 640, 0, 1280, 480, 0, false}};
+    auto announce = std::async(std::launch::async, [&] {
+        return host->wait_for_client(5s).ok() && host->announce(info).ok();
+    });
+    Sink sink;
+    auto decoder_state = std::make_shared<State>();
+    ViewerEngine viewer(&sink, nullptr, [decoder_state](const DecoderConfig& c, std::string*) {
+        return std::make_unique<Decoder>(c, decoder_state);
+    });
+    struct Release { std::shared_ptr<State> state; ~Release() { state->release(); } } release{decoder_state};
+    check(viewer.Start("127.0.0.1", config.port, 0, host->server_fingerprint()) && announce.get() &&
+          until([&] { return viewer.Snapshot().state == ViewerState::kStreaming; }), "connect control-reply engine");
+    unsigned barrier = 0;
+    auto fence = [&] {
+        info.origin_y = ++barrier;
+        check(host->refresh_stream(info).ok() && until([&] {
+            return viewer.Snapshot().origin_y == static_cast<int>(barrier);
+        }), "ordered control marker reaches the engine");
+        // StreamInfo publishes its origin before the loop drains every control
+        // result. A frame sent only after that marker forces another receive/
+        // result-drain pass; the received counter is published after that pass.
+        const auto before_frame = viewer.Snapshot().received;
+        FrameHeader header; header.width = 640; header.height = 480;
+        header.keyframe = header.idr = true;
+        const uint8_t bytes[]{0x80, 0x02};
+        check(host->send_frame_nowait(header, bytes, sizeof(bytes)).ok() && until([&] {
+            return viewer.Snapshot().received > before_frame;
+        }), "frame publication proves preceding control replies were drained");
+    };
+    uint16_t display = 0, width = 0, height = 0, hz = 0;
+    uint8_t flags = 0;
+    uint64_t first = 0, middle = 0, latest = 0;
+    if (kind == "recovery") {
+        const std::string preserved = "external display changes were preserved; the original layout was not reapplied";
+        check(host->send_privacy_mode_state(false, PrivacyModeCode::Ok, preserved).ok() && until([&] {
+            return viewer.Snapshot().privacy_updates == 1;
+        }), "successful privacy release reaches native viewer");
+        check(viewer.Snapshot().privacy_error == preserved && !viewer.Snapshot().privacy_enabled,
+              "successful privacy release retains external-layout explanation");
+        DisplayControlState control;
+        control.code = DisplayControlCode::Ok; control.reason = preserved;
+        check(host->send_display_control_state(control).ok() && until([&] {
+            return viewer.Snapshot().display_control_updates > 0 && viewer.Snapshot().display_control.reason == preserved;
+        }), "successful management release retains external-layout explanation");
+        check(host->send_privacy_mode_state(false, PrivacyModeCode::Failed, "restore pending").ok() && until([&] {
+            return viewer.Snapshot().privacy_updates == 2;
+        }) && viewer.Snapshot().privacy_error == "restore pending", "failed privacy restore retains its error");
+        check(host->send_privacy_mode_state(false, PrivacyModeCode::Ok, {}).ok() && until([&] {
+            return viewer.Snapshot().privacy_updates == 3;
+        }) && viewer.Snapshot().privacy_error.empty(), "ordinary success clears an older explanation");
+        check(host->send_privacy_mode_state(false, PrivacyModeCode::Ok, preserved).ok() && until([&] {
+            return viewer.Snapshot().privacy_updates == 4;
+        }), "retain a final release explanation before reconnect");
+        DisplayRecoveryState state;
+        state.pending = 2; state.reason = "driver rejected restoration";
+        state.topology_pending = 1; state.topology_reason = "topology guardian is retrying";
+        state.modes_busy = true; state.occupancy_known = true;
+        check(!viewer.Snapshot().display_recovery_received, "new engine has no claimed host recovery state");
+        check(host->send_display_recovery_state(state).ok() && until([&] {
+            return viewer.Snapshot().display_recovery_received && viewer.Snapshot().display_recovery == state;
+        }), "pending host recovery reaches the native viewer without a mode request");
+        state.pending = 0; state.reason.clear(); state.restored = 1; state.skipped = 1;
+        state.topology_pending = 0; state.topology_reason.clear(); state.topology_restored = 2; state.topology_skipped = 3;
+        check(host->send_display_recovery_state(state).ok() && until([&] { return viewer.Snapshot().display_recovery == state; }),
+              "orphan occupancy remains visible after local pending queue clears");
+        state.modes_busy = false; state.occupancy_known = false;
+        check(host->send_display_recovery_state(state).ok() && until([&] { return viewer.Snapshot().display_recovery == state; }),
+              "unknown ownership is not replaced with an available state");
+        state.occupancy_known = true;
+        check(host->send_display_recovery_state(state).ok() && until([&] { return viewer.Snapshot().display_recovery == state; }),
+              "restored and externally skipped outcomes remain distinct");
+    } else if (kind == "topology") {
+        uint64_t topology = 0;
+        check(viewer.RequestDisplayModes(0, 101, 7) && until([&] {
+            return host->take_list_display_modes_request(display, &first, &topology);
+        }) && topology == 7, "mode query carries the UI topology revision");
+        DisplayModeList list; list.display = 0; list.request_id = first;
+        list.modes = {{640, 480, 60, true}};
+        check(host->send_display_modes(list).ok(), "populate initial mode cache"); fence();
+        check(viewer.Snapshot().display_modes.size() == 1 &&
+              viewer.Snapshot().display_modes_topology_revision == 7, "mode cache remembers its output generation");
+        const auto entered = decoder_state->entered.load();
+        { std::lock_guard lock(decoder_state->mutex); decoder_state->hold = true; }
+        FrameHeader held; held.width = 640; held.height = 480; held.keyframe = held.idr = true;
+        const uint8_t bytes[]{0x80, 0x02};
+        check(host->send_frame_nowait(held, bytes, sizeof(bytes)).ok() &&
+              until([&] { return decoder_state->entered > entered; }), "hold worker before queuing indexed controls");
+        check(viewer.RequestDisplayModes(0, 102, 7) && viewer.SetDisplayMode(0, 800, 600, 60, 201, 7) &&
+              viewer.SwitchDisplay(1, 301, 7) && viewer.CaptureDisplays({401, {}, {}, {1}}, 7),
+              "queue every indexed control against original output map");
+        info.display_topology_revision = 8;
+        std::swap(info.displays[0], info.displays[1]);
+        const auto probes = host->latency().replies;
+        check(host->refresh_stream(info).ok() && host->send_latency_probe().ok() &&
+              until([&] { return host->latency().replies > probes; }), "transport receives reordered topology before worker resumes");
+        decoder_state->release();
+        check(until([&] { return host->take_list_display_modes_request(display, &latest, &topology); }) &&
+              topology == 7, "queued list does not silently adopt transport's newer topology");
+        check(until([&] { return host->take_set_display_mode_request(display, width, height, hz, &first, &topology); }) &&
+              topology == 7, "queued mode retains original topology");
+        check(until([&] { return host->take_display_switch_request(display, &middle, &topology); }) &&
+              topology == 7, "queued switch retains original topology");
+        CaptureDisplaysRequest capture;
+        check(until([&] { return host->take_capture_displays_request(capture); }) &&
+              capture.topology_revision == 7, "queued subscription retains original topology");
+        fence();
+        check(viewer.Snapshot().display_topology_revision == 8 && viewer.Snapshot().display_modes.empty(),
+              "topology publication invalidates cached modes");
+        list.request_id = latest;
+        check(host->send_display_modes(list).ok(), "release old-generation mode result"); fence();
+        check(viewer.Snapshot().display_modes.empty(), "late old-generation query cannot refill the cache");
+        check(!viewer.RequestDisplayModes(0, 103, 7) && !viewer.SetDisplayMode(0, 800, 600, 60, 202, 7) &&
+              !viewer.SwitchDisplay(1, 302, 7) && !viewer.CaptureDisplays({402, {}, {}, {1}}, 7),
+              "stale UI generation is rejected at native admission");
+        check(viewer.RequestDisplayModes(0, 104, 8) && until([&] {
+            return host->take_list_display_modes_request(display, &latest, &topology);
+        }) && topology == 8, "fresh query uses the new generation");
+        list.request_id = latest;
+        check(host->send_display_modes(list).ok(), "complete fresh query"); fence();
+        check(viewer.Snapshot().display_modes_topology_revision == 8 &&
+              viewer.Snapshot().display_modes.size() == 1, "new generation can populate usable modes");
+    } else if (kind == "list") {
+        auto query = [&](uint16_t target, uint64_t caller, uint64_t& id) {
+            check(viewer.RequestDisplayModes(target, caller) && until([&] {
+                return host->take_list_display_modes_request(display, &id);
+            }) && display == target && id != 0, "tracked list query reaches host");
+        };
+        query(0, 101, first); query(1, 102, middle); query(0, 103, latest);
+        DisplayModeList list; list.display = 0; list.modes = {{640, 480, 60, true}};
+        list.request_id = first;
+        check(host->send_display_modes(list).ok(), "release old same-output mode list");
+        fence();
+        check(viewer.Snapshot().display_mode_lists == 0, "old list cannot replace the latest output query");
+        list.request_id = latest; list.display = 1;
+        check(host->send_display_modes(list).ok(), "send list for wrong target");
+        list.display = 0; list.request_id = latest + 10;
+        check(host->send_display_modes(list).ok(), "send list for unknown request");
+        fence();
+        check(viewer.Snapshot().display_mode_lists == 0, "mismatched list does not consume the current query");
+        list.request_id = latest;
+        check(host->send_display_modes(list).ok(), "send matching mode list"); fence();
+        auto status = viewer.Snapshot();
+        check(status.display_modes_request_id == 103 && status.display_mode_lists == 1 &&
+              status.display_modes.size() == 1 && status.display_modes[0].width == 640,
+              "current list returns caller id and usable modes");
+        list.code = DisplayModeCode::Failed; list.reason = "duplicate refusal";
+        check(host->send_display_modes(list).ok(), "send duplicate list refusal"); fence();
+        check(viewer.Snapshot().display_mode_lists == 1, "same query cannot complete twice");
+        query(1, 104, latest); list.display = 1; list.request_id = latest;
+        check(host->send_display_modes(list).ok(), "refuse current list"); fence();
+        status = viewer.Snapshot();
+        check(status.display_modes_request_id == 104 && status.display_mode_lists == 2 &&
+              status.display_modes.empty() && status.display_modes_code != 0, "current refusal clears stale selectable modes");
+    } else if (kind == "mode") {
+        auto change = [&](uint16_t w, uint64_t caller, uint64_t& id) {
+            check(viewer.SetDisplayMode(0, w, 600, 60, caller) && until([&] {
+                return host->take_set_display_mode_request(display, width, height, hz, &id);
+            }) && width == w && id != 0, "tracked mode change reaches host");
+        };
+        change(800, 201, first); change(1024, 202, middle); change(800, 203, latest);
+        check(host->send_display_mode_result(0, 800, 600, 60, DisplayModeCode::Failed, "old refusal", first).ok(), "release old mode result");
+        fence();
+        check(viewer.Snapshot().display_mode_failures == 0, "old mode refusal cannot complete the newest request");
+        check(host->send_display_mode_result(0, 1024, 600, 60, DisplayModeCode::Ok, {}, latest).ok() &&
+              host->send_display_mode_result(0, 800, 600, 60, DisplayModeCode::Ok, {}, latest + 10).ok(), "send mismatched mode replies");
+        fence();
+        check(viewer.Snapshot().display_mode_changes == 0, "mismatches cannot consume the mode result");
+        check(host->send_display_mode_result(0, 800, 600, 60, DisplayModeCode::Ok, {}, latest).ok(), "complete matching mode change"); fence();
+        auto status = viewer.Snapshot();
+        check(status.display_mode_changes == 1 && status.display_mode_request_id == 203 &&
+              status.display_mode_index == 0 && status.display_mode_code == 0, "successful mode returns caller tag");
+        check(host->send_display_mode_result(0, 800, 600, 60, DisplayModeCode::Failed, "duplicate", latest).ok(), "send conflicting duplicate mode reply"); fence();
+        check(viewer.Snapshot().display_mode_failures == 0, "duplicate mode failure cannot replace success");
+        change(1024, 204, latest);
+        check(host->send_display_mode_result(0, 1024, 600, 60, DisplayModeCode::Busy, "current refusal", latest).ok(), "refuse current mode"); fence();
+        status = viewer.Snapshot();
+        check(status.display_mode_failures == 1 && status.display_mode_request_id == 204 &&
+              status.display_mode_error == "current refusal", "latest mode refusal retains its identity");
+    } else {
+        auto follow = [&](bool enabled, uint64_t caller, uint64_t& id) {
+            check(viewer.SetDisplayFollow(enabled, false, caller) && until([&] {
+                return host->take_display_follow_request(flags, &id);
+            }) && flags == (enabled ? kDisplayFollowCursor : 0) && id != 0, "tracked follow request reaches host");
+        };
+        follow(true, 301, first); follow(false, 302, latest);
+        check(host->send_display_follow_state({kDisplayFollowCursor, DisplayFollowCode::Ok, {}, first}).ok(), "release old follow state"); fence();
+        check(viewer.Snapshot().display_follow_flags == 0 && viewer.Snapshot().display_follow_results == 0,
+              "old follow enable cannot override the newest disable");
+        check(host->send_display_follow_state({0, DisplayFollowCode::Ok, {}, latest}).ok(), "complete follow disable"); fence();
+        check(viewer.Snapshot().display_follow_request_id == 302 && viewer.Snapshot().display_follow_results == 1,
+              "current disable returns caller tag");
+        follow(true, 303, latest);
+        check(host->send_display_follow_state({kDisplayFollowCursor, DisplayFollowCode::Ok, {}, latest}).ok() &&
+              host->send_display_follow_state({0, DisplayFollowCode::Failed, "permission revoked", 0}).ok(),
+              "send command completion immediately followed by host revocation"); fence();
+        auto status = viewer.Snapshot();
+        check(status.display_follow_request_id == 303 && status.display_follow_notifications == 1 &&
+              status.display_follow_results == 3 && status.display_follow_flags == 0 &&
+              status.display_follow_error == "permission revoked", "revocation and command completion both survive coalescing in order");
+        check(status.display_follow_request_flags == kDisplayFollowCursor &&
+              status.display_follow_request_code == 0 && status.display_follow_request_error.empty(),
+              "host revocation cannot rewrite the command completion flags or code");
+        check(host->send_display_follow_state({kDisplayFollowCursor, DisplayFollowCode::Ok, {}, latest}).ok() &&
+              host->send_display_follow_state({kDisplayFollowCursor, DisplayFollowCode::Ok, {}, latest + 10}).ok(), "send duplicate and unknown follow enables"); fence();
+        check(viewer.Snapshot().display_follow_flags == 0 && viewer.Snapshot().display_follow_results == 3,
+              "duplicate or unknown enable cannot undo revocation");
+        follow(true, 304, latest);
+        check(host->send_display_follow_state({0, DisplayFollowCode::Unsupported, "current refusal", latest}).ok(), "refuse newest follow request"); fence();
+        check(viewer.Snapshot().display_follow_request_id == 304 && viewer.Snapshot().display_follow_results == 4,
+              "current follow refusal returns its caller id");
+        check(host->send_display_follow_state({0, DisplayFollowCode::Ok, {}, 0}).ok(),
+              "successful host notification follows a failed command"); fence();
+        status = viewer.Snapshot();
+        check(status.display_follow_request_id == 304 && status.display_follow_code == 0 &&
+              status.display_follow_request_code == static_cast<int>(DisplayFollowCode::Unsupported) &&
+              status.display_follow_request_error == "current refusal" && status.display_follow_request_flags == 0,
+              "notification cannot turn a refused command into an applied barrier");
+        follow(true, 305, latest);
+        check(host->send_display_follow_state({kDisplayFollowCursor, DisplayFollowCode::Ok, {}, latest}).ok(), "enable follow before local send failure");
+        fence();
+        const auto entered = decoder_state->entered.load();
+        { std::lock_guard lock(decoder_state->mutex); decoder_state->hold = true; }
+        FrameHeader held; held.width = 640; held.height = 480; held.keyframe = held.idr = true;
+        const uint8_t bytes[]{0x80, 0x02};
+        check(host->send_frame_nowait(held, bytes, sizeof(bytes)).ok() && until([&] {
+            return decoder_state->entered > entered;
+        }), "hold worker so queued follow is not sent yet");
+        check(viewer.SetDisplayFollow(false, false, 306) && host->set_permissions(0).ok(),
+              "revoke input after queueing but before transport send");
+        const auto probes = host->latency().replies;
+        check(host->send_latency_probe().ok() && until([&] { return host->latency().replies > probes; }),
+              "transport processed the ordered revocation while decoder remains held");
+        decoder_state->release();
+        check(until([&] { return viewer.Snapshot().display_follow_request_id == 306; }), "local send failure completes its caller tag");
+        status = viewer.Snapshot();
+        check(status.display_follow_code != 0 && status.display_follow_flags == kDisplayFollowCursor,
+              "local send failure preserves last known host flags");
+        check(host->send_display_follow_state({0, DisplayFollowCode::Failed, "permission revoked", 0}).ok(), "host confirms following is disabled");
+        fence();
+        check(viewer.Snapshot().display_follow_flags == 0, "only actual host notification changes effective follow state");
+    }
+    check(host->set_permissions(0).ok() && until([&] { return !viewer.Snapshot().input_enabled; }),
+          "revocation reaches native control admission");
+    check(!viewer.SetDisplayMode(0, 800, 600, 60, 901) && !viewer.SetDisplayFollow(true, false, 902),
+          "revoked input rejects mode changes and following");
+    check(viewer.RequestDisplayModes(0, 903), "view-only mode queries remain allowed");
+    viewer.Stop();
+    check(!viewer.RequestDisplayModes(0) && !viewer.SetDisplayMode(0, 800, 600, 60) &&
+          !viewer.SetDisplayFollow(true, false), "stopped engine rejects display control requests");
+    if (kind == "follow" || kind == "recovery") {
+        host.reset(); config.port = port();
+        host = QuicSession::create_server(config, &error);
+        check(host != nullptr, "create new control endpoint for the same engine");
+        announce = std::async(std::launch::async, [&] {
+            return host->wait_for_client(5s).ok() && host->announce(info).ok();
+        });
+        check(viewer.Start("127.0.0.1", config.port, 0, host->server_fingerprint()) && announce.get() &&
+              until([&] { return viewer.Snapshot().state == ViewerState::kStreaming; }), "reconnect the same control engine");
+        const auto fresh = viewer.Snapshot();
+        check(!fresh.display_recovery_received && fresh.display_recovery == DisplayRecoveryState{},
+              "reconnect never carries old host recovery state into the new connection");
+        check(fresh.privacy_updates == 0 && fresh.privacy_error.empty() && fresh.display_control.reason.empty(),
+              "reconnect clears prior privacy and management release explanations");
+        check(fresh.display_mode_lists == 0 && fresh.display_mode_changes == 0 && fresh.display_mode_failures == 0 &&
+              fresh.display_modes_request_id == 0 && fresh.display_mode_request_id == 0 &&
+              fresh.display_follow_request_id == 0 && fresh.display_follow_notifications == 0 && fresh.display_follow_results == 0 &&
+              fresh.display_follow_request_flags == 0 && fresh.display_follow_request_code == 0 && fresh.display_follow_request_error.empty(),
+              "reconnect clears control results, caller ids and notification counters");
+        check(viewer.RequestDisplayModes(0, 101) && until([&] { return host->take_list_display_modes_request(display, &first); }) &&
+              viewer.SetDisplayMode(0, 800, 600, 60, 201) && until([&] { return host->take_set_display_mode_request(display, width, height, hz, &middle); }) &&
+              viewer.SetDisplayFollow(true, false, 301) && until([&] { return host->take_display_follow_request(flags, &latest); }),
+              "new connection accepts reused caller tags for every control family");
+        DisplayModeList list; list.display = 0; list.request_id = first; list.modes = {{640, 480, 60, true}};
+        check(host->send_display_modes(list).ok() &&
+              host->send_display_mode_result(0, 800, 600, 60, DisplayModeCode::Ok, {}, middle).ok() &&
+              host->send_display_follow_state({kDisplayFollowCursor, DisplayFollowCode::Ok, {}, latest}).ok(), "complete new-connection controls");
+        fence();
+        const auto done = viewer.Snapshot();
+        check(done.display_modes_request_id == 101 && done.display_mode_lists == 1 &&
+              done.display_mode_request_id == 201 && done.display_mode_changes == 1 &&
+              done.display_follow_request_id == 301 && done.display_follow_results == 1 &&
+              done.display_follow_flags == kDisplayFollowCursor, "new-connection results cannot be deduplicated by old state");
+        viewer.Stop();
+    }
+}
+}
+int main(int argc, char** argv) {
     WSADATA data{};
     if (WSAStartup(MAKEWORD(2, 2), &data)) return 1;
     int result = 0;
-    try { if (argc > 1) engine_transport(); else { independent_workers(); screenshot_rebind(); } }
+    try { if (argc > 1 && std::string(argv[1]) == "--switch-replies") display_switch_replies();
+        else if (argc > 2 && std::string(argv[1]) == "--control-replies") display_control_replies(argv[2]);
+        else if (argc > 1) engine_transport(); else { independent_workers(); screenshot_rebind(); } }
     catch (const std::exception& e) { std::printf("FAIL %s\n", e.what()); result = 1; }
     WSACleanup(); return result;
 }

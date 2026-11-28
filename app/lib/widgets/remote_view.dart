@@ -209,7 +209,15 @@ class _RemoteViewState extends State<RemoteView>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed) _stopPointerPan();
+    if (state != AppLifecycleState.resumed) {
+      _stopPointerPan();
+      _cancelGesture();
+    }
+  }
+
+  bool get _windowActive {
+    final state = WidgetsBinding.instance.lifecycleState;
+    return state == null || state == AppLifecycleState.resumed;
   }
 
   /// Buttons currently down on the local side. Pointer events carry the whole
@@ -265,21 +273,31 @@ class _RemoteViewState extends State<RemoteView>
   @override
   void didUpdateWidget(covariant RemoteView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final surfaceChanged =
+        oldWidget.textureId != widget.textureId ||
+        oldWidget.sourceWidth != widget.sourceWidth ||
+        oldWidget.sourceHeight != widget.sourceHeight ||
+        oldWidget.videoWidth != widget.videoWidth ||
+        oldWidget.videoHeight != widget.videoHeight ||
+        oldWidget.fit != widget.fit ||
+        oldWidget.zoomPercent != widget.zoomPercent;
     if (oldWidget.scrollStyle != widget.scrollStyle ||
         oldWidget.scrollEdge != widget.scrollEdge ||
         oldWidget.pointerPanEnabled != widget.pointerPanEnabled ||
         oldWidget.drawEnabled != widget.drawEnabled ||
         oldWidget.captureInput != widget.captureInput ||
-        oldWidget.fit != widget.fit ||
-        oldWidget.zoomPercent != widget.zoomPercent ||
-        oldWidget.videoWidth != widget.videoWidth ||
-        oldWidget.videoHeight != widget.videoHeight) {
+        surfaceChanged) {
       _stopPointerPan();
+    }
+    if (surfaceChanged ||
+        oldWidget.drawEnabled != widget.drawEnabled ||
+        oldWidget.captureInput != widget.captureInput) {
+      // A gesture belongs to the surface and interaction mode that started it.
+      // Its queued updates must not resume against a replacement display.
+      _cancelGesture();
     }
     if (oldWidget.captureInput && !widget.captureInput) {
       _releaseButtons();
-      _panZoomPointer = null;
-      _resetGesture();
     }
     if (oldWidget.drawEnabled && !widget.drawEnabled && _drawPointer != null) {
       widget.onDrawEnd?.call(_lastDrawFrame);
@@ -446,7 +464,8 @@ class _RemoteViewState extends State<RemoteView>
 
   void _handleHover(PointerHoverEvent event, Size box) {
     if (_isDevicePointer(event)) return;
-    if (widget.pointerPanEnabled &&
+    if (_windowActive &&
+        widget.pointerPanEnabled &&
         !widget.drawEnabled &&
         event.buttons == 0 &&
         widget.scrollStyle != ViewScrollStyle.scrollbar) {
@@ -510,6 +529,11 @@ class _RemoteViewState extends State<RemoteView>
     _gestureX = _gestureY = _gestureZoom = 0;
     _panZoomScale = 1;
     _zooming = false;
+  }
+
+  void _cancelGesture() {
+    _panZoomPointer = null;
+    _resetGesture();
   }
 
   void _gesture(Offset position, Offset pan, double scale) {
@@ -712,6 +736,10 @@ class _RemoteViewState extends State<RemoteView>
           _syncButtons(0, position);
         },
         onPointerPanZoomStart: (PointerPanZoomStartEvent event) {
+          if (!_windowActive) {
+            _cancelGesture();
+            return;
+          }
           _stopPointerPan();
           widget.onFocusRequested?.call();
           _releaseButtons();
@@ -719,6 +747,10 @@ class _RemoteViewState extends State<RemoteView>
           _resetGesture();
         },
         onPointerPanZoomUpdate: (PointerPanZoomUpdateEvent event) {
+          if (!_windowActive) {
+            _cancelGesture();
+            return;
+          }
           if (_panZoomPointer != event.pointer ||
               !event.scale.isFinite ||
               event.scale <= 0) {
@@ -733,8 +765,7 @@ class _RemoteViewState extends State<RemoteView>
         },
         onPointerPanZoomEnd: (PointerPanZoomEndEvent event) {
           if (_panZoomPointer != event.pointer) return;
-          _panZoomPointer = null;
-          _resetGesture();
+          _cancelGesture();
         },
         onPointerSignal: (PointerSignalEvent event) {
           _handlePointerSignal(event, box);

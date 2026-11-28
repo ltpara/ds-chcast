@@ -40,6 +40,9 @@
 
 #include "chast/carrier.h"
 #include "chast/capture.h"
+#include "chast/display_mode.h"
+#include "chast/display_privacy.h"
+#include "chast/virtual_display.h"
 #include "chast/camera.h"
 #include "chast/clipboard.h"
 #include "chast/clipboard_worker.h"
@@ -285,6 +288,11 @@ struct HostStatus {
     // focused viewer (the most recently admitted) and stats.sessions counts
     // every viewer this host has admitted.
     size_t active_viewers = 0;
+    // Failed restores from active or departed viewers. Nonzero after stop
+    // means shutdown could not restore every temporary mode within its budget.
+    size_t display_mode_recoveries_pending = 0;
+    std::string display_mode_recovery_error;
+    DisplayRecoveryState display_recovery;
     std::string fingerprint;  // SHA-256 of the certificate this host presents
     std::string token;        // the token CLI/automation has to send
     // The live authentication policy. The tray shows the temporary password
@@ -361,6 +369,18 @@ struct HostServerConfig {
     // Defaults prefer DXGI capture and fall back to GDI while retaining GPU
     // conversion and hardware encoding.
     std::function<std::vector<DisplayInfo>()> displays = enumerate_displays;
+    // Empty selects the Win32 mode backend. Shared with worker configurations.
+    std::shared_ptr<IDisplayModeBackend> display_modes;
+    std::function<std::unique_ptr<DisplayPrivacyBackend>(const std::string&, const std::wstring&)>
+        display_privacy_factory = make_display_privacy_backend;
+    std::function<std::unique_ptr<DisplayPrivacyBackend>(const std::wstring&)>
+        display_management_factory = make_display_management_backend;
+    std::function<bool(std::vector<VirtualDisplayOutput>&, std::string*)>
+        display_outputs = enumerate_virtual_display_outputs;
+    std::function<std::wstring(const std::wstring&)> display_device = virtual_display_device_name;
+    std::function<VirtualDisplayStatus()> virtual_display_status = [] {
+        return classify_virtual_display_probe(probe_virtual_display());
+    };
     std::function<std::unique_ptr<IDxgiCapturer>(const DisplayInfo&, const CaptureConfig&,
                                                std::string*)> capture_factory =
         [](const DisplayInfo& display, const CaptureConfig& config, std::string* error) {

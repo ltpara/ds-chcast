@@ -603,6 +603,20 @@ bool machine_state_file_trusted(const std::wstring& path, std::string* error) {
     return trusted;
 }
 
+bool harden_machine_state_file_handle(void* file_handle,
+                                      const std::wstring& path,
+                                      std::string* error) {
+    if (error != nullptr) error->clear();
+    HANDLE file = static_cast<HANDLE>(file_handle);
+    if (file == nullptr || file == INVALID_HANDLE_VALUE || path.empty()) {
+        if (error != nullptr) *error = "machine-state file handle or path is invalid";
+        return false;
+    }
+    const std::wstring parent = std::filesystem::path(path).parent_path().wstring();
+    if (!machine_state_directory_trusted(parent, error)) return false;
+    return secure_file_handle(file, path, false, error);
+}
+
 bool machine_state_file_handle_trusted(void* file_handle, std::string* error) {
     if (error != nullptr) error->clear();
     HANDLE file = static_cast<HANDLE>(file_handle);

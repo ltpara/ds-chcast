@@ -83,6 +83,16 @@ bool validate_portable_helper_input_cleanup_request(
     const PortableHelperMessage& request,
     const PortableHelperInputJournalScope& expected_scope,
     std::string* error);
+namespace detail {
+// Shared transaction boundary for the production cleanup worker and isolated
+// multi-process tests. Peer authentication is performed by the caller before
+// entering this function; `recover` must durably release/mark the exact scope.
+bool run_portable_helper_input_cleanup_worker_transaction(
+    PortableHelperPipe& channel,
+    const PortableHelperInputJournalScope& scope,
+    const std::function<bool(std::string*)>& recover,
+    std::string* error);
+}  // namespace detail
 bool run_portable_helper_input_cleanup_worker(
     PortableHelperPipe& channel,
     const PortableHelperInputCleanupLaunchArguments& arguments,

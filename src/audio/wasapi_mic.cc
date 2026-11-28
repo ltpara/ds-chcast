@@ -39,6 +39,7 @@ extern "C" {
 #include <vector>
 
 #include "chast/com_ptr.h"
+#include "capture_buffer.h"
 #include "wasapi_common.h"
 
 namespace chast {
@@ -128,7 +129,7 @@ private:
     void close();
     void capture_loop();
     bool drain();
-    bool process(const BYTE* data, UINT32 frames, DWORD flags);
+    bool process(const BYTE* data, UINT32 frames, DWORD flags, std::optional<int64_t> capture_start_us);
     void encode_block(const int16_t* samples, size_t frames, int64_t capture_ms);
     void apply_fade(int16_t* samples, size_t frames);
     void fail(const std::string& message, bool count_error);
@@ -435,6 +436,7 @@ bool WasapiMicrophoneCapture::open_device(std::string* error) {
 }
 
 void WasapiMicrophoneCapture::close_device() {
+    discard_capture_audio(encoder_.get(), queue_, queue_mutex_, dropped_);
     if (client_ && client_started_) {
         client_->Stop();
         client_started_ = false;
@@ -553,11 +555,12 @@ bool WasapiMicrophoneCapture::drain() {
         BYTE* data = nullptr;
         UINT32 frames = 0;
         DWORD flags = 0;
-        hr = capture_->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
+        UINT64 qpc_position = 0;
+        hr = capture_->GetBuffer(&data, &frames, &flags, nullptr, &qpc_position);
         if (FAILED(hr)) {
             return false;
         }
-        const bool processed = process(data, frames, flags);
+        const bool processed = process(data, frames, flags, wasapi::capture_start_us(qpc_position, flags));
         capture_->ReleaseBuffer(frames);
         if (!processed) {
             return false;
@@ -565,15 +568,30 @@ bool WasapiMicrophoneCapture::drain() {
     }
 }
 
-bool WasapiMicrophoneCapture::process(const BYTE* data, UINT32 frames, DWORD flags) {
+bool WasapiMicrophoneCapture::process(const BYTE* data, UINT32 frames, DWORD flags,
+                                      std::optional<int64_t> capture_start_us) {
     if (frames == 0) {
         return true;
     }
     const int64_t duration_ms =
         static_cast<int64_t>(frames) * 1000 / static_cast<int64_t>(format_.sample_rate);
     const int64_t end_ms = wasapi::now_ms();
-    const int64_t capture_ms = end_ms > duration_ms ? end_ms - duration_ms : 0;
+    const int64_t packet_start_us = capture_start_us.value_or(
+        (end_ms > duration_ms ? end_ms - duration_ms : 0) * 1000);
+    const int64_t capture_ms = packet_start_us / 1000;
     const bool silent_flag = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data;
+
+    if ((flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0) {
+        discard_capture_audio(encoder_.get(), queue_, queue_mutex_, dropped_);
+        if (dsp_) dsp_->reset();
+        swr_close(swr_);
+        if (swr_init(swr_) < 0) {
+            fail("microphone resampler reset failed after capture discontinuity", true);
+            return false;
+        }
+        fade_remaining_ = fade_frames();
+    }
+    const int64_t delay_frames = swr_get_delay(swr_, kMicRate);
 
     const uint8_t* input = data;
     if (silent_flag) {
@@ -601,10 +619,12 @@ bool WasapiMicrophoneCapture::process(const BYTE* data, UINT32 frames, DWORD fla
         return false;
     }
     const size_t out_frames = static_cast<size_t>(converted);
+    const auto span = audio_capture_timing::resampled_span(packet_start_us, delay_frames, out_frames);
     if (dsp_ && out_frames > 0) {
         // Echo cancellation and noise suppression run on the fixed 48 kHz
         // mono stream, before the silence count and the encoder.
-        dsp_->process(pcm_.data(), out_frames);
+        dsp_->process(pcm_.data(), out_frames,
+                      capture_start_us ? std::optional<int64_t>(span.end_us) : std::nullopt);
     }
 
     bool silent = silent_flag;
@@ -628,7 +648,7 @@ bool WasapiMicrophoneCapture::process(const BYTE* data, UINT32 frames, DWORD fla
         if (fade_remaining_ > 0) {
             apply_fade(pcm_.data(), out_frames);
         }
-        encode_block(pcm_.data(), out_frames, capture_ms);
+        encode_block(pcm_.data(), out_frames, span.start_us / 1000);
     }
     last_capture_end_ms_ = capture_ms + duration_ms;
     return !failed_.load();

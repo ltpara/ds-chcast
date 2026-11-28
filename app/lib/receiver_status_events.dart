@@ -178,6 +178,9 @@ String _phase(ViewerStatus status, ViewerFailureCategory category) {
     return 'pending';
   }
   if (status.voiceEnabled) {
+    if (!status.voicePlaybackEnabled && status.voiceError.isNotEmpty) {
+      return 'playback_failed';
+    }
     return 'active';
   }
   return status.voiceError.isEmpty ? 'idle' : 'failed';
@@ -238,6 +241,9 @@ Map<String, Object?> _statusSnapshot(ViewerStatus status) {
     'voice': <String, Object?>{
       'authorized': status.voiceAuthorized,
       'enabled': status.voiceEnabled,
+      'playback_enabled': status.voicePlaybackEnabled,
+      'device': status.voiceDevice,
+      'device_name': status.voiceDeviceName,
       'pending': status.voicePending,
       'packets': status.voicePackets,
       'dropped': status.voiceDropped,

@@ -15,6 +15,9 @@
 #include <vector>
 
 #include "chast/virtual_display.h"
+#include "win/display_change_lease.h"
+#include "host/virtual_display_driver.h"
+#include "win/display_driver_effect.h"
 
 namespace {
 
@@ -188,6 +191,7 @@ void test_provider_factory() {
     check(!provider->modes().empty(), "the provider exposes at least one mode");
 
     const chast::VirtualDisplayStatus status = provider->status();
+    std::printf("read-only virtual display probe: %s\n", status.detail.c_str());
     check(!status.detail.empty(), "the live status explains itself");
     check(status.state == chast::VirtualDisplayState::Unsupported ||
               status.state == chast::VirtualDisplayState::Error ||
@@ -216,17 +220,22 @@ class FakeProvider final : public chast::VirtualDisplayProvider {
     bool report_monitors = true;
     int count_calls = 0;
     int mode_calls = 0;
+    mutable int status_calls = 0;
+    mutable int modes_calls = 0;
     uint32_t last_count = 0;
     VirtualDisplayMode last_mode;
 
     chast::VirtualDisplayProviderKind kind() const override {
         return chast::VirtualDisplayProviderKind::Usbmmidd;
     }
-    VirtualDisplayStatus status() const override { return current; }
-    std::vector<VirtualDisplayMode> modes() const override { return supported; }
-    bool install(std::string*) override { return false; }
-    bool uninstall(std::string*) override { return false; }
-    bool set_monitor_count(uint32_t count, std::string* error) override {
+    VirtualDisplayStatus status() const override { ++status_calls; return current; }
+    std::vector<VirtualDisplayMode> modes() const override { ++modes_calls; return supported; }
+    bool install(std::string*, const chast::DisplayChangeLease* = nullptr) override { return false; }
+    bool uninstall(std::string*, const chast::DisplayChangeLease* = nullptr) override { return false; }
+    bool set_monitor_count(uint32_t count, std::string* error, const chast::DisplayChangeLease* owner = nullptr,
+                           bool attach = true) override {
+        check(owner && owner->share_topology(nullptr), "preparation passes an explicit topology capability to the provider");
+        check(attach, "persistent preparation requests guarded attachment");
         ++count_calls;
         last_count = count;
         if (!count_result) {
@@ -241,7 +250,8 @@ class FakeProvider final : public chast::VirtualDisplayProvider {
         }
         return true;
     }
-    bool select_mode(const VirtualDisplayMode& mode, std::string* error) override {
+    bool select_mode(const VirtualDisplayMode& mode, std::string* error, const chast::DisplayChangeLease* owner = nullptr) override {
+        check(owner && owner->share_topology(nullptr), "preferred mode receives the same topology capability");
         ++mode_calls;
         last_mode = mode;
         if (!mode_result) {
@@ -335,6 +345,36 @@ void test_policy_plan() {
 }
 
 void test_prepare() {
+    {
+        FakeProvider blocked;
+        blocked.current = installed_status(0);
+        std::string error;
+        auto mode = chast::DisplayChangeLease::mode(L"test-prepare-coordination", &error);
+        check(mode != nullptr, "reserve a temporary mode before virtual display preparation");
+        auto native = chast::make_virtual_display_provider(chast::VirtualDisplayProviderKind::Usbmmidd, L"");
+        check(native && !native->install(&error) && contains(error, "active or recovering"),
+              "direct install cannot bypass an outstanding mode recovery");
+        check(native && !native->uninstall(&error) && contains(error, "active or recovering"),
+              "direct uninstall cannot bypass an outstanding mode recovery");
+        check(native && !native->install(&error, mode.get()) && contains(error, "cannot authorize"),
+              "install rejects an output-only capability before package or driver access");
+        check(native && !native->uninstall(&error, mode.get()) && contains(error, "cannot authorize"),
+              "uninstall rejects an output-only capability before package or driver access");
+        check(native && !native->set_monitor_count(0, &error) && contains(error, "active or recovering"),
+              "direct provider count changes cannot bypass an outstanding mode recovery");
+        check(native && !native->select_mode({1920, 1080, 60}, &error) && contains(error, "active or recovering"),
+              "direct provider mode changes cannot bypass an outstanding mode recovery");
+        check(native && !native->set_monitor_count(1, &error, mode.get()) && contains(error, "cannot authorize"),
+              "provider rejects an output-only capability before touching a driver");
+        const auto refused = chast::prepare_virtual_display(VirtualDisplayPolicy::On, 1, "1920x1080", &blocked, false);
+        check(!refused.monitors_applied && !refused.mode_applied && contains(refused.detail, "active or recovering") &&
+              blocked.status_calls == 0 && blocked.modes_calls == 0 && blocked.count_calls == 0 && blocked.mode_calls == 0,
+              "pending mode prevents all provider calls during virtual display preparation");
+        mode.reset();
+        const auto allowed = chast::prepare_virtual_display(VirtualDisplayPolicy::On, 1, "1920x1080", &blocked, false);
+        check(allowed.monitors_applied && allowed.mode_applied && blocked.count_calls == 1 && blocked.mode_calls == 1,
+              "virtual display preparation resumes after mode recovery releases ownership");
+    }
     FakeProvider provider;
     provider.current = installed_status(0);
 
@@ -370,8 +410,15 @@ void test_prepare() {
     already.current = installed_status(1);
     result = chast::prepare_virtual_display(VirtualDisplayPolicy::Auto, 1, "1920x1080", &already,
                                             false);
-    check(already.count_calls == 0 && already.mode_calls == 1 && result.mode_applied,
-          "an already active display keeps its count and still gets the mode");
+    check(already.count_calls == 1 && already.last_count == 1 && !result.monitors_applied &&
+              already.mode_calls == 1 && result.mode_applied,
+          "an existing monitor is explicitly attached without claiming to create it again");
+
+    FakeProvider detached;
+    detached.current = installed_status(3);
+    result = chast::prepare_virtual_display(VirtualDisplayPolicy::On, 1, "bad", &detached, false);
+    check(detached.count_calls == 1 && detached.last_count == 3 && detached.mode_calls == 0 && !result.monitors_applied,
+          "attachment is ensured without a preferred mode and never removes pre-existing monitors");
 
     FakeProvider failing;
     failing.current = installed_status(0);
@@ -576,6 +623,7 @@ void test_install_record() {
     record.package_version = "2.0.0.1";
     record.package_sha256 = std::string(64, 'a');
     record.installed_at = chast::virtual_display_timestamp_utc();
+    record.transaction_id = std::string(32, '3');
     record.owned = false;
     record.last_error = "line\nwith \"quotes\" and \\slash";
     const std::string json = chast::virtual_display_install_json(record);
@@ -586,9 +634,16 @@ void test_install_record() {
     check(parsed.provider == record.provider &&
               parsed.package_version == record.package_version &&
               parsed.package_sha256 == record.package_sha256 &&
-              parsed.installed_at == record.installed_at && parsed.owned == record.owned &&
+              parsed.installed_at == record.installed_at &&
+              parsed.transaction_id == record.transaction_id && parsed.owned == record.owned &&
               parsed.last_error == record.last_error,
           "every install-record field survives the round trip");
+    const std::string legacy = "{\"provider\":\"usbmmidd\",\"package_version\":\"1\","
+        "\"package_sha256\":\"\",\"installed_at\":\"2024-01-01T00:00:00Z\","
+        "\"owned\":false,\"last_error\":\"\"}";
+    check(chast::parse_virtual_display_install_json(legacy, &parsed, &error) &&
+              parsed.transaction_id.empty(),
+          "older install records remain readable without a transaction id");
     check(!chast::parse_virtual_display_install_json("{\"provider\":\"usbmmidd\"}", &parsed,
                                                      &error) &&
               !error.empty(),
@@ -824,6 +879,26 @@ void test_state_directory_security() {
     check(chast::read_install_record(&parsed) &&
               parsed.package_version == record.package_version && parsed.owned == record.owned,
           "the protected install record reads back");
+    const auto previous_json = chast::virtual_display_install_json(record);
+    auto committed = record;
+    committed.package_version = "2.0.0.2";
+    committed.package_sha256 = std::string(64, 'd');
+    committed.transaction_id = std::string(32, '4');
+    const auto committed_json = chast::virtual_display_install_json(committed);
+    check(chast::commit_virtual_display_install_transaction(true, previous_json, committed_json, &error) &&
+              chast::read_install_record(&parsed) && parsed.transaction_id == committed.transaction_id,
+          "a confirmed install transaction replaces the exact prior record");
+    check(chast::commit_virtual_display_install_transaction(true, previous_json, committed_json, &error),
+          "ownership commit is idempotent after a helper crash");
+    auto external_edit = committed;
+    external_edit.last_error = "concurrent operator edit";
+    check(chast::write_install_record(external_edit, &error), "inject a trusted concurrent record change");
+    auto conflicting = committed;
+    conflicting.transaction_id = std::string(32, '5');
+    check(!chast::commit_virtual_display_install_transaction(true, previous_json,
+              chast::virtual_display_install_json(conflicting), &error) &&
+              chast::read_install_record(&parsed) && parsed.last_error == external_edit.last_error,
+          "ownership recovery preserves a record changed by another operation");
     record.owned = false;
     check(chast::write_install_record(record, &error) && chast::read_install_record(&parsed) &&
               !parsed.owned,
@@ -838,6 +913,14 @@ void test_state_directory_security() {
     check(leftovers == 0, "no temporary record file is left behind");
 
     const std::filesystem::path state = temp.path / L"chast" / L"virtual-display.json";
+    DeleteFileW(state.c_str());
+    auto first_install = record;
+    first_install.owned = true;
+    first_install.transaction_id = std::string(32, '6');
+    check(chast::commit_virtual_display_install_transaction(false, {},
+              chast::virtual_display_install_json(first_install), &error) &&
+              chast::read_install_record(&parsed) && parsed.transaction_id == first_install.transaction_id,
+          "a first install can commit when no prior ownership record existed");
     DeleteFileW(state.c_str());
     write_bytes(state, chast::virtual_display_install_json(record));
     check(set_users_write_acl(state), "a planted record gets a Users-write DACL");
@@ -916,6 +999,20 @@ void test_vdisplay_cli() {
     command = chast::parse_vdisplay_command({L"status", L"--log", L"C:\\temp\\vdisplay.log"});
     check(command.action == chast::VdisplayAction::Status && command.error.empty(),
           "status takes only an optional log path");
+      command = chast::parse_vdisplay_command({L"recover"});
+      check(command.action == chast::VdisplayAction::Recover && command.error.empty(),
+            "recover accepts no arbitrary journal path or driver arguments");
+      command = chast::parse_vdisplay_command(
+          {L"recover", L"--acknowledge-unchanged-install"});
+      check(command.action == chast::VdisplayAction::Recover &&
+                command.acknowledge_unchanged_install && command.error.empty(),
+            "recover exposes the explicit unchanged-install acknowledgment");
+      check(!chast::parse_vdisplay_command(
+                {L"recover", L"--acknowledge-unchanged-install",
+                 L"--acknowledge-unchanged-install"}).error.empty(),
+            "recover rejects a duplicated acknowledgment decision");
+      check(!chast::parse_vdisplay_command({L"recover", L"--package", L"C:\\pkg"}).error.empty(),
+            "recover cannot be redirected to a caller-supplied package");
     command = chast::parse_vdisplay_command({L"bogus"});
     check(!command.error.empty(), "an unknown action is a usage error");
 }
@@ -956,6 +1053,113 @@ int verify_package_main(const wchar_t* path) {
     return status == chast::VirtualDisplayPackageStatus::Ok ? 0 : 1;
 }
 
+void test_driver_effect_evidence() {
+    using chast::DisplayDriverAction;
+    using chast::DisplayDriverEffectJournal;
+    chast::VirtualDisplayProbe absent;
+    absent.platform_supported = true;
+    auto present = absent;
+    present.adapter_present = present.service_registered = true;
+    present.adapter_instances = {L"root\\usbmmidd\\test"};
+    auto running = present;
+    running.active_monitors = 1; running.monitor_instances = {L"monitor\\old"};
+    std::string error;
+    DisplayDriverEffectJournal journal;
+    check(chast::prepare_display_driver_effect(journal, {DisplayDriverAction::Install, absent}, &error),
+          "effect journal saves the complete pre-install baseline");
+    int reads = 0;
+    journal.execution = 1;
+    check(!chast::display_driver_effect_ready(journal, &error, [&] { ++reads; return present; }) && reads == 0,
+          "observed device cannot settle an installer with unknown process completion");
+    journal.execution = 2;
+    check(chast::display_driver_effect_ready(journal, &error, [&] { ++reads; return present; }) &&
+        journal.outcome == 1 && reads == 0, "proved no-launch does not read or adopt an external device");
+    const auto ready = [&](DisplayDriverAction action, const chast::VirtualDisplayProbe& before,
+                           const chast::VirtualDisplayProbe& after, bool stopped = true) {
+        check(chast::prepare_display_driver_effect(journal, {action, before}, &error), "prepare isolated driver effect evidence");
+        journal.execution = 3;
+        return chast::display_driver_effect_ready(journal, &error, [&] { return after; },
+            [&](const auto&, std::string*) { return stopped; });
+    };
+    check(!ready(DisplayDriverAction::Install, absent, absent), "drain with no installation effect remains pending");
+    auto registration = absent; registration.service_registered = true;
+    check(!ready(DisplayDriverAction::Install, absent, registration), "registration alone does not confirm an installed adapter");
+    check(ready(DisplayDriverAction::Install, absent, present) && journal.outcome == 2,
+          "one new registered adapter confirms observed installation without claiming ownership");
+    check(!ready(DisplayDriverAction::Install, absent, running), "unexpected monitor effects remain pending");
+    auto multiple = present; multiple.adapter_instances.push_back(L"root\\usbmmidd\\unexpected");
+    check(!ready(DisplayDriverAction::Install, absent, multiple), "ambiguous multiple adapter additions are not accepted");
+    auto failed = present; failed.scan_error = "incomplete scan";
+    check(!ready(DisplayDriverAction::Install, absent, failed), "partial scans do not prove installation");
+    check(!ready(DisplayDriverAction::Stop, running, running), "stop cannot finish while monitors still exist");
+    check(!ready(DisplayDriverAction::Stop, running, present, false), "zero monitors cannot prove the adapter stopped");
+    check(ready(DisplayDriverAction::Stop, running, present), "stop requires original adapter identities and stopped devnodes");
+    auto replaced = present; replaced.adapter_instances = {L"root\\usbmmidd\\replacement"};
+    check(!ready(DisplayDriverAction::Stop, running, replaced), "a replacement adapter cannot settle the old stop command");
+    check(!ready(DisplayDriverAction::Stop, running, absent), "unexpected removal is not silently accepted as stop");
+    check(!ready(DisplayDriverAction::Remove, present, present), "existing adapter does not prove removal");
+    check(!ready(DisplayDriverAction::Remove, present, registration), "leftover registration keeps removal pending");
+    check(ready(DisplayDriverAction::Remove, present, absent), "complete absence confirms observed removal");
+    check(chast::prepare_display_driver_effect(journal, {DisplayDriverAction::Install, absent}, &error), "prepare changing readback");
+    journal.execution = 3; reads = 0;
+    check(!chast::display_driver_effect_ready(journal, &error, [&] { return ++reads == 1 ? present : absent; }) &&
+        journal.outcome == 0, "inventory changing between two reads never publishes completion");
+    check(!chast::prepare_display_driver_effect(journal, {DisplayDriverAction::Install, present}, &error),
+          "install journal cannot claim a pre-existing adapter");
+    check(!chast::prepare_display_driver_effect(journal, {DisplayDriverAction::Remove, absent}, &error),
+          "remove journal cannot invent a device baseline");
+    check(!chast::prepare_display_driver_effect(journal, {static_cast<DisplayDriverAction>(99), absent}, &error),
+          "unknown command kind is rejected before launch");
+}
+
+void test_driver_lifecycle() {
+    int cases = 0;
+    for (bool installing : {true, false}) {
+        const int commands = installing ? 1 : 2;
+        for (int bad_step = 0; bad_step <= commands; ++bad_step) {
+            for (bool unconfirmed : {false, true}) {
+                std::vector<std::wstring> called;
+                bool observed = false;
+                std::string error = "stale error";
+                const bool result = chast::run_usbmmidd_driver_lifecycle(installing,
+                    [&](const std::vector<std::wstring>& args, uint32_t timeout, uint32_t* code, std::string* detail) {
+                        called.push_back(args[0]);
+                        const bool stop = args[0] == L"stop";
+                        check(timeout == (stop ? 120000u : 300000u), "driver commands retain their individual deadlines");
+                        check(args == (installing ? std::vector<std::wstring>{L"install", L"usbmmidd.inf", L"usbmmidd"} :
+                            std::vector<std::wstring>{stop ? L"stop" : L"remove", L"usbmmidd"}),
+                            "lifecycle runner receives the exact driver command arguments");
+                        const bool failed = int(called.size()) == bad_step;
+                        *code = failed && !unconfirmed ? 17 : 0;
+                        if (failed && unconfirmed) *detail = "timed out; descendants remain active";
+                        return !(failed && unconfirmed);
+                    }, [&](std::string*) { observed = true; return true; }, &error);
+                check(result == (bad_step == 0) && observed == result,
+                      "only confirmed successful commands reach final device verification");
+                check(called.size() == (bad_step ? bad_step : commands) &&
+                    (installing || called.front() == L"stop") &&
+                    (called.size() < 2 || called[1] == L"remove"),
+                    "failed stop prevents remove and successful uninstall preserves command order");
+                check(result ? error.empty() : contains(error, unconfirmed ? "descendants remain active" : "code 17"),
+                      "errors preserve the failing command's exit code or pending process reason");
+                ++cases;
+            }
+        }
+        std::string error;
+        int calls = 0;
+        check(!chast::run_usbmmidd_driver_lifecycle(installing,
+            [&](const auto&, uint32_t, uint32_t* code, std::string*) { ++calls; *code = 0; return true; },
+            [](std::string* detail) { *detail = "device effect remains unknown"; return false; }, &error) &&
+            calls == commands && error == "device effect remains unknown",
+            "zero process exit cannot replace confirmation of the driver effect");
+        ++cases;
+    }
+    check(!chast::run_usbmmidd_driver_lifecycle(false,
+        [](const auto&, uint32_t, uint32_t*, std::string*) { return false; },
+        [](std::string*) { return true; }, nullptr), "failed stop is handled without an error destination");
+    std::printf("driver lifecycle policy cases: %d exercised\n", cases + 1);
+}
+
 int main() {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -986,6 +1190,8 @@ int main() {
     test_vdisplay_status_command();
     test_policy_plan();
     test_prepare();
+    test_driver_lifecycle();
+    test_driver_effect_evidence();
     if (failures != 0) {
         std::printf("virtual display checks FAILED (%d)\n", failures);
         return 1;

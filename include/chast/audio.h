@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <optional>
 #include <functional>
 #include <cstdint>
 #include <memory>
@@ -62,6 +63,9 @@ struct AudioEncoderConfig {
 struct EncodedAudio {
     std::vector<uint8_t> data;
     uint64_t capture_ms = 0;
+    // Local capture generation, never serialized into AudioHeader. A source
+    // advances this when it discards audio at an explicit capture boundary.
+    uint64_t capture_generation = 0;
 };
 
 class IAudioEncoder {
@@ -84,6 +88,11 @@ public:
     // Pads and emits the final partial frame. Safe to call once at the end of
     // a session; later encode() calls are invalid.
     virtual Error flush(std::vector<EncodedAudio>& out) = 0;
+
+    // Discards only unencoded PCM and its timestamp at an explicit capture
+    // boundary. Keeps codec prediction/configuration and does not reopen an
+    // encoder that was already flushed. The next input starts a new timeline.
+    virtual void discard_pending() = 0;
 
     virtual uint32_t sample_rate() const noexcept = 0;
     virtual uint16_t channels() const noexcept = 0;
@@ -202,7 +211,11 @@ public:
     // underrun signal, not an error. The sample-accurate variant exists
     // because the DSP adds a partial-frame delay of its own.
     bool read_delayed(size_t frames, uint32_t delay_ms, int16_t* out) const;
-    bool read_delayed_frames(size_t frames, size_t delay_frames, int16_t* out) const;
+    // capture_end_us, when supplied, is the exclusive end of the near-end
+    // block on the steady clock. Delayed delivery must not move this read to
+    // processing time. Untimed references still use their logical playhead.
+    bool read_delayed_frames(size_t frames, size_t delay_frames, int16_t* out,
+                             std::optional<int64_t> capture_end_us = {}) const;
 
     // Single-owner activation, kept for the DSP tests and simple callers.
     // Acquire/release is the lifetime mechanism for shared players; a legacy
@@ -226,10 +239,12 @@ struct AudioDspConfig {
     // create() fail instead of silently passing audio through.
     bool echo_cancellation = false;
     bool noise_suppression = false;
-    // How far back the reference is read, and the adaptive filter length
-    // (200 ms, fixed in the implementation). The default lines the reference
-    // up with the player's lead and the endpoint buffer.
-    uint32_t reference_delay_ms = 120;
+    // Extra delay before reading the reference, in addition to the adaptive
+    // filter's 200 ms acoustic tail. Render timestamps already include the
+    // player's lead and endpoint padding; adding that lead again would make
+    // the reference older than a short echo. Untimed callers may set their
+    // own delay explicitly.
+    uint32_t reference_delay_ms = 0;
     std::shared_ptr<AudioReference> reference;
 };
 
@@ -255,7 +270,10 @@ public:
     // `samples` holds `frames` interleaved near-end frames. `in` and `out` may
     // be the same buffer. The number of samples is unchanged; a trailing
     // partial frame is held until the next call.
-    void process(int16_t* samples, size_t frames);
+    // An optional steady-clock capture end aligns AEC even when the endpoint
+    // delivers old packets in a burst. A timestamp gap resets partial frames.
+    void process(int16_t* samples, size_t frames,
+                 std::optional<int64_t> capture_end_us = {});
 
     // Drops the partial frame and resets the adaptive filter. Used when the
     // capture endpoint is reopened.
@@ -297,7 +315,8 @@ struct LoopbackCaptureConfig {
 
 struct AudioCaptureStats {
     uint64_t packets = 0;          // packets queued for the session
-    uint64_t dropped = 0;          // packets dropped because a queue was full
+    uint64_t dropped = 0;          // queued packets dropped on overflow or a
+                                  // capture discontinuity/device close
     uint64_t stale_dropped = 0;    // packets discarded after waiting past the
                                    // shared queue's age budget
     uint64_t silence_frames = 0;   // device frames detected as silence
@@ -337,12 +356,18 @@ public:
     // empty. Call from one thread (the host loop).
     virtual bool take_packet(EncodedAudio& packet) = 0;
 
+    // Thread-safe generation of packets currently accepted by this source.
+    // Sources without recoverable boundaries use the default generation zero.
+    // A boundary clears the source queue and advances this under the same lock;
+    // each produced packet carries the generation in which it was queued.
+    virtual uint64_t capture_generation() const { return 0; }
+
     // True once capture stopped on a device or encoder failure; error() then
     // says what happened. The host turns audio off for the rest of the session.
     virtual bool failed() const = 0;
     virtual std::string error() const = 0;
 
-    // The format actually opened, including the AAC decoder config. `enabled`
+    // The format actually opened, including the OpusHead config. `enabled`
     // is true when capture is available; callers announce this after a
     // successful create().
     virtual AudioInfo info() const = 0;

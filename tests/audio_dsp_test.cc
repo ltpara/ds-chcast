@@ -47,7 +47,7 @@ struct Signal {
 // White noise far end, a delayed/filtered copy as the echo, and optional
 // double talk in the middle. Everything is at 48 kHz mono.
 Signal make_echo_scene(size_t frames, size_t double_talk_start, size_t double_talk_frames,
-                       bool with_speech) {
+                       bool with_speech, size_t echo_delay = kEchoDelay) {
     Signal signal;
     signal.far_pcm.resize(frames);
     signal.near_pcm.resize(frames);
@@ -60,10 +60,10 @@ Signal make_echo_scene(size_t frames, size_t double_talk_start, size_t double_ta
     }
     for (size_t frame = 0; frame < frames; ++frame) {
         double echo = 0.0;
-        if (frame >= kEchoDelay) {
-            echo = kEchoGain * signal.far_pcm[frame - kEchoDelay];
-            if (frame > kEchoDelay) {
-                echo += 0.2 * signal.far_pcm[frame - kEchoDelay - 1];
+        if (frame >= echo_delay) {
+            echo = kEchoGain * signal.far_pcm[frame - echo_delay];
+            if (frame > echo_delay) {
+                echo += 0.2 * signal.far_pcm[frame - echo_delay - 1];
             }
         }
         double talk = 0.0;
@@ -205,6 +205,30 @@ void test_echo_cancellation() {
     }
 }
 
+void test_default_audible_reference_delay() {
+    // Endpoint render timestamps already account for the playback queue. A
+    // logical sample clock models audio audible now, with a 20 ms acoustic
+    // echo; adding the old queue lead makes the reference older than its echo.
+    const Signal scene = make_echo_scene(kRate * 6, kRate * 2, kRate, true, kRate * 20 / 1000);
+    auto reference = std::make_shared<chast::AudioReference>();
+    reference->set_active(true);
+    chast::AudioDspConfig config;
+    config.echo_cancellation = true;
+    config.reference = reference;
+    std::string error;
+    auto dsp = chast::AudioPreprocessor::create(config, &error);
+    check(dsp != nullptr, "the default DSP opens for audible-time playback reference");
+    if (!dsp) return;
+    const auto output = process_scene(scene, *dsp, *reference, kFrame);
+    const double near_energy = energy(scene.near_pcm.data(), kRate * 4, kRate * 2, 1);
+    const double out_energy = energy(output.data(), kRate * 4, kRate * 2, 1);
+    const double erle = 10.0 * std::log10((near_energy + 1e-12) / (out_energy + 1e-12));
+    const double talk = correlation(output, scene.speech, kRate * 2, kRate);
+    std::printf("     audible-time default ERLE %.2f dB, double-talk correlation %.3f\n", erle, talk);
+    check(erle >= 20.0, "default reference timing cancels a short acoustic echo by at least 20 dB");
+    check(talk >= 0.9, "default audible reference preserves near-end double talk");
+}
+
 void test_reference_producers() {
     auto reference = std::make_shared<chast::AudioReference>();
     reference->acquire();
@@ -259,6 +283,104 @@ void test_reference_producers() {
     }
     check(wrap_ok, "a later lap overwrites stale samples instead of remixing them");
     wrapped_reference->release();
+}
+
+void test_capture_timestamp_alignment() {
+    // Render PCM is already queued well ahead of the capture being processed.
+    // Vary that backlog independently of the capture sample clock. An untimed
+    // oracle sees exactly the corresponding reference and must agree with the
+    // timestamped path even when endpoint blocks split 10 ms DSP frames.
+    const auto scene = make_echo_scene(kRate * 6, kRate * 2, kRate, true, kRate * 20 / 1000);
+    for (const size_t block : {size_t{480}, size_t{317}}) {
+        auto timed = std::make_shared<chast::AudioReference>();
+        auto logical = std::make_shared<chast::AudioReference>();
+        auto silent_reference = std::make_shared<chast::AudioReference>();
+        timed->acquire();
+        logical->set_active(true);
+        silent_reference->set_active(true);
+        chast::AudioDspConfig config;
+        config.echo_cancellation = true;
+        config.reference = timed;
+        std::string error;
+        auto dsp = chast::AudioPreprocessor::create(config, &error);
+        config.reference = logical;
+        auto oracle = chast::AudioPreprocessor::create(config, &error);
+        config.reference = silent_reference;
+        auto speech_oracle = chast::AudioPreprocessor::create(config, &error);
+        check(dsp && oracle && speech_oracle, "timestamped and logical reference DSPs open");
+        if (!dsp || !oracle || !speech_oracle) continue;
+        auto output = scene.near_pcm, expected = scene.near_pcm;
+        auto buffered_speech = scene.speech;
+        const std::vector<int16_t> silence(block, 0);
+        const auto base_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count() + 500;
+        size_t pushed = 0;
+        for (size_t offset = 0; offset < output.size(); offset += block) {
+            const size_t frames = (std::min)(block, output.size() - offset);
+            const size_t ahead = kRate * (((offset / kRate) % 2) ? 170 : 60) / 1000;
+            while (pushed < (std::min)(offset + frames + ahead, output.size())) {
+                const size_t count = (std::min)(kFrame, output.size() - pushed);
+                timed->push_rendered(scene.far_pcm.data() + pushed, count, 1,
+                                     base_ms + static_cast<int64_t>(pushed * 1000 / kRate));
+                pushed += count;
+            }
+            logical->push(scene.far_pcm.data() + offset, frames, 1);
+            oracle->process(expected.data() + offset, frames);
+            silent_reference->push(silence.data(), frames, 1);
+            speech_oracle->process(buffered_speech.data() + offset, frames);
+            const int64_t end_us = base_ms * 1000 +
+                static_cast<int64_t>(((offset + frames) * 1000000 + kRate - 1) / kRate);
+            dsp->process(output.data() + offset, frames, end_us);
+        }
+        check(output == expected, "capture timestamps match sample-exact logical AEC despite varying delivery delay");
+        const double near_energy = energy(scene.near_pcm.data(), kRate * 4, kRate * 2, 1);
+        const double out_energy = energy(output.data(), kRate * 4, kRate * 2, 1);
+        const double erle = 10.0 * std::log10((near_energy + 1e-12) / (out_energy + 1e-12));
+        const double talk = correlation(output, buffered_speech, kRate * 2, kRate);
+        std::printf("     capture-stamped block %zu ERLE %.2f dB, double-talk correlation %.3f\n", block, erle, talk);
+        check(erle >= 20.0, "delayed capture retains at least 20 dB echo suppression");
+        // Compare with speech passed through the same partial-frame buffering,
+        // so this measures speech preservation rather than startup latency.
+        check(talk >= 0.9, "delayed capture preserves double talk");
+        check(dsp->stats().reference_underruns == 0, "capture-time reads find the complete retained reference");
+        timed->release();
+    }
+}
+
+void test_capture_discontinuity_and_reference_holes() {
+    for (const int64_t next_end_us : {int64_t{1060000}, int64_t{990000}}) {
+        auto reference = std::make_shared<chast::AudioReference>();
+        reference->set_active(true);
+        const std::vector<int16_t> far_pcm(kRate, 0);
+        reference->push(far_pcm.data(), far_pcm.size(), 1);
+        chast::AudioDspConfig config;
+        config.echo_cancellation = true;
+        config.reference = reference;
+        std::string error;
+        auto dsp = chast::AudioPreprocessor::create(config, &error);
+        auto fresh = chast::AudioPreprocessor::create(config, &error);
+        if (!dsp || !fresh) { check(false, "discontinuity DSPs open"); continue; }
+        std::vector<int16_t> held(317, 4000);
+        dsp->process(held.data(), held.size(), 1006605);
+        const auto resets = dsp->stats().resets;
+        std::vector<int16_t> after(kFrame, 0), expected(kFrame, 0);
+        dsp->process(after.data(), after.size(), next_end_us);
+        fresh->process(expected.data(), expected.size(), next_end_us);
+        check(after == expected && dsp->stats().resets > resets,
+              "capture gaps and backward timestamps discard old partial frames");
+    }
+    auto reference = std::make_shared<chast::AudioReference>();
+    reference->acquire();
+    const auto base = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count() + 100;
+    const std::vector<int16_t> pcm(kFrame, 1234);
+    reference->push_rendered(pcm.data(), pcm.size(), 1, base);
+    reference->push_rendered(pcm.data(), pcm.size(), 1, base + 20);
+    int16_t hole[2] = {100, 100};
+    check(!reference->read_delayed_frames(1, 0, hole, (base + 15) * 1000) &&
+          hole[0] == 0 && hole[1] == 0,
+          "a missing timestamped reference span is an underrun, not valid silence");
+    reference->release();
 }
 
 void test_clipped_reference_stays_time_aligned() {
@@ -478,6 +600,9 @@ void test_stereo_and_partial_blocks() {
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     test_echo_cancellation();
+    test_default_audible_reference_delay();
+    test_capture_timestamp_alignment();
+    test_capture_discontinuity_and_reference_holes();
     test_reference_producers();
     test_clipped_reference_stays_time_aligned();
     test_inactive_reference();

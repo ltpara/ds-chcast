@@ -374,26 +374,6 @@ bool write_clipboard(const ClipboardContent& content, std::string* error) {
     };
     std::vector<Staged> staged;
     staged.reserve(content.formats.size() * 2);
-    // Prepare every handle before EmptyClipboard(). A preparation failure must
-    // leave the clipboard alone; once it is emptied nothing may fail.
-    // Text goes in last: a paste target that knows none of the richer
-    // formats should still find the plain fallback.
-    for (auto it = content.formats.rbegin(); it != content.formats.rend(); ++it) {
-        // PNG is exposed under both the de-facto "PNG" name and the MIME name.
-        // SetClipboardData transfers ownership, so every target format gets an
-        // independent HGLOBAL rather than sharing one handle.
-        for (UINT format : win32_formats(it->format)) {
-            HGLOBAL handle = nullptr;
-            if (format == CF_UNICODETEXT) {
-                handle = make_text(it->data);
-            } else if (format != 0) {
-                handle = make_global(it->data);
-            }
-            if (handle != nullptr) {
-                staged.push_back({format, handle});
-            }
-        }
-    }
     auto release = [&staged] {
         for (const Staged& item : staged) {
             if (item.handle != nullptr) {
@@ -402,11 +382,38 @@ bool write_clipboard(const ClipboardContent& content, std::string* error) {
         }
         staged.clear();
     };
-    if (staged.empty()) {
-        if (error) {
-            *error = "the clipboard item could not be prepared";
-        }
+    const auto preparation_failed = [&] {
+        release();
+        if (error) *error = "the clipboard item could not be prepared";
         return false;
+    };
+    // Prepare every handle before EmptyClipboard(). A preparation failure must
+    // leave the clipboard alone. After clearing, the OS may still reject an
+    // individual format; keep any others it accepts as usable fallbacks.
+    // Text goes in last: a paste target that knows none of the richer
+    // formats should still find the plain fallback.
+    for (auto it = content.formats.rbegin(); it != content.formats.rend(); ++it) {
+        // File lists use their own writer; they have no native rich handle.
+        if (it->format == ClipboardFormat::FileList) continue;
+        const auto formats = win32_formats(it->format);
+        if (formats.empty()) return preparation_failed();
+        // PNG is exposed under both the de-facto "PNG" name and the MIME name.
+        // SetClipboardData transfers ownership, so every target format gets an
+        // independent HGLOBAL rather than sharing one handle.
+        for (UINT format : formats) {
+            if (format == 0) return preparation_failed();
+            HGLOBAL handle = nullptr;
+            if (format == CF_UNICODETEXT) {
+                handle = make_text(it->data);
+            } else if (format != 0) {
+                handle = make_global(it->data);
+            }
+            if (handle == nullptr) return preparation_failed();
+            staged.push_back({format, handle});
+        }
+    }
+    if (staged.empty()) {
+        return preparation_failed();
     }
     if (!open_clipboard()) {
         release();

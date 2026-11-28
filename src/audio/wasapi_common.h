@@ -25,6 +25,7 @@ extern "C" {
 
 #include "chast/com_ptr.h"
 #include "chast/error.h"
+#include "capture_timing.h"
 
 namespace chast::wasapi {
 
@@ -32,6 +33,22 @@ inline int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
+}
+
+inline std::optional<int64_t> capture_start_us(uint64_t packet_hns, DWORD flags) {
+    if ((flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) != 0) return {};
+    LARGE_INTEGER frequency{}, counter{};
+    if (!QueryPerformanceFrequency(&frequency)) return {};
+    const auto before = std::chrono::steady_clock::now();
+    if (!QueryPerformanceCounter(&counter)) return {};
+    const auto after = std::chrono::steady_clock::now();
+    // A scheduling pause while sampling the clock pair makes its offset
+    // uncertain. Fall back for this packet instead of guessing an AEC time.
+    if (after - before > std::chrono::milliseconds(2)) return {};
+    const int64_t steady_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        (before + (after - before) / 2).time_since_epoch()).count();
+    return audio_capture_timing::capture_start_us(packet_hns, counter.QuadPart,
+                                                  frequency.QuadPart, steady_us);
 }
 
 // The endpoint's persistent id, used to notice that the user moved the default

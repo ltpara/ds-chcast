@@ -101,10 +101,12 @@ class DisplayStreamBridge {
   static Future<bool> openWindow(
     int streamId, {
     String peerId = '',
+    int? topologyRevision,
     RecordingUploadContext? recordingUploadContext,
   }) async =>
       await _channel.invokeMethod<bool>('openDisplayWindow', <String, Object>{
         'stream': streamId,
+        'topologyRevision': ?topologyRevision,
         'peerId': peerId,
         if (recordingUploadContext != null)
           'recordingUploadContext': jsonEncode(recordingUploadContext.toJson()),
@@ -116,12 +118,14 @@ class DisplayStreamBridge {
 
   static Future<bool> capture({
     required int requestId,
+    int? topologyRevision,
     List<int> add = const <int>[],
     List<int> sub = const <int>[],
     List<int> set = const <int>[],
   }) async =>
       await _channel.invokeMethod<bool>('captureDisplays', <String, Object>{
         'requestId': requestId,
+        'topologyRevision': ?topologyRevision,
         'add': add,
         'sub': sub,
         'set': set,

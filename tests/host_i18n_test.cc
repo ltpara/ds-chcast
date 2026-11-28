@@ -10,6 +10,7 @@
 #include <string>
 
 #include "i18n.h"
+#include "display_recovery_text.h"
 
 namespace {
 
@@ -94,6 +95,24 @@ bool is_english(const wchar_t* source, const wchar_t* wanted, const char* what) 
 void test_environment_override() {
     _wputenv_s(L"CHAST_UI_LANGUAGE", L"en");
     chast::host::load_ui_language();
+    chast::DisplayRecoveryState recovery;
+    check(chast::host::display_recovery_text(recovery) == L"Display recovery status unknown", "unknown display state is not restored");
+    recovery.occupancy_known = true;
+    check(chast::host::display_recovery_text(recovery).empty(), "empty queue without completion evidence has no success text");
+    recovery.pending = 1;
+    check(chast::host::display_recovery_text(recovery) == L"Pending display restorations: 1", "pending display restore has translated count");
+    recovery.pending = 0; recovery.restored = 2; recovery.modes_busy = true;
+    check(chast::host::display_recovery_text(recovery) == L"Temporary resolutions in use or restoring", "remaining independent occupancy outranks prior successes");
+    recovery.modes_busy = false;
+    check(chast::host::display_recovery_text(recovery) == L"Completed resolution restorations: 2", "only counted completed restorations are reported");
+    recovery.skipped = 1;
+    check(chast::host::display_recovery_text(recovery) == L"External display changes preserved", "external edits are not described as restored");
+    recovery = {}; recovery.occupancy_known = true; recovery.topology_pending = 2; recovery.pending = 1;
+    check(chast::host::display_recovery_text(recovery) == L"Pending display restorations: 3", "mode and topology pending counts are both visible");
+    recovery.pending = recovery.topology_pending = 0; recovery.topology_restored = 1;
+    check(chast::host::display_recovery_text(recovery) == L"Completed display layout restorations: 1", "topology success is named separately from mode recovery");
+    recovery.topology_skipped = 1;
+    check(chast::host::display_recovery_text(recovery) == L"External display changes preserved", "topology skip outranks historical success");
     is_english(L"允许", L"Allow", "override: 允许 renders in English");
     is_english(L"键盘与鼠标", L"Keyboard and mouse", "override: 键盘与鼠标 renders in English");
     is_english(L" · 设备 ID ", L" · Device ID ", "override: a spaced fragment keeps its spaces");

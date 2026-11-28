@@ -20,6 +20,7 @@ import '../view_scale.dart';
 import '../view_scroll.dart';
 import '../widgets/keyboard_mode_button.dart';
 import '../widgets/display_stream_view.dart';
+import '../widgets/display_recovery_notice.dart';
 import '../widgets/remote_view.dart';
 import '../widgets/view_scale_controls.dart';
 
@@ -68,6 +69,7 @@ class _DisplayWindowPageState extends State<DisplayWindowPage>
   int _captureGeneration = 0;
   bool _localKeyboardUnavailable = false;
   bool _fullscreen = false;
+  bool _fullscreenChanging = false;
   ViewerKeyboardMode _keyboardMode = ViewerKeyboardMode.physical;
   bool _keyboardChanging = false;
   ViewFit _fit = ViewFit.adaptive;
@@ -151,6 +153,7 @@ class _DisplayWindowPageState extends State<DisplayWindowPage>
       if (!mounted || _closing) return;
       _watchMediaFailures(_status, status);
       _status = status;
+      if (!_fullscreenChanging) _fullscreen = status.fullscreen;
       await _displays.refresh();
       if (!mounted || _closing) return;
       if (!status.isLive ||
@@ -179,6 +182,21 @@ class _DisplayWindowPageState extends State<DisplayWindowPage>
       /* Session is closing. */
     } on MissingPluginException {
       /* Engine has already detached. */
+    }
+  }
+
+  Future<void> _toggleFullscreen() async {
+    if (_closing || _fullscreenChanging) return;
+    setState(() => _fullscreenChanging = true);
+    try {
+      final value = await ViewerBridge.setFullscreen(!_fullscreen);
+      if (mounted && !_closing) setState(() => _fullscreen = value);
+    } on PlatformException catch (error) {
+      _showMediaFeedback(error.message ?? tr('无法切换全屏'));
+    } on MissingPluginException {
+      // The native engine may already have detached.
+    } finally {
+      if (mounted && !_closing) setState(() => _fullscreenChanging = false);
     }
   }
 
@@ -381,7 +399,12 @@ class _DisplayWindowPageState extends State<DisplayWindowPage>
     }
   }
 
-  Future<void> _openAudioOutputMenu(BuildContext buttonContext) async {
+  Future<void> _openAudioOutputMenu(
+    BuildContext buttonContext, {
+    bool voice = false,
+  }) async {
+    bool available() => voice ? _status.acceptsVoiceCall : _status.acceptsAudio;
+    if (_closing || !available() || _audioMenuChanging) return;
     final List<ViewerAudioOutput> devices;
     try {
       devices = await ViewerBridge.listAudioOutputs();
@@ -391,7 +414,7 @@ class _DisplayWindowPageState extends State<DisplayWindowPage>
     } on MissingPluginException {
       return;
     }
-    if (!buttonContext.mounted) return;
+    if (!buttonContext.mounted || _closing || !available()) return;
     final RenderBox? box = buttonContext.findRenderObject() as RenderBox?;
     if (box == null) return;
     final Offset origin = box.localToGlobal(Offset.zero);
@@ -410,7 +433,7 @@ class _DisplayWindowPageState extends State<DisplayWindowPage>
           id: '',
           title: tr('系统默认输出'),
           detail: tr('跟随 Windows 默认设备'),
-          selected: _status.audioDevice.isEmpty,
+          selected: (voice ? _status.voiceDevice : _status.audioDevice).isEmpty,
           icon: Icons.speaker_rounded,
         ),
         for (final ViewerAudioOutput device in devices)
@@ -418,12 +441,22 @@ class _DisplayWindowPageState extends State<DisplayWindowPage>
             id: device.id,
             title: device.label,
             detail: device.isDefault ? tr('系统默认设备') : tr('输出设备'),
-            selected: device.id == _status.audioDevice,
+            selected:
+                device.id ==
+                (voice ? _status.voiceDevice : _status.audioDevice),
             icon: Icons.volume_up_rounded,
           ),
       ],
     );
-    if (selected == null || !mounted || _closing) return;
+    if (selected == null ||
+        !mounted ||
+        _closing ||
+        !available() ||
+        _audioMenuChanging ||
+        (selected == (voice ? _status.voiceDevice : _status.audioDevice) &&
+            (voice ? _status.voicePlaybackEnabled : _status.audioEnabled))) {
+      return;
+    }
     setState(() => _audioMenuChanging = true);
     try {
       if (!await ViewerBridge.selectAudioOutput(selected)) {
@@ -439,6 +472,9 @@ class _DisplayWindowPageState extends State<DisplayWindowPage>
   }
 
   Future<void> _openMicrophoneMenu(BuildContext buttonContext) async {
+    if (_closing || !_status.acceptsMicrophone || _microphoneMenuChanging) {
+      return;
+    }
     final List<ViewerMicrophoneDevice> devices;
     try {
       devices = await ViewerBridge.listMicrophones();
@@ -448,7 +484,11 @@ class _DisplayWindowPageState extends State<DisplayWindowPage>
     } on MissingPluginException {
       return;
     }
-    if (!buttonContext.mounted) return;
+    if (!buttonContext.mounted || _closing || !_status.acceptsMicrophone) {
+      return;
+    }
+    final bool menuAec = _status.audioAec;
+    final bool menuNoiseSuppression = _status.audioNoiseSuppression;
     final RenderBox? box = buttonContext.findRenderObject() as RenderBox?;
     if (box == null) return;
     final Offset origin = box.localToGlobal(Offset.zero);
@@ -493,17 +533,23 @@ class _DisplayWindowPageState extends State<DisplayWindowPage>
           ),
       ],
     );
-    if (selected == null || !mounted || _closing) return;
+    if (selected == null ||
+        !mounted ||
+        _closing ||
+        !_status.acceptsMicrophone ||
+        _microphoneMenuChanging) {
+      return;
+    }
     setState(() => _microphoneMenuChanging = true);
     try {
       if (selected is _DisplayMicrophoneSetting) {
-        final bool aec = selected == _DisplayMicrophoneSetting.aec
-            ? !_status.audioAec
-            : _status.audioAec;
-        final bool noiseSuppression =
+        final bool? aec = selected == _DisplayMicrophoneSetting.aec
+            ? !menuAec
+            : null;
+        final bool? noiseSuppression =
             selected == _DisplayMicrophoneSetting.noiseSuppression
-            ? !_status.audioNoiseSuppression
-            : _status.audioNoiseSuppression;
+            ? !menuNoiseSuppression
+            : null;
         if (!await ViewerBridge.setAudioProcessing(
           aec: aec,
           noiseSuppression: noiseSuppression,
@@ -1041,7 +1087,12 @@ class _DisplayWindowPageState extends State<DisplayWindowPage>
     _move(p, _buttons);
     unawaited(
       _quiet(
-        ViewerBridge.sendGesture(zoom: zoom, x: x, y: y, modifiers: _modifiers),
+        ViewerBridge.sendGesture(
+          zoom: zoom,
+          x: zoom ? x : _mouseMapping.wheelX(x),
+          y: zoom ? y : _mouseMapping.wheelY(y),
+          modifiers: _modifiers,
+        ),
       ),
     );
   }
@@ -1166,12 +1217,9 @@ class _DisplayWindowPageState extends State<DisplayWindowPage>
             onScrollChanged: _setScrollStyle,
           ),
           IconButton(
-            tooltip: tr('全屏'),
+            tooltip: tr(_fullscreen ? '退出全屏' : '全屏'),
             icon: Icon(_fullscreen ? Icons.fullscreen_exit : Icons.fullscreen),
-            onPressed: () async {
-              final value = await ViewerBridge.setFullscreen(!_fullscreen);
-              if (mounted) setState(() => _fullscreen = value);
-            },
+            onPressed: _fullscreenChanging ? null : _toggleFullscreen,
           ),
           IconButton(
             tooltip: tr('关闭窗口'),
@@ -1184,6 +1232,7 @@ class _DisplayWindowPageState extends State<DisplayWindowPage>
         children: [
           if (_error.isNotEmpty)
             Text(_error, style: const TextStyle(color: Colors.orangeAccent)),
+          DisplayRecoveryNotice(status: _status),
           Expanded(
             child: Focus(
               focusNode: _focus,
@@ -1263,7 +1312,8 @@ class _DisplayWindowPageState extends State<DisplayWindowPage>
               icon: _status.audioMuted
                   ? Icons.volume_off_rounded
                   : Icons.volume_up_rounded,
-              active: _status.acceptsAudio && !_status.audioMuted,
+              active:
+                  _status.audioEnabled && _status.isLive && !_status.audioMuted,
               disabled: !_status.acceptsAudio,
               changing: _audioChanging || _audioMenuChanging,
               onPressed: () => unawaited(_toggleAudioMute()),
@@ -1292,19 +1342,25 @@ class _DisplayWindowPageState extends State<DisplayWindowPage>
                   ? tr('服务端未开放语音通话')
                   : _status.voicePending
                   ? tr('正在接通主机麦克风…')
+                  : _status.voiceEnabled && !_status.voicePlaybackEnabled
+                  ? tr('语音输出不可用（点击结束，长按选择设备）')
                   : _status.voiceEnabled
-                  ? tr('结束语音通话')
-                  : tr('收听主机麦克风'),
-              icon: _status.voiceEnabled
+                  ? tr('结束语音通话（长按选择输出设备）')
+                  : tr('收听主机麦克风（长按选择输出设备）'),
+              icon: _status.voiceEnabled && !_status.voicePlaybackEnabled
+                  ? Icons.phone_disabled_rounded
+                  : _status.voiceEnabled
                   ? Icons.phone_in_talk_rounded
                   : Icons.phone_outlined,
-              active: _status.voiceEnabled,
+              active: _status.voiceEnabled && _status.voicePlaybackEnabled,
               disabled:
                   !_status.isLive ||
                   (_status.voicePending) ||
                   (!_status.acceptsVoiceCall && !_status.voiceEnabled),
               changing: _voiceChanging,
               onPressed: () => unawaited(_toggleVoiceCall()),
+              onLongPress: (context) =>
+                  unawaited(_openAudioOutputMenu(context, voice: true)),
             ),
             _mediaButton(
               tooltip: _status.recording

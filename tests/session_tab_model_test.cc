@@ -57,10 +57,38 @@ void TestLabels() {
   Check(Disambiguator(tabs.front(), tabs).empty(),
         "suffix is removed when no collision remains");
 }
+
+void TestRelativeSelection() {
+  SessionTabModel model;
+  const auto first = model.Add();
+  const auto second = model.Add();
+  const auto third = model.Add();
+  Check(first && second && third, "relative selection fixture has three tabs");
+  if (!first || !second || !third) return;
+
+  Check(model.Select(*first), "relative selection fixture selects its first tab");
+  Check(model.SelectRelative(false) && model.selected() == second,
+        "next-tab selection advances from the active tab");
+  Check(model.SelectRelative(true) && model.selected() == first,
+        "previous-tab selection returns to the first tab");
+  Check(model.SelectRelative(true) && model.selected() == third,
+        "previous-tab selection wraps from the first tab to the last");
+  Check(model.BeginClose(*first), "relative selection can skip a closing tab");
+  Check(model.SelectRelative(false) && model.selected() == *second,
+        "relative selection skips a closing tab while wrapping");
+  Check(model.SelectRelative(true) && model.selected() == *third,
+        "reverse relative selection skips a closing tab");
+  Check(model.Remove(*first), "closing tab can be removed after navigation");
+  Check(model.BeginClose(*second) && model.Remove(*second),
+        "relative selection fixture can retain a single live tab");
+  Check(!model.SelectRelative(false) && model.selected() == *third,
+        "single remaining tab does not navigate to itself");
+}
 }  // namespace
 
 int main() {
   TestLabels();
+  TestRelativeSelection();
   SessionTabModel model;
   const auto first = model.Add();
   const auto second = model.Add();

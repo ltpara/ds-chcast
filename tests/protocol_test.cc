@@ -629,12 +629,14 @@ void test_hello_ack() {
 
     chast::ServerInfo got;
     std::string error;
+    sent.display_topology_revision = 0x8877665544332211ULL;
     const bool parsed = chast::parse_hello_ack(payload_of(chast::make_hello_ack(sent)), got, &error);
     check(parsed, "HelloAck round-trips");
     if (!parsed) {
         std::printf("     %s\n", error.c_str());
         return;
     }
+    check(got.display_topology_revision == sent.display_topology_revision, "HelloAck preserves topology revision");
     check(got.codec == sent.codec, "HelloAck keeps the codec");
     check(got.width == sent.width && got.height == sent.height, "HelloAck keeps the size");
     check(got.source_width == 2560 && got.source_height == 1440,
@@ -805,29 +807,29 @@ void test_hello_ack() {
     rejects_ack(std::move(bad_audio_rate), "a HelloAck with a bad audio rate is rejected");
 
     std::vector<uint8_t> no_source = ack_payload();
-    no_source.resize(no_source.size() - 4);
+    no_source.resize(no_source.size() - 17);
     rejects_ack(std::move(no_source), "a HelloAck without the source size is rejected");
     std::vector<uint8_t> empty_source = ack_payload();
-    empty_source[empty_source.size() - 4] = 0;
-    empty_source[empty_source.size() - 3] = 0;
-    empty_source[empty_source.size() - 2] = 0;
-    empty_source[empty_source.size() - 1] = 0;
+    empty_source[empty_source.size() - 17] = 0;
+    empty_source[empty_source.size() - 16] = 0;
+    empty_source[empty_source.size() - 15] = 0;
+    empty_source[empty_source.size() - 14] = 0;
     rejects_ack(std::move(empty_source), "a HelloAck with an empty source picture is rejected");
 
     std::vector<uint8_t> mask_mismatch = ack_payload();
-    mask_mismatch[mask_mismatch.size() - 5] = 0x03;  // flags still say audio too
-    mask_mismatch[mask_mismatch.size() - 4] = 0;
-    mask_mismatch[mask_mismatch.size() - 3] = 0;
-    mask_mismatch[mask_mismatch.size() - 2] = 0;
+    mask_mismatch[mask_mismatch.size() - 13] = 0x03;  // flags still say audio too
+    mask_mismatch[mask_mismatch.size() - 12] = 0;
+    mask_mismatch[mask_mismatch.size() - 11] = 0;
+    mask_mismatch[mask_mismatch.size() - 10] = 0;
     rejects_ack(std::move(mask_mismatch),
                 "a HelloAck whose permission mask disagrees with its flags is rejected");
     std::vector<uint8_t> unknown_permissions = ack_payload();
     // The mask is the last four bytes before the mode byte; bit 15 is the
     // highest permission the protocol defines, so bit 16 is unknown.
-    unknown_permissions[unknown_permissions.size() - 5] = 0x00;
-    unknown_permissions[unknown_permissions.size() - 4] = 0x00;
-    unknown_permissions[unknown_permissions.size() - 3] = 0x01;
-    unknown_permissions[unknown_permissions.size() - 2] = 0x00;
+    unknown_permissions[unknown_permissions.size() - 13] = 0x00;
+    unknown_permissions[unknown_permissions.size() - 12] = 0x00;
+    unknown_permissions[unknown_permissions.size() - 11] = 0x01;
+    unknown_permissions[unknown_permissions.size() - 10] = 0x00;
     rejects_ack(std::move(unknown_permissions),
                 "a HelloAck granting unknown permissions is rejected");
 
@@ -972,7 +974,7 @@ void test_control_only_hello_ack() {
 
     std::vector<uint8_t> payload =
         payload_of(chast::make_hello_ack(control_info(chast::SessionMode::Terminal)));
-    payload.back() = 5;
+    payload[payload.size() - 9] = 5; // session mode precedes the v82 revision
     chast::ServerInfo dropped;
     std::string error;
     check(!chast::parse_hello_ack(payload, dropped, &error),
@@ -1911,6 +1913,19 @@ void test_privacy_mode() {
 void test_display_switch() {
     std::string error;
     uint16_t display = chast::kDisplayAuto;
+    uint64_t request_id = 0;
+    uint64_t revision = 0;
+    check(chast::parse_switch_display(payload_of(chast::make_switch_display(3, 5, 0x8877665544332211ULL)),
+          display, &error, &request_id, &revision) && request_id == 5 && revision == 0x8877665544332211ULL,
+          "SwitchDisplay carries an independent 64-bit topology revision");
+    auto old_switch = payload_of(chast::make_switch_display(3, 5, 9));
+    old_switch.resize(old_switch.size() - 8);
+    check(!chast::parse_switch_display(old_switch, display, &error), "v81 indexed switch is rejected");
+    check(chast::parse_switch_display(payload_of(chast::make_switch_display(3, 0x1122334455667788ULL)),
+          display, &error, &request_id) && display == 3 && request_id == 0x1122334455667788ULL,
+          "SwitchDisplay round-trips all 64 request-id bits");
+    check(!chast::parse_switch_display(std::vector<uint8_t>{3, 0}, display, &error, &request_id),
+          "v79 switch without a request id is rejected");
     check(chast::parse_switch_display(payload_of(chast::make_switch_display(3)), display,
                                       &error) &&
               display == 3,
@@ -1931,6 +1946,11 @@ void test_display_switch() {
     uint16_t result_index = 0;
     chast::DisplaySwitchCode code = chast::DisplaySwitchCode::Busy;
     std::string reason;
+    check(chast::parse_display_switch_result(payload_of(chast::make_display_switch_result(
+          2, chast::DisplaySwitchCode::Failed, "failure", 0x8877665544332211ULL)),
+          result_index, code, reason, &error, &request_id) && result_index == 2 &&
+          request_id == 0x8877665544332211ULL && reason == "failure" && code == chast::DisplaySwitchCode::Failed,
+          "switch refusal echoes its full request id");
     check(chast::parse_display_switch_result(
               payload_of(chast::make_display_switch_result(
                   2, chast::DisplaySwitchCode::Ok, std::string())),
@@ -1971,12 +1991,13 @@ void test_display_switch() {
     overlong[3] = static_cast<uint8_t>(overlong_size & 0xFFu);
     overlong[4] = static_cast<uint8_t>(overlong_size >> 8);
     overlong.resize(5 + overlong_size, 'a');
+    overlong.resize(overlong.size() + 8, 0);
     check(!chast::parse_display_switch_result(
               payload_of(chast::make_control(chast::ControlType::DisplaySwitchResult, overlong)),
               result_index, code, reason, &error),
           "DisplaySwitchResult with an over-long reason is rejected");
 
-    std::vector<uint8_t> malformed(6, 0);
+    std::vector<uint8_t> malformed(14, 0);
     malformed[3] = 1;
     malformed[5] = 0xFF;
     check(!chast::parse_display_switch_result(
@@ -1995,6 +2016,16 @@ void test_display_switch() {
 void test_display_follow() {
     std::string error;
     uint8_t flags = 0xFF;
+    uint64_t request_id = 0;
+    constexpr uint64_t id = 0x8877665544332211ULL;
+    check(chast::parse_set_display_follow(payload_of(chast::make_set_display_follow(1, id)),
+          flags, &error, &request_id) && request_id == id && flags == 1, "follow preserves all request id bits");
+    chast::DisplayFollowState tagged{0, chast::DisplayFollowCode::Failed, "refused", id}, decoded;
+    check(chast::parse_display_follow_state(payload_of(chast::make_display_follow_state(tagged)), decoded, &error) &&
+          decoded.request_id == id && decoded.reason == "refused", "follow refusal echoes request id");
+    auto old_follow = payload_of(chast::make_display_follow_state(tagged));
+    old_follow.resize(old_follow.size() - 8);
+    check(!chast::parse_display_follow_state(old_follow, decoded, &error), "v80 follow reply is rejected");
     check(chast::parse_set_display_follow(payload_of(chast::make_set_display_follow(0)),
                                           flags, &error) &&
               flags == 0,
@@ -2011,7 +2042,8 @@ void test_display_follow() {
     unknown_flags[0] = 0x08;
     check(!chast::parse_set_display_follow(unknown_flags, flags, &error),
           "SetDisplayFollow with unknown flags is rejected");
-    check(!chast::parse_set_display_follow(std::vector<uint8_t>(2), flags, &error),
+    auto extra_follow = payload_of(chast::make_set_display_follow(0, id)); extra_follow.push_back(0);
+    check(!chast::parse_set_display_follow(extra_follow, flags, &error),
           "SetDisplayFollow with trailing bytes is rejected");
 
     chast::DisplayFollowState state;
@@ -2062,6 +2094,7 @@ void test_display_follow() {
     overlong[2] = static_cast<uint8_t>(overlong_size & 0xFFu);
     overlong[3] = static_cast<uint8_t>(overlong_size >> 8);
     overlong.resize(4 + overlong_size, 'a');
+    overlong.resize(overlong.size() + 8, 0);
     check(!chast::parse_display_follow_state(
               payload_of(chast::make_control(chast::ControlType::DisplayFollowState,
                                              overlong)),
@@ -2072,6 +2105,28 @@ void test_display_follow() {
 void test_display_modes() {
     std::string error;
     uint16_t display = chast::kDisplayAuto;
+    constexpr uint64_t id = 0x8877665544332211ULL;
+    uint64_t request_id = 0;
+    uint64_t revision = 0;
+    check(chast::parse_list_display_modes(payload_of(chast::make_list_display_modes(2, 5, id)), display,
+          &error, &request_id, &revision) && request_id == 5 && revision == id,
+          "mode query preserves independent topology revision");
+    check(chast::parse_list_display_modes(payload_of(chast::make_list_display_modes(2, id)), display,
+          &error, &request_id) && display == 2 && request_id == id, "list query preserves all request id bits");
+    uint16_t w = 0, h = 0, hz = 0;
+    check(chast::parse_set_display_mode(payload_of(chast::make_set_display_mode(2, 800, 600, 60, 5, id)),
+          display, w, h, hz, &error, &request_id, &revision) && request_id == 5 && revision == id,
+          "mode change preserves independent topology revision");
+    check(chast::parse_set_display_mode(payload_of(chast::make_set_display_mode(2, 800, 600, 60, id)),
+          display, w, h, hz, &error, &request_id) && request_id == id && w == 800 && h == 600 && hz == 60,
+          "mode request preserves request id and dimensions");
+    chast::DisplayModeCode id_code;
+    std::string id_reason;
+    auto tagged_mode = payload_of(chast::make_display_mode_result(2, 800, 600, 60, chast::DisplayModeCode::Busy, "busy", id));
+    check(chast::parse_display_mode_result(tagged_mode, display, w, h, hz, id_code, id_reason, &error, &request_id) &&
+          request_id == id && id_code == chast::DisplayModeCode::Busy && id_reason == "busy", "mode refusal echoes request id");
+    tagged_mode.resize(tagged_mode.size() - 8);
+    check(!chast::parse_display_mode_result(tagged_mode, display, w, h, hz, id_code, id_reason, &error), "v80 mode reply is rejected");
     check(chast::parse_list_display_modes(payload_of(chast::make_list_display_modes(2)), display,
                                           &error) &&
               display == 2,
@@ -2087,6 +2142,7 @@ void test_display_modes() {
 
     chast::DisplayModeList sent;
     sent.display = 4;
+    sent.request_id = id;
     sent.code = chast::DisplayModeCode::Ok;
     sent.modes = {
         chast::DisplayModeInfo{2560, 1440, 165, false},
@@ -2095,7 +2151,7 @@ void test_display_modes() {
     };
     chast::DisplayModeList got;
     check(chast::parse_display_modes(payload_of(chast::make_display_modes(sent)), got, &error) &&
-              got.display == 4 && got.code == chast::DisplayModeCode::Ok && got.reason.empty() &&
+              got.display == 4 && got.request_id == id && got.code == chast::DisplayModeCode::Ok && got.reason.empty() &&
               got.modes.size() == 3 && got.modes[0].width == 2560 &&
               got.modes[0].refresh_hz == 165 && got.modes[1].current && !got.modes[2].current,
           "DisplayModes round-trips a list and the current marker");
@@ -5529,6 +5585,46 @@ void test_clipboard_container() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    {
+        using namespace chast;
+        DisplayRecoveryState sent;
+        sent.pending = 3; sent.restored = UINT64_MAX; sent.skipped = 2;
+        sent.topology_pending = UINT32_MAX; sent.topology_restored = 9; sent.topology_skipped = UINT64_MAX;
+        sent.topology_reason = "布局恢复未完成";
+        sent.modes_busy = true; sent.occupancy_known = true; sent.reason = "显示设备暂不可用";
+        DisplayRecoveryState got;
+        std::string error;
+        const auto payload = payload_of(make_display_recovery_state(sent));
+        check(parse_display_recovery_state(payload, got, &error) && got == sent,
+              "display recovery round-trips counts, occupancy and UTF-8 reason");
+        for (size_t length = 0; length < payload.size(); ++length) {
+            auto short_message = payload; short_message.resize(length);
+            check(!parse_display_recovery_state(short_message, got, &error) && got == sent,
+                  "truncated recovery state is rejected without altering prior state");
+        }
+        for (size_t byte : {40u, 41u, 42u, 43u}) {
+            auto invalid = payload; invalid[byte] = 2;
+            check(!parse_display_recovery_state(invalid, got, &error), "invalid recovery flag or reserved byte is rejected");
+        }
+        auto invalid = payload; invalid.push_back(0);
+        check(!parse_display_recovery_state(invalid, got, &error), "recovery state rejects trailing data");
+        sent.reason = std::string(255, 'x') + "失败";
+        check(parse_display_recovery_state(payload_of(make_display_recovery_state(sent)), got, &error) &&
+              got.reason == std::string(255, 'x'), "recovery reason truncation preserves UTF-8 boundaries");
+        sent.reason = "\xff";
+        check(make_display_recovery_state(sent).empty(), "recovery producer rejects malformed UTF-8");
+        invalid = payload; invalid.back() = 0xff;
+        check(!parse_display_recovery_state(invalid, got, &error), "recovery parser rejects malformed UTF-8");
+        sent.reason.clear(); sent.topology_reason = std::string(255, 'y') + "失败";
+        check(parse_display_recovery_state(payload_of(make_display_recovery_state(sent)), got, &error) &&
+              got.topology_reason == std::string(255, 'y'), "topology reason truncation preserves UTF-8 boundaries");
+        sent.topology_reason = "\xff";
+        check(make_display_recovery_state(sent).empty(), "topology producer rejects malformed UTF-8");
+        for (size_t byte : {44u, 46u}) {
+            invalid = payload; invalid[byte] = 0xff; invalid[byte + 1] = 0xff;
+            check(!parse_display_recovery_state(invalid, got, &error), "either recovery reason rejects excessive lengths");
+        }
+    }
     test_elevation();
     test_hello();
     test_auth_challenge();

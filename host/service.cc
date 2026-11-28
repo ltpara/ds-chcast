@@ -28,6 +28,9 @@ namespace chast::host {
 
 namespace {
 
+// A manager may write a recovery record after this SYSTEM service starts.
+// Re-scan so a record owned by that manager can be recovered after it exits.
+constexpr DWORD kPortableHelperRecoveryIntervalMs = 30000;
 constexpr wchar_t kServiceDescription[] =
     L"chast 远程桌面主机。服务在活动控制台会话内运行采集与输入，托盘不启动时也可注册到连接服务。";
 
@@ -503,27 +506,61 @@ void stop_worker() {
 
 DWORD WINAPI recover_portable_helpers(void* cancellation_event) {
     const HANDLE cancellation = static_cast<HANDLE>(cancellation_event);
-    Win32PortableHelperServiceBackend backend;
-    PortableHelperRecoveryReport recovery;
-    std::string error;
-    const bool ok = scan_and_recover_portable_helper_instances(
-        backend, &recovery, &error, [cancellation] {
-            return cancellation == nullptr ||
-                WaitForSingleObject(cancellation, 0) != WAIT_OBJECT_0;
-        });
-    if (!ok) {
-        log_event(g_log_path, "portable_helper.recovery_failed",
-                  {{"error", error}});
-        return 1;
+    bool first_scan = true;
+    size_t last_inspected = 0;
+    size_t last_active = 0;
+    size_t last_cleaned = 0;
+    size_t last_pending = 0;
+    size_t last_invalid = 0;
+    for (;;) {
+        if (cancellation != nullptr &&
+            WaitForSingleObject(cancellation, 0) == WAIT_OBJECT_0) {
+            return 0;
+        }
+
+        Win32PortableHelperServiceBackend backend;
+        PortableHelperRecoveryReport recovery;
+        std::string error;
+        const bool ok = scan_and_recover_portable_helper_instances(
+            backend, &recovery, &error, [cancellation] {
+                return cancellation == nullptr ||
+                    WaitForSingleObject(cancellation, 0) != WAIT_OBJECT_0;
+            });
+        if (!ok) {
+            log_event(g_log_path, "portable_helper.recovery_failed",
+                      {{"error", error}});
+        } else if (first_scan || recovery.inspected != last_inspected ||
+                   recovery.active != last_active ||
+                   recovery.cleaned != last_cleaned ||
+                   recovery.pending != last_pending ||
+                   recovery.invalid != last_invalid) {
+            log_event(g_log_path, "portable_helper.recovery_summary",
+                      {{"inspected", std::to_string(recovery.inspected)},
+                       {"active", std::to_string(recovery.active)},
+                       {"cleaned", std::to_string(recovery.cleaned)},
+                       {"pending", std::to_string(recovery.pending)},
+                       {"invalid", std::to_string(recovery.invalid)},
+                       {"interrupted", recovery.interrupted ? "true" : "false"}});
+        }
+        first_scan = false;
+        if (ok) {
+            last_inspected = recovery.inspected;
+            last_active = recovery.active;
+            last_cleaned = recovery.cleaned;
+            last_pending = recovery.pending;
+            last_invalid = recovery.invalid;
+        }
+
+        if (recovery.interrupted || cancellation == nullptr) return 0;
+        const DWORD waited = WaitForSingleObject(
+            cancellation, kPortableHelperRecoveryIntervalMs);
+        if (waited == WAIT_OBJECT_0) return 0;
+        if (waited == WAIT_FAILED) {
+            log_event(g_log_path, "portable_helper.recovery_wait_failed",
+                      {{"error", std::to_string(GetLastError())}});
+            return 1;
+        }
     }
-    log_event(g_log_path, "portable_helper.recovery_summary",
-              {{"inspected", std::to_string(recovery.inspected)},
-               {"active", std::to_string(recovery.active)},
-               {"cleaned", std::to_string(recovery.cleaned)},
-               {"pending", std::to_string(recovery.pending)},
-               {"invalid", std::to_string(recovery.invalid)},
-               {"interrupted", recovery.interrupted ? "true" : "false"}});
-    return 0;
 }
 
 void wait_for_helper_recovery() {

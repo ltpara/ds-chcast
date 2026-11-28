@@ -1,5 +1,8 @@
 #include "display_topology.h"
 #include "chast/display_privacy.h"
+#include "win/display_change_lease.h"
+#include "win/display_growth.h"
+#include "win/display_topology_store.h"
 
 #include <algorithm>
 #include <array>
@@ -96,14 +99,6 @@ struct Handle {
     Handle& operator=(const Handle&) = delete;
 };
 
-struct RecoveryData {
-    uint32_t magic = 0x43564431;  // CVD1; only accepted from an inherited section.
-    UINT paths = 0;
-    UINT modes = 0;
-    DISPLAYCONFIG_PATH_INFO path[64]{};
-    DISPLAYCONFIG_MODE_INFO mode[256]{};
-};
-
 bool fail(std::string* error, const std::string& text) {
     if (error) *error = text;
     return false;
@@ -132,50 +127,347 @@ std::wstring monitor_path(const DISPLAYCONFIG_PATH_INFO& path) {
                ? name.monitorDevicePath : L"";
 }
 
-// Restore exact modes/positions first. If a monitor was unplugged, restore
-// the surviving original outputs; keep the guardian alive when none remain.
-// Never ask Windows for an arbitrary topology that could keep all panels off.
-bool restore_snapshot(const Snapshot& saved) {
-    const auto restored = [](const Snapshot& wanted) {
-        Snapshot actual;
-        std::string ignored;
-        if (!display_topology::query(actual, QDC_ONLY_ACTIVE_PATHS, &ignored) ||
-            actual.paths.size() != wanted.paths.size()) return false;
-        return std::all_of(wanted.paths.begin(), wanted.paths.end(), [&](const auto& old) {
-            return std::any_of(actual.paths.begin(), actual.paths.end(), [&](const auto& current) {
-                return same_target(old, current);
-            });
-        });
-    };
-    if ((apply(saved, false) == ERROR_SUCCESS || apply(saved, true) == ERROR_SUCCESS) &&
-        restored(saved)) return true;
+struct KnownTopology { Snapshot layout; std::vector<std::wstring> monitors; };
+struct PackedTopology {
+    UINT paths = 0, modes = 0;
+    DISPLAYCONFIG_PATH_INFO path[64]{};
+    DISPLAYCONFIG_MODE_INFO mode[256]{};
+    wchar_t monitor[64][128]{};
+};
+struct RecoveryVersion {
+    PackedTopology expected, pending;
+    UINT has_pending = 0;
+    LONG output_delta = 0; // Signed only in CVD6; CVD5 stores an addition limit.
+    UINT changed = 0, allow_changes = 0;
+};
+struct RecoveryData {
+    uint32_t magic = 0x43564436; // CVD6 adds bounded removals; CVD5 remains readable.
+    UINT attachment = 0; // Persistent attachment transaction; permits a headless baseline.
+    PackedTopology original;
+    RecoveryVersion versions[2];
+    volatile LONG selected = 0;
+    // Terminal evidence is published only after a verified result. Process
+    // disappearance or an arbitrary exit code alone must never count success.
+    volatile LONG outcome = 0; // 0 unset, 1 restored, 2 skipped, 3 unchanged, 4 retained.
+    volatile LONG retained = 0; // Published only after verifying the complete attachment.
+};
+// The guardian reads only after the parent dies or explicitly hands off.
+// Publish into the other slot, then atomically switch: a death during copying
+// leaves the preceding complete intent, always published BEFORE an OS write.
+bool publish(RecoveryData& data, const RecoveryVersion& version,
+             HANDLE store = INVALID_HANDLE_VALUE, std::string* error = nullptr) {
+    const LONG next = 1 - InterlockedCompareExchange(&data.selected, 0, 0);
+    data.versions[next] = version;
+    InterlockedExchange(&data.selected, next);
+    return store == INVALID_HANDLE_VALUE || append_display_topology_record(
+        store, DisplayTopologyRecordKind::Recovery, &data, sizeof(data), error);
+}
+bool persist_growth(DisplayGrowthJournal& growth, HANDLE store, std::string* error) {
+    return store == INVALID_HANDLE_VALUE || append_display_topology_record(
+        store, DisplayTopologyRecordKind::Growth, &growth, sizeof(growth), error);
+}
+bool persist_terminal(RecoveryData& data, HANDLE store, int32_t result, std::string* error) {
+    if (store == INVALID_HANDLE_VALUE) return true;
+    if (!append_display_topology_record(store, DisplayTopologyRecordKind::Recovery,
+                                       &data, sizeof(data), error)) return false;
+    return append_display_topology_record(store, DisplayTopologyRecordKind::Terminal,
+                                           &result, sizeof(result), error);
+}
+const RecoveryVersion* version(RecoveryData& data) {
+    const LONG selected = InterlockedCompareExchange(&data.selected, 0, 0);
+    return (data.magic == 0x43564435 || data.magic == 0x43564436) &&
+        data.attachment <= 1 && (selected == 0 || selected == 1)
+        ? &data.versions[selected] : nullptr;
+}
+bool valid_request(const Snapshot& snapshot) {
+    if (snapshot.paths.empty() || snapshot.paths.size() > 64 || snapshot.modes.size() > 256) return false;
+    for (size_t i = 0; i < snapshot.paths.size(); ++i) {
+        const auto& path = snapshot.paths[i];
+        if (!(path.flags & DISPLAYCONFIG_PATH_ACTIVE) || path.sourceInfo.modeInfoIdx >= snapshot.modes.size()) return false;
+        const auto& source = snapshot.modes[path.sourceInfo.modeInfoIdx];
+        if (source.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE || source.id != path.sourceInfo.id ||
+            !display_topology::same_luid(source.adapterId, path.sourceInfo.adapterId) ||
+            !source.sourceMode.width || !source.sourceMode.height) return false;
+        if (path.targetInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID) {
+            if (path.targetInfo.modeInfoIdx >= snapshot.modes.size()) return false;
+            const auto& target = snapshot.modes[path.targetInfo.modeInfoIdx];
+            if (target.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET || target.id != path.targetInfo.id ||
+                !display_topology::same_luid(target.adapterId, path.targetInfo.adapterId)) return false;
+        }
+        for (size_t j = 0; j < i; ++j) if (same_target(path, snapshot.paths[j])) return false;
+    }
+    return true;
+}
+bool identify(const Snapshot& snapshot, KnownTopology& known, std::string* error) {
+    if (!valid_request(snapshot)) return fail(error, "invalid display recovery topology");
+    known.layout = snapshot; known.monitors.clear();
+    for (const auto& path : snapshot.paths) {
+        auto identity = monitor_path(path);
+        if (identity.empty() || identity.size() >= 128) return fail(error, "cannot identify a display recovery target");
+        known.monitors.push_back(std::move(identity));
+    }
+    return true;
+}
+bool observe(KnownTopology& state, std::string* error, bool allow_empty = false) {
+    Snapshot snapshot;
+    if (!display_topology::query(snapshot, QDC_ONLY_ACTIVE_PATHS, error)) return false;
+    if (snapshot.paths.empty() && allow_empty) { state = {}; return true; }
+    if (!display_topology::valid(snapshot)) return fail(error, "cannot validate the active display topology");
+    return identify(snapshot, state, error);
+}
+void pack(const KnownTopology& known, PackedTopology& out) {
+    out = {};
+    out.paths = static_cast<UINT>(known.layout.paths.size()); out.modes = static_cast<UINT>(known.layout.modes.size());
+    std::copy(known.layout.paths.begin(), known.layout.paths.end(), out.path);
+    std::copy(known.layout.modes.begin(), known.layout.modes.end(), out.mode);
+    for (size_t i = 0; i < known.monitors.size(); ++i)
+        std::copy(known.monitors[i].begin(), known.monitors[i].end(), out.monitor[i]);
+}
+bool unpack(const PackedTopology& packed, KnownTopology& out) {
+    if (packed.paths > 64 || packed.modes > 256) return false;
+    out.layout.paths.assign(packed.path, packed.path + packed.paths);
+    out.layout.modes.assign(packed.mode, packed.mode + packed.modes);
+    out.monitors.clear();
+    if (!packed.paths && !packed.modes) return true;
+    if (!valid_request(out.layout)) return false;
+    for (UINT i = 0; i < packed.paths; ++i) {
+        const auto end = std::find(std::begin(packed.monitor[i]), std::end(packed.monitor[i]), L'\0');
+        if (end == std::begin(packed.monitor[i]) || end == std::end(packed.monitor[i])) return false;
+        out.monitors.emplace_back(packed.monitor[i], end);
+    }
+    return true;
+}
+bool same_rate(DISPLAYCONFIG_RATIONAL a, DISPLAYCONFIG_RATIONAL b) {
+    if (!a.Denominator || !b.Denominator) return a.Numerator == b.Numerator && a.Denominator == b.Denominator;
+    return uint64_t(a.Numerator) * b.Denominator == uint64_t(b.Numerator) * a.Denominator;
+}
+bool same_path(const KnownTopology& wanted, size_t i, const KnownTopology& actual, size_t j) {
+    const auto& a = wanted.layout.paths[i]; const auto& b = actual.layout.paths[j];
+    if (!same_target(a, b) || _wcsicmp(wanted.monitors[i].c_str(), actual.monitors[j].c_str()) != 0 ||
+        a.sourceInfo.id != b.sourceInfo.id || !display_topology::same_luid(a.sourceInfo.adapterId, b.sourceInfo.adapterId)) return false;
+    const auto& x = wanted.layout.modes[a.sourceInfo.modeInfoIdx].sourceMode;
+    const auto& y = actual.layout.modes[b.sourceInfo.modeInfoIdx].sourceMode;
+    const bool choose_timing = a.targetInfo.modeInfoIdx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+    const bool choose_rate = choose_timing && !a.targetInfo.refreshRate.Numerator && !a.targetInfo.refreshRate.Denominator;
+    if (x.width != y.width || x.height != y.height || x.position.x != y.position.x || x.position.y != y.position.y ||
+        x.pixelFormat != y.pixelFormat || a.targetInfo.rotation != b.targetInfo.rotation ||
+        (a.targetInfo.scaling != b.targetInfo.scaling && !(choose_timing && a.targetInfo.scaling == DISPLAYCONFIG_SCALING_PREFERRED)) ||
+        a.targetInfo.outputTechnology != b.targetInfo.outputTechnology ||
+        (!choose_rate && !same_rate(a.targetInfo.refreshRate, b.targetInfo.refreshRate)) ||
+        (a.targetInfo.scanLineOrdering != b.targetInfo.scanLineOrdering &&
+         !(choose_timing && a.targetInfo.scanLineOrdering == DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED))) return false;
+    if (choose_timing) return true; // Only explicit pre-write timing requests may leave timing unspecified.
+    if (b.targetInfo.modeInfoIdx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID) return false;
+    const auto& s = wanted.layout.modes[a.targetInfo.modeInfoIdx].targetMode.targetVideoSignalInfo;
+    const auto& t = actual.layout.modes[b.targetInfo.modeInfoIdx].targetMode.targetVideoSignalInfo;
+    return s.pixelRate == t.pixelRate && same_rate(s.hSyncFreq, t.hSyncFreq) && same_rate(s.vSyncFreq, t.vSyncFreq) &&
+        s.activeSize.cx == t.activeSize.cx && s.activeSize.cy == t.activeSize.cy &&
+        s.totalSize.cx == t.totalSize.cx && s.totalSize.cy == t.totalSize.cy &&
+        s.scanLineOrdering == t.scanLineOrdering && s.videoStandard == t.videoStandard;
+}
+int32_t change_delta(LONG encoded) { return encoded; }
+bool valid_change_delta(LONG encoded) {
+    const auto delta = change_delta(encoded);
+    return delta >= -int32_t(kMaxVirtualDisplayMonitors) && delta <= int32_t(kMaxVirtualDisplayMonitors);
+}
+bool valid_recorded_output_delta(const RecoveryData& data, LONG encoded) {
+    if (data.magic == 0x43564435) return encoded >= 0 && encoded <= LONG(kMaxVirtualDisplayMonitors);
+    return data.magic == 0x43564436 && valid_change_delta(encoded);
+}
+bool matches(const KnownTopology& wanted, const KnownTopology& actual, int32_t delta = 0) {
+    if (delta >= 0) {
+        if (actual.layout.paths.size() < wanted.layout.paths.size() ||
+            actual.layout.paths.size() > wanted.layout.paths.size() + static_cast<size_t>(delta)) return false;
+        std::vector<bool> used(actual.layout.paths.size());
+        for (size_t i = 0; i < wanted.layout.paths.size(); ++i) {
+            size_t j = 0;
+            while (j < used.size() && (used[j] || !same_path(wanted, i, actual, j))) ++j;
+            if (j == used.size()) return false;
+            used[j] = true;
+        }
+        for (size_t j = 0; j < used.size(); ++j)
+            if (!used[j] && !is_usbmmidd_monitor(actual.monitors[j])) return false;
+        return true;
+    }
+    const auto removals = static_cast<size_t>(-delta);
+    if (actual.layout.paths.size() > wanted.layout.paths.size() ||
+        actual.layout.paths.size() + removals < wanted.layout.paths.size()) return false;
+    std::vector<bool> used(wanted.layout.paths.size());
+    for (size_t j = 0; j < actual.layout.paths.size(); ++j) {
+        size_t i = 0;
+        while (i < used.size() && (used[i] || !same_path(wanted, i, actual, j))) ++i;
+        if (i == used.size()) return false;
+        used[i] = true;
+    }
+    size_t missing = 0;
+    for (size_t i = 0; i < used.size(); ++i) {
+        if (used[i]) continue;
+        if (!is_usbmmidd_monitor(wanted.monitors[i]) || ++missing > removals) return false;
+    }
+    return true;
+}
+bool owned(RecoveryData& data, const KnownTopology& current) {
+    const auto* v = version(data);
+    KnownTopology expected, pending;
+    if (!v || v->has_pending > 1 || v->changed > 1 || v->allow_changes > 1 ||
+        !valid_recorded_output_delta(data, v->output_delta) ||
+        !unpack(v->expected, expected)) return false;
+    const auto delta = change_delta(v->output_delta);
+    return matches(expected, current, delta) ||
+        (v->has_pending && unpack(v->pending, pending) && matches(pending, current, delta));
+}
+bool initialize(RecoveryData& data, const Snapshot& saved, std::string* error, bool attachment = false) {
+    KnownTopology known;
+    if (!(attachment && saved.paths.empty() && saved.modes.empty()) &&
+        (!display_topology::valid(saved) || !identify(saved, known, error))) return false;
+    data.magic = 0x43564436; data.attachment = attachment;
+    data.selected = 0; data.outcome = 0; data.retained = 0;
+    pack(known, data.original); pack(known, data.versions[0].expected);
+    data.versions[0].has_pending = data.versions[0].output_delta = data.versions[0].changed = data.versions[0].allow_changes = 0;
+    return true;
+}
+using TopologyRestore = DisplayTopologyRestore;
+TopologyRestore restore_owned(RecoveryData& data, std::string* error, DisplayGrowthJournal* growth = nullptr,
+                              HANDLE store = INVALID_HANDLE_VALUE) {
+    if (!display_installer_idle(error)) return TopologyRestore::Failed;
+    if (growth && (!display_growth_ready(*growth, error) || !persist_growth(*growth, store, error)))
+        return TopologyRestore::Failed;
+    KnownTopology original, current;
+    const auto* v = version(data);
+    KnownTopology expected, pending;
+    if (!v || v->has_pending > 1 || v->changed > 1 || v->allow_changes > 1 ||
+        !valid_recorded_output_delta(data, v->output_delta) ||
+        !unpack(data.original, original) || (!data.attachment && original.layout.paths.empty()) ||
+        !unpack(v->expected, expected) ||
+        (v->has_pending && !unpack(v->pending, pending))) {
+        fail(error, "invalid display recovery journal"); return TopologyRestore::Failed;
+    }
+    const LONG retained = InterlockedCompareExchange(&data.retained, 0, 0);
+    if (retained) {
+        if (retained == 1 && data.attachment) return TopologyRestore::Unchanged;
+        fail(error, "invalid display attachment disposition"); return TopologyRestore::Failed;
+    }
+    if (!observe(current, error, true)) return TopologyRestore::Failed;
+    // Persistent headless preparation must never undo its only usable desktop.
+    // There is no original active output to restore; report preservation, not success.
+    if (original.layout.paths.empty()) {
+        if (current.layout.paths.empty()) return TopologyRestore::Unchanged;
+        fail(error, "the original desktop was headless; preserved the available display");
+        return TopologyRestore::Skipped;
+    }
+    if (matches(original, current)) return v->changed ? TopologyRestore::Restored : TopologyRestore::Unchanged;
     Snapshot all;
-    std::string ignored;
-    if (!display_topology::query(all, QDC_ALL_PATHS, &ignored)) return false;
-    Snapshot available = saved;
-    std::erase_if(available.paths, [&](const auto& old) {
-        return std::none_of(all.paths.begin(), all.paths.end(), [&](const auto& current) {
-            return current.targetInfo.targetAvailable && same_target(old, current);
-        });
-    });
-    if (available.paths.empty()) return false;
-    // If the old primary is gone, move a surviving source to the origin.
+    if (!display_topology::query(all, QDC_ALL_PATHS, error)) return TopologyRestore::Failed;
+    const auto surviving_match = [&](const KnownTopology& recorded) {
+        KnownTopology surviving = recorded;
+        surviving.layout.paths.clear(); surviving.monitors.clear();
+        for (size_t i = 0; i < recorded.layout.paths.size(); ++i) {
+            if (std::none_of(all.paths.begin(), all.paths.end(), [&](const auto& p) {
+                return p.targetInfo.targetAvailable && same_target(recorded.layout.paths[i], p);
+            })) continue;
+            surviving.layout.paths.push_back(recorded.layout.paths[i]); surviving.monitors.push_back(recorded.monitors[i]);
+        }
+        return matches(surviving, current, std::max<int32_t>(0, change_delta(v->output_delta)));
+    };
+    if (!owned(data, current) && !surviving_match(expected) && !(v->has_pending && surviving_match(pending))) {
+        fail(error, "display layout changed externally; preserved the current layout"); return TopologyRestore::Skipped;
+    }
+    KnownTopology wanted = original;
+    wanted.layout.paths.clear(); wanted.monitors.clear();
+    for (size_t i = 0; i < original.layout.paths.size(); ++i) {
+        const auto& path = original.layout.paths[i];
+        const auto found = std::find_if(all.paths.begin(), all.paths.end(), [&](const auto& p) { return p.targetInfo.targetAvailable && same_target(path, p); });
+        if (found == all.paths.end()) continue;
+        const auto identity = monitor_path(*found);
+        if (identity.empty()) { fail(error, "cannot identify an original display"); return TopologyRestore::Failed; }
+        if (_wcsicmp(identity.c_str(), original.monitors[i].c_str()) != 0) {
+            fail(error, "an original display was replaced; preserved the current layout"); return TopologyRestore::Skipped;
+        }
+        wanted.layout.paths.push_back(path); wanted.monitors.push_back(original.monitors[i]);
+    }
+    if (wanted.layout.paths.empty()) { fail(error, "no original display is currently available"); return TopologyRestore::Failed; }
     bool primary = false;
-    for (const auto& path : available.paths) {
-        const auto& mode = available.modes[path.sourceInfo.modeInfoIdx].sourceMode;
+    for (const auto& path : wanted.layout.paths) {
+        const auto& mode = wanted.layout.modes[path.sourceInfo.modeInfoIdx].sourceMode;
         primary = primary || (mode.position.x == 0 && mode.position.y == 0);
     }
     if (!primary) {
-        const auto origin = available.modes[available.paths[0].sourceInfo.modeInfoIdx]
-                                .sourceMode.position;
-        for (auto& mode : available.modes) {
-            if (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
-                mode.sourceMode.position.x -= origin.x;
-                mode.sourceMode.position.y -= origin.y;
+        const auto origin = wanted.layout.modes[wanted.layout.paths[0].sourceInfo.modeInfoIdx].sourceMode.position;
+        std::vector<bool> moved(wanted.layout.modes.size());
+        for (const auto& path : wanted.layout.paths) {
+            const auto index = path.sourceInfo.modeInfoIdx;
+            if (moved[index]) continue;
+            moved[index] = true;
+            auto& mode = wanted.layout.modes[index];
+            const int64_t x = int64_t(mode.sourceMode.position.x) - origin.x, y = int64_t(mode.sourceMode.position.y) - origin.y;
+            if (x < LONG_MIN || x > LONG_MAX || y < LONG_MIN || y > LONG_MAX) {
+                fail(error, "display recovery coordinates overflow"); return TopologyRestore::Failed;
             }
+            mode.sourceMode.position = {static_cast<LONG>(x), static_cast<LONG>(y)};
         }
     }
-    return apply(available, true) == ERROR_SUCCESS && restored(available);
+    if (matches(wanted, current)) return TopologyRestore::Restored;
+    // Recheck after enumeration, before the write. A later external edit is
+    // detected again before every retry; Windows offers no atomic compare/set.
+    KnownTopology fresh;
+    if (!observe(fresh, error, true)) return TopologyRestore::Failed;
+    if (!matches(current, fresh)) { fail(error, "display layout changed before recovery"); return TopologyRestore::Skipped; }
+    auto next = std::make_unique<RecoveryVersion>(*v);
+    // An empty desktop after unplugging the private output is recoverable,
+    // but must not replace the last identifiable expected layout in the journal.
+    if (!current.layout.paths.empty()) pack(current, next->expected);
+    pack(wanted, next->pending);
+    next->has_pending = next->changed = 1; next->output_delta = 0;
+    if (!publish(data, *next, store, error)) return TopologyRestore::Failed;
+    const LONG code = apply(wanted.layout, next->allow_changes != 0);
+    KnownTopology after;
+    if (!observe(after, error)) return TopologyRestore::Failed;
+    if (code == ERROR_SUCCESS && matches(wanted, after)) return TopologyRestore::Restored;
+    // Keep only the pre-write and intended states. An unexpected readback
+    // may be an external edit, and must never become new recovery ownership.
+    next->allow_changes = 1;
+    if (!publish(data, *next, store, error)) return TopologyRestore::Failed;
+    fail(error, "original display topology was not restored exactly (" + std::to_string(code) + ")");
+    return TopologyRestore::Failed;
+}
+bool apply_recorded(RecoveryData& data, const Snapshot& wanted, std::string* error,
+                    const std::function<bool()>& can_write = {},
+                    HANDLE store = INVALID_HANDLE_VALUE, DisplayGrowthJournal* growth = nullptr) {
+    KnownTopology before, intent;
+    const bool headless = data.attachment && !data.original.paths;
+    if (!observe(before, error, headless) || !identify(wanted, intent, error)) return false;
+    if (!owned(data, before)) return fail(error, "display layout changed before applying the operation");
+    auto next = std::make_unique<RecoveryVersion>(*version(data));
+    pack(before, next->expected); pack(intent, next->pending);
+    next->has_pending = 1; next->allow_changes = 0;
+    if (!publish(data, *next, store, error) || (growth && !persist_growth(*growth, store, error))) return false;
+    if (can_write && !can_write()) return fail(error, "display recovery helper exited before the operation");
+    KnownTopology fresh;
+    if (!observe(fresh, error, headless)) return false;
+    if (!matches(before, fresh)) return fail(error, "display layout changed before the operation");
+    const LONG code = apply(wanted, true);
+    KnownTopology actual;
+    if (!observe(actual, error)) return false;
+    if (!matches(intent, actual)) return fail(error, "Windows did not apply the recorded display layout");
+    KnownTopology original;
+    if (!unpack(data.original, original)) return fail(error, "invalid original display topology");
+    next->changed = next->changed || !matches(original, actual);
+    pack(actual, next->expected); next->has_pending = 0;
+    if (!publish(data, *next, store, error)) return false;
+    return code == ERROR_SUCCESS || fail(error, "display operation failed (" + std::to_string(code) + ")");
+}
+using TopologyWriter = std::function<bool(const Snapshot&, std::string*)>;
+bool attach_outputs(uint32_t count, const TopologyWriter& writer, std::string* error);
+
+std::wstring recovery_helper_path() {
+    wchar_t exe[32768]{};
+    const DWORD size = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+    return !size || size == std::size(exe) ? std::wstring() :
+        (std::filesystem::path(exe).parent_path() / L"chast-display-guard.exe").wstring();
+}
+
+std::wstring recovery_store_path() {
+    return display_topology_store_path();
 }
 
 class WindowsDisplayPrivacy final : public DisplayPrivacyBackend {
@@ -186,17 +478,31 @@ public:
         // A timed-out restore is left to the independent guardian. Its event,
         // snapshot and desktop lease survive closing these parent handles.
         if (restore_.value) SetEvent(restore_.value);
+        // A clean owner teardown is another handoff opportunity if the old
+        // guardian died. Never run display writes from the destructor.
+        if (armed_ && (!guard_.value || WaitForSingleObject(guard_.value, 0) == WAIT_OBJECT_0)) {
+            restoring_ = true;
+            if (!poll_restore(nullptr)) {
+                try { launch_guard(nullptr); } catch (...) { /* Destructors cannot report allocation failure. */ }
+            }
+        }
+        if (!armed_ && store_.value && store_.value != INVALID_HANDLE_VALUE &&
+            (!guard_.value || WaitForSingleObject(guard_.value, 0) == WAIT_OBJECT_0)) {
+            const int32_t unchanged = 3;
+            std::string ignored;
+            if (persist_terminal(*recovery_, store_.value, unchanged, &ignored))
+                retire_display_topology_store(store_.value, &ignored);
+        }
+        if (recovery_) UnmapViewOfFile(recovery_);
+        if (growth_) UnmapViewOfFile(growth_);
     }
 
     bool arm(std::string* error) override {
         if (guard_.value) return fail(error, "display recovery is already armed");
         // Take the lease before reading the topology, so another process
         // cannot finish a topology change between the snapshot and ownership.
-        Handle lease;
-        lease.reset(CreateMutexW(nullptr, FALSE, L"Local\\chast-display-privacy-v1"));
-        const DWORD lease_error = GetLastError();
-        if (!lease.value || lease_error == ERROR_ALREADY_EXISTS)
-            return fail(error, "another virtual display privacy operation is active or recovering");
+        auto lease = DisplayChangeLease::topology(error);
+        if (!lease) return false;
         const auto status = classify_virtual_display_probe(probe_virtual_display());
         if (status.state != VirtualDisplayState::Active &&
             status.state != VirtualDisplayState::Installed) return fail(error, status.detail);
@@ -210,47 +516,98 @@ public:
             physical = physical || !is_usbmmidd_monitor(monitor);
         }
         if (!physical && !management_) return fail(error, "there are no physical displays to hide");
+        return arm_saved(snapshot, std::move(lease), recovery_helper_path(), error);
+    }
+    // Same launcher for production and isolated process tests; the public
+    // factory always uses the fixed sibling executable and OS snapshot above.
+    bool arm_saved(const Snapshot& snapshot, std::unique_ptr<DisplayChangeLease> lease,
+                   const std::wstring& helper, std::string* error, bool attachment = false,
+                   const std::wstring& store_path = {}) {
+        if (guard_.value) return fail(error, "display topology recovery is already armed");
+        if (!lease) return fail(error, "display topology recovery requires its exclusive capability");
+        if (helper.empty()) return fail(error, "display topology recovery helper path is unavailable");
+        if (!display_topology::valid(snapshot) && !(attachment && snapshot.paths.empty() && snapshot.modes.empty()))
+            return fail(error, "display topology recovery snapshot is invalid");
         saved_ = snapshot;
-
         // Existence is the lease: the guardian retains it even after its owner
         // crashes. No second host can take another snapshot of a private desktop.
-        Handle section, ready, parent;
-        section.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+        if (recovery_) { UnmapViewOfFile(recovery_); recovery_ = nullptr; }
+        restoring_ = false; result_ = TopologyRestore::Unchanged;
+        section_.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
                                          sizeof(RecoveryData), nullptr));
-        ready.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
         restore_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-        parent.reset(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
-                                 GetCurrentProcessId()));
-        if (!section.value || !ready.value || !restore_.value || !parent.value)
+        if (!section_.value || !restore_.value)
             return fail(error, "cannot allocate display recovery handles");
-        auto* data = static_cast<RecoveryData*>(MapViewOfFile(section.value, FILE_MAP_WRITE,
-                                                             0, 0, sizeof(RecoveryData)));
-        if (!data) return fail(error, "cannot map display recovery snapshot");
-        *data = RecoveryData{};
-        data->paths = static_cast<UINT>(snapshot.paths.size());
-        data->modes = static_cast<UINT>(snapshot.modes.size());
-        std::copy(snapshot.paths.begin(), snapshot.paths.end(), data->path);
-        std::copy(snapshot.modes.begin(), snapshot.modes.end(), data->mode);
-        UnmapViewOfFile(data);
-
-        const std::array<HANDLE, 5> originals = {parent.value, section.value, ready.value,
-                                               restore_.value, lease.value};
-        const std::array<DWORD, 5> rights = {SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-            FILE_MAP_READ, EVENT_MODIFY_STATE, SYNCHRONIZE, SYNCHRONIZE};
-        std::array<Handle, 5> inherited;
-        std::array<HANDLE, 5> handles{};
+        recovery_ = static_cast<RecoveryData*>(MapViewOfFile(section_.value, FILE_MAP_READ | FILE_MAP_WRITE,
+                                                            0, 0, sizeof(RecoveryData)));
+        if (!recovery_) return fail(error, "cannot map display recovery snapshot");
+        if (!initialize(*recovery_, snapshot, error, attachment)) return false;
+        if (growth_) { UnmapViewOfFile(growth_); growth_ = nullptr; }
+        growth_section_.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                                sizeof(DisplayGrowthJournal), nullptr));
+        growth_ = static_cast<DisplayGrowthJournal*>(MapViewOfFile(growth_section_.value, FILE_MAP_READ | FILE_MAP_WRITE,
+                                                                 0, 0, sizeof(DisplayGrowthJournal)));
+        if (!growth_) return fail(error, "cannot allocate the display growth journal");
+        *growth_ = DisplayGrowthJournal{};
+        const auto durable_path = store_path.empty() ? recovery_store_path() : store_path;
+        store_.reset(create_display_topology_store(durable_path, error));
+        if (store_.value == INVALID_HANDLE_VALUE) return false;
+        if (!append_display_topology_record(store_.value, DisplayTopologyRecordKind::Recovery,
+                                            recovery_, sizeof(*recovery_), error) ||
+            !persist_growth(*growth_, store_.value, error)) return false;
+        if (!lease->retain_growth_journal(growth_section_.value, error) ||
+            !lease->retain_topology_store(store_.value, error)) return false;
+        lease_ = std::move(lease);
+        helper_ = helper;
+        if (!launch_guard(error)) return false;
+        HANDLE waits[] = {ready_.value, guard_.value};
+        const DWORD startup = WaitForMultipleObjects(2, waits, FALSE, 5000);
+        if (startup != WAIT_OBJECT_0) {
+            SetEvent(restore_.value);
+            // Keep the process handle even if startup is slow. A timeout does
+            // not prove it exited and must never authorize a second writer.
+            if (startup == WAIT_OBJECT_0 + 1) {
+                DWORD code = 0;
+                if (GetExitCodeProcess(guard_.value, &code))
+                    return fail(error, "display recovery helper rejected its snapshot (" + std::to_string(code) + ")");
+            }
+            return fail(error, "display recovery helper did not acknowledge the snapshot");
+        }
+        armed_ = true;
+        return true;
+    }
+private:
+    bool launch_guard(std::string* error) {
+        if (guard_.value && WaitForSingleObject(guard_.value, 0) != WAIT_OBJECT_0)
+            return fail(error, "previous display recovery helper is still running or cannot be inspected");
+        if (!recovery_ || !growth_ || !lease_ || !store_.value || store_.value == INVALID_HANDLE_VALUE ||
+            helper_.empty() || !version(*recovery_) ||
+            !valid_display_growth_journal(*growth_))
+            return fail(error, "cannot hand off an invalid display recovery journal");
+        InterlockedExchange(&recovery_->outcome, 0);
+        if (!append_display_topology_record(store_.value, DisplayTopologyRecordKind::Recovery,
+                                            recovery_, sizeof(*recovery_), error) ||
+            !persist_growth(*growth_, store_.value, error)) return false;
+        Handle parent;
+        parent.reset(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId()));
+        ready_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        if (!parent.value || !ready_.value) return fail(error, "cannot allocate display recovery handoff handles");
+        const std::array<HANDLE, 7> originals = {parent.value, section_.value, ready_.value,
+                                               restore_.value, lease_->handles()[0], growth_section_.value,
+                                               store_.value};
+        const std::array<DWORD, 7> rights = {SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            FILE_MAP_READ | FILE_MAP_WRITE, EVENT_MODIFY_STATE, SYNCHRONIZE, SYNCHRONIZE,
+            FILE_MAP_READ | FILE_MAP_WRITE,
+            GENERIC_READ | GENERIC_WRITE | DELETE | READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES};
+        std::array<Handle, 7> inherited;
+        std::array<HANDLE, 7> handles{};
         for (size_t i = 0; i < handles.size(); ++i) {
             if (!DuplicateHandle(GetCurrentProcess(), originals[i], GetCurrentProcess(),
                                  &inherited[i].value, rights[i], TRUE, 0))
                 return fail(error, "cannot duplicate display recovery handles");
             handles[i] = inherited[i].value;
         }
-        wchar_t exe[32768]{};
-        const DWORD size = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
-        if (!size || size == std::size(exe)) return fail(error, "cannot locate recovery helper");
-        const auto helper = (std::filesystem::path(exe).parent_path() /
-                             L"chast-display-guard.exe").wstring();
-        std::wstring command = L"\"" + helper + L"\"";
+        std::wstring command = L"\"" + helper_ + L"\"";
         for (HANDLE h : handles) command += L" " + std::to_wstring(reinterpret_cast<uintptr_t>(h));
         SIZE_T bytes = 0;
         InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
@@ -263,11 +620,16 @@ public:
         const bool attributes = UpdateProcThreadAttribute(startup.lpAttributeList, 0,
             PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles.data(), sizeof(handles), nullptr, nullptr) != FALSE;
         BOOL in_job = FALSE;
-        IsProcessInJob(GetCurrentProcess(), nullptr, &in_job);
+        if (!IsProcessInJob(GetCurrentProcess(), nullptr, &in_job)) {
+            DeleteProcThreadAttributeList(startup.lpAttributeList);
+            return fail(error, "cannot inspect display recovery caller job membership");
+        }
         PROCESS_INFORMATION child{};
         const DWORD flags = CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT |
                             (in_job ? CREATE_BREAKAWAY_FROM_JOB : 0);
-        const bool started = attributes && CreateProcessW(helper.c_str(), command.data(), nullptr,
+        // Only a proved dead guardian can reach this point. The reset outcome
+        // and current intent have already been flushed before process launch.
+        const bool started = attributes && CreateProcessW(helper_.c_str(), command.data(), nullptr,
             nullptr, TRUE, flags, nullptr, nullptr, &startup.StartupInfo, &child);
         const DWORD create_error = GetLastError();
         DeleteProcThreadAttributeList(startup.lpAttributeList);
@@ -275,15 +637,22 @@ public:
                                   std::to_string(create_error) + ")");
         CloseHandle(child.hThread);
         guard_.reset(child.hProcess);
-        HANDLE waits[] = {ready.value, guard_.value};
-        if (WaitForMultipleObjects(2, waits, FALSE, 5000) != WAIT_OBJECT_0) {
-            SetEvent(restore_.value);
-            guard_.reset();
-            return fail(error, "display recovery helper did not acknowledge the snapshot");
-        }
         return true;
     }
-
+    bool rearm_recovery(std::string* error) {
+        const auto now = GetTickCount64();
+        if (now < retry_guard_after_)
+            return fail(error, "display recovery is pending; replacement helper retry is scheduled");
+        retry_guard_after_ = now + 500;
+        std::string launch_error;
+        if (!launch_guard(&launch_error)) {
+            if (error) *error += (error->empty() ? "" : "; ") + std::string("cannot rearm display recovery: ") + launch_error;
+            return false;
+        }
+        if (error) *error += (error->empty() ? "" : "; ") + std::string("display recovery remains pending in a replacement helper");
+        return false;
+    }
+public:
     bool configure(uint32_t count, std::vector<std::wstring>* monitors, std::string* error) override {
         if (!management_ || !guard_alive() || count > kMaxVirtualDisplayMonitors)
             return fail(error, "display management is not armed or the count is invalid");
@@ -297,8 +666,13 @@ public:
         VirtualDisplayInstallRecord record;
         if (!read_install_record(&record) || !record.owned)
             return fail(error, "remote display management requires a driver installed through chast");
-        if (status.active_monitors < count && !provider->set_monitor_count(count, error)) return false;
-        if (count && !attach_virtual_display_outputs(count, error)) return false;
+        if (!begin_growth(count, error)) return false;
+        // This guardian already owns attachment and recovery. The provider
+        // must not launch a competing inner topology guardian.
+        if (status.active_monitors < count && !provider->set_monitor_count(count, error, lease_.get(), false)) return false;
+        if (count && !attach_outputs(count, [&](const Snapshot& wanted, std::string* detail) {
+            return apply_owned(wanted, detail);
+        }, error)) return false;
         Snapshot current;
         if (!display_topology::query(current, QDC_ONLY_ACTIVE_PATHS, error)) return false;
         uint32_t retained = baseline;
@@ -310,7 +684,7 @@ public:
         });
         if (current.paths.empty() || !display_topology::valid(current))
             return fail(error, "the requested layout would leave no usable desktop");
-        if (apply(current, true) != ERROR_SUCCESS) return fail(error, "cannot apply the virtual display layout");
+        if (!apply_owned(current, error)) return false;
         if (!display_topology::query(current, QDC_ONLY_ACTIVE_PATHS, error)) return false;
         monitors->clear();
         for (const auto& path : current.paths) {
@@ -318,12 +692,13 @@ public:
             if (is_usbmmidd_monitor(monitor)) monitors->push_back(monitor);
         }
         if (monitors->size() != count) return fail(error, "Windows did not apply the requested virtual display count");
-        return intact(error);
+        return confirm(error) && intact(error);
     }
 
     bool toggle(const std::wstring& monitor, bool enabled,
                 std::vector<std::wstring>* monitors, std::string* error) override {
         if (!management_ || !guard_alive()) return fail(error, "display management is not armed");
+        if (!check_owned(error)) return false;
         VirtualDisplayInstallRecord record;
         if (!read_install_record(&record) || !record.owned)
             return fail(error, "remote display management requires a driver installed through chast");
@@ -389,7 +764,7 @@ public:
                 }
                 if (!attached) return fail(error, "no desktop source is available for the selected virtual output");
             }
-            if (apply(current, true) != ERROR_SUCCESS) return fail(error, "cannot apply the selected output state");
+            if (!apply_owned(current, error)) return false;
         }
         std::vector<VirtualDisplayOutput> outputs;
         if (!enumerate_virtual_display_outputs(outputs, error)) return false;
@@ -400,10 +775,11 @@ public:
             if (_wcsicmp(output.identity.c_str(), monitor.c_str()) == 0) verified = output.active == enabled;
         }
         if (!verified) return fail(error, "Windows did not apply the selected output state");
-        return intact(error);
+        return confirm(error) && intact(error);
     }
 
     bool prepare(std::wstring* device, std::string* error) override {
+        if (!begin_growth(1, error)) return false;
         auto provider = make_virtual_display_provider(VirtualDisplayProviderKind::Usbmmidd, package_);
         const auto status = provider->status();
         if (status.state != VirtualDisplayState::Active && status.state != VirtualDisplayState::Installed)
@@ -412,7 +788,7 @@ public:
             VirtualDisplayInstallRecord record;
             if (!read_install_record(&record) || !record.owned)
                 return fail(error, "enable an existing virtual display or install the driver through chast first");
-            if (!provider->set_monitor_count(1, error)) return false;
+            if (!provider->set_monitor_count(1, error, lease_.get(), false)) return false;
         }
         Snapshot current;
         bool attempted_attach = false;
@@ -424,7 +800,7 @@ public:
                     if (is_usbmmidd_monitor(monitor)) {
                         monitor_ = monitor;
                         *device = monitor;
-                        return true;
+                        return confirm(error);
                     }
                 }
                 // A previous private session leaves its temporary monitor
@@ -432,7 +808,9 @@ public:
                 // proving GPU capture; never remove another app's monitor.
                 if (!attempted_attach && attempt >= 5) {
                     attempted_attach = true;
-                    if (!attach_virtual_display_outputs(1, error)) return false;
+                    if (!attach_outputs(1, [&](const Snapshot& wanted, std::string* detail) {
+                        return apply_owned(wanted, detail);
+                    }, error)) return false;
                 }
             }
             Sleep(100);
@@ -457,29 +835,80 @@ public:
             static_cast<uint32_t>(std::stoul(normalized.substr(0, split))),
             static_cast<uint32_t>(std::stoul(normalized.substr(split + 1))));
         if (!display_topology::isolate(current, index, mode, isolated, error)) return false;
-        const LONG code = apply(isolated, true);
-        if (code != ERROR_SUCCESS) return fail(error, "cannot isolate virtual display (" +
-                                              std::to_string(code) + ")");
+        if (!apply_owned(isolated, error)) return false;
         return intact(error);
     }
 
     bool restore(std::string* error) override {
-        if (!guard_.value) return true;
+        if (!armed_) return true;
+        restoring_ = true;
+        result_ = TopologyRestore::Failed;
         SetEvent(restore_.value);
+        if (!guard_.value) return rearm_recovery(error);
         if (WaitForSingleObject(guard_.value, 10000) != WAIT_OBJECT_0)
             return fail(error, "the recovery helper is retrying the original display topology");
-        DWORD code = 1;
-        GetExitCodeProcess(guard_.value, &code);
-        if (code != 0 && !restore_snapshot(saved_)) return fail(error,
-            "the display recovery helper failed (" + std::to_string(code) + ")");
-        guard_.reset();
-        restore_.reset();
-        monitor_.clear();
+        if (poll_restore(error)) return true;
+        if (recovery_ && InterlockedCompareExchange(&recovery_->retained, 0, 0))
+            return rearm_recovery(error);
+        result_ = recovery_ && growth_ ? restore_owned(*recovery_, error, growth_, store_.value) : TopologyRestore::Failed;
+        if (result_ == TopologyRestore::Failed) return rearm_recovery(error);
+        if (!persist_terminal(*recovery_, store_.value, static_cast<int32_t>(result_), error) ||
+            !retire_display_topology_store(store_.value, error)) return false;
+        if (error && result_ != TopologyRestore::Skipped) error->clear();
+        finish_restore();
         return true;
     }
+    bool restore_step(std::string* error) override {
+        if (!armed_) return true;
+        restoring_ = true; result_ = TopologyRestore::Failed;
+        SetEvent(restore_.value);
+        if (!guard_.value) return rearm_recovery(error);
+        if (WaitForSingleObject(guard_.value, 0) != WAIT_OBJECT_0)
+            return fail(error, "the recovery helper is retrying the original display topology");
+        return restore(error);
+    }
+    bool poll_restore(std::string* error) override {
+        if (!armed_) return true;
+        if (!guard_.value) return fail(error, "display recovery has no running helper; handoff remains pending");
+        if (!restoring_ || !recovery_ || WaitForSingleObject(guard_.value, 0) != WAIT_OBJECT_0) return false;
+        DWORD code = 1;
+        if (!GetExitCodeProcess(guard_.value, &code)) return false;
+        const LONG outcome = InterlockedCompareExchange(&recovery_->outcome, 0, 0);
+        const LONG retained = InterlockedCompareExchange(&recovery_->retained, 0, 0);
+        if (code == 0 && outcome == 1 && !retained) result_ = TopologyRestore::Restored;
+        else if (code == 5 && outcome == 2 && !retained) result_ = TopologyRestore::Skipped;
+        else if (code == 6 && outcome == 3 && !retained) result_ = TopologyRestore::Unchanged;
+        else if (code == 7 && outcome == 4 && recovery_->attachment &&
+                 retained == 1) result_ = TopologyRestore::Unchanged;
+        else return fail(error, "the recovery helper exited without a confirmed display result");
+        if (error) *error = result_ == TopologyRestore::Skipped
+            ? recovery_->attachment && !recovery_->original.paths
+                ? "the original desktop was headless; preserved the available display"
+                : "display layout changed externally; preserved the current layout"
+            : std::string();
+        finish_restore();
+        return true;
+    }
+private:
+    void finish_restore() {
+        armed_ = false;
+        guard_.reset();
+        ready_.reset();
+        restore_.reset();
+        monitor_.clear();
+        lease_.reset();
+        if (recovery_) { UnmapViewOfFile(recovery_); recovery_ = nullptr; }
+        section_.reset();
+        if (growth_) { UnmapViewOfFile(growth_); growth_ = nullptr; }
+        growth_section_.reset();
+        store_.reset();
+    }
+public:
+    TopologyRestore restore_result() const override { return result_; }
 
     bool intact(std::string* error) override {
         if (!guard_alive()) return fail(error, "display recovery helper is no longer running");
+        if (!check_owned(error)) return false;
         Snapshot current;
         if (!display_topology::query(current, QDC_ONLY_ACTIVE_PATHS, error)) return false;
         if (management_) return display_topology::valid(current);
@@ -489,15 +918,82 @@ public:
         return true;
     }
 private:
+    bool check_owned(std::string* error) const {
+        KnownTopology current;
+        return guard_alive() && recovery_ && observe(current, error, recovery_->attachment != 0) &&
+            (owned(*recovery_, current) || fail(error, "display layout changed externally; refusing the old operation"));
+    }
+public:
+    std::unique_ptr<DisplayChangeLease> creation_capability(std::string* error) const {
+        return lease_ ? lease_->share_topology(error) : nullptr;
+    }
+    bool begin_growth(UINT count, std::string* error) {
+        if (!check_owned(error)) return false;
+        if (!growth_ || !display_growth_ready(*growth_, error)) return false;
+        // Only verified completed work can be replaced by the next batch.
+        *growth_ = DisplayGrowthJournal{};
+        if (!persist_growth(*growth_, store_.value, error)) return false;
+        auto next = std::make_unique<RecoveryVersion>(*version(*recovery_));
+        KnownTopology expected;
+        if (!unpack(next->expected, expected)) return fail(error, "invalid display growth baseline");
+        const auto existing = static_cast<UINT>(std::count_if(expected.monitors.begin(), expected.monitors.end(), is_usbmmidd_monitor));
+        const int32_t delta = static_cast<int32_t>(count) - static_cast<int32_t>(existing);
+        if (delta < -int32_t(kMaxVirtualDisplayMonitors) || delta > int32_t(kMaxVirtualDisplayMonitors))
+            return fail(error, "display change exceeds the recoverable output limit");
+        next->output_delta = static_cast<LONG>(delta);
+        return publish(*recovery_, *next, store_.value, error);
+    }
+private:
+    bool confirm(std::string* error) {
+        KnownTopology current;
+        if (!guard_alive() || !recovery_ || !growth_ || !display_growth_ready(*growth_, error) ||
+            !persist_growth(*growth_, store_.value, error) || !observe(current, error)) return false;
+        if (!owned(*recovery_, current)) return fail(error, "display layout changed outside the recorded operation");
+        auto next = std::make_unique<RecoveryVersion>(*version(*recovery_));
+        KnownTopology original;
+        if (!unpack(recovery_->original, original)) return fail(error, "invalid original display topology");
+        next->changed = next->changed || !matches(original, current);
+        pack(current, next->expected); next->has_pending = next->output_delta = 0;
+        return publish(*recovery_, *next, store_.value, error);
+    }
+public:
+    bool retain_attachment(std::string* error) {
+        if (!recovery_ || !recovery_->attachment) return fail(error, "only persistent attachments can be retained");
+        if (!confirm(error)) return false;
+        // Once published, parent death and explicit handoff both preserve the
+        // verified layout. No later timeout may roll this decision back.
+        InterlockedExchange(&recovery_->retained, 1);
+        if (!append_display_topology_record(store_.value, DisplayTopologyRecordKind::Recovery,
+                                            recovery_, sizeof(*recovery_), error)) return false;
+        return restore(error);
+    }
+    // Internal Win32 transaction boundary, exercised without a real driver.
+    bool apply_owned(const Snapshot& wanted, std::string* error) {
+        if (!guard_alive() || !recovery_) return false;
+        operation_may_have_changed_ = true;
+        return apply_recorded(*recovery_, wanted, error, [&] { return guard_alive(); }, store_.value, growth_);
+    }
+private:
     bool guard_alive() const {
-        return guard_.value && WaitForSingleObject(guard_.value, 0) == WAIT_TIMEOUT;
+        return armed_ && !restoring_ && guard_.value && WaitForSingleObject(guard_.value, 0) == WAIT_TIMEOUT;
     }
     std::string resolution_;
     std::wstring package_;
     std::wstring monitor_;
+    std::wstring helper_;
     bool management_ = false;
     Snapshot saved_;
-    Handle guard_, restore_;
+    RecoveryData* recovery_ = nullptr;
+    DisplayGrowthJournal* growth_ = nullptr;
+    bool restoring_ = false;
+    bool armed_ = false;
+    bool operation_may_have_changed_ = false;
+    ULONGLONG retry_guard_after_ = 0;
+    TopologyRestore result_ = TopologyRestore::Unchanged;
+    // Retained in the parent as well as the child, including fallback restore
+    // after an unexpected guardian exit.
+    std::unique_ptr<DisplayChangeLease> lease_;
+    Handle guard_, restore_, section_, growth_section_, ready_, store_;
 };
 
 bool parse_handle(const wchar_t* text, HANDLE* handle) {
@@ -551,13 +1047,12 @@ uint32_t attached_virtual_display_count() {
     }));
 }
 
-bool attach_virtual_display_outputs(uint32_t count, std::string* error) {
+namespace {
+bool attach_outputs(uint32_t count, const TopologyWriter& writer, std::string* error) {
     if (!count || count > kMaxVirtualDisplayMonitors) return fail(error, "invalid virtual monitor count");
     const auto probe = probe_virtual_display();
     if (!probe.scan_error.empty() || !probe.conflicting_driver.empty())
         return fail(error, "virtual display scan failed or another driver is present");
-    Snapshot original;
-    if (!display_topology::query(original, QDC_ONLY_ACTIVE_PATHS, error)) return false;
     for (uint32_t attempt = 0; attempt < count; ++attempt) {
         Snapshot current, all;
         if (!display_topology::query(current, QDC_ONLY_ACTIVE_PATHS, error)) break;
@@ -592,11 +1087,7 @@ bool attach_virtual_display_outputs(uint32_t count, std::string* error) {
             path.flags = DISPLAYCONFIG_PATH_ACTIVE;
             current.paths.push_back(path);
             current.modes.push_back(source);
-            const LONG code = apply(current, true);
-            if (code != ERROR_SUCCESS) {
-                if (error) *error = "cannot attach virtual monitor (" + std::to_string(code) + ")";
-                break;
-            }
+            if (!writer(current, error)) return false;
             attached = true;
             break;
         }
@@ -608,13 +1099,57 @@ bool attach_virtual_display_outputs(uint32_t count, std::string* error) {
         for (const auto& path : current.paths) if (is_usbmmidd_monitor(monitor_path(path))) ++active;
         if (active >= count) return true;
     }
-    if (!original.paths.empty()) restore_snapshot(original);
-    return fail(error, "could not attach the requested virtual monitors; original topology restored where possible");
+    return fail(error, "could not attach the requested virtual monitors");
+}
+} // namespace
+
+namespace {
+bool attach_transaction(uint32_t count, const DisplayChangeLease* owner,
+                        const std::wstring& helper, std::string* error,
+                        const std::function<bool(const DisplayChangeLease&, std::string*)>& create = {}) {
+    if ((!count && !create) || count > kMaxVirtualDisplayMonitors) return fail(error, "invalid virtual monitor count");
+    auto lease = owner ? owner->share_topology(error) : DisplayChangeLease::topology(error);
+    if (!lease) return false;
+    Snapshot original;
+    if (!display_topology::query(original, QDC_ONLY_ACTIVE_PATHS, error)) return false;
+    uint32_t active = 0;
+    for (const auto& path : original.paths) if (is_usbmmidd_monitor(monitor_path(path))) ++active;
+    if (!create && active >= count && display_topology::valid(original)) return true;
+    WindowsDisplayPrivacy transaction("1920x1080", L"", true);
+    if (!transaction.arm_saved(original, std::move(lease), helper, error, true)) return false;
+    auto creation_lease = create ? transaction.creation_capability(error) : nullptr;
+    if (create && !creation_lease) return false;
+    const bool created = !create || (transaction.begin_growth(count, error) && create(*creation_lease, error));
+    const bool attached = created && (count == 0 || attach_outputs(count, [&](const Snapshot& wanted, std::string* detail) {
+        return transaction.apply_owned(wanted, detail);
+    }, error));
+    if (attached && transaction.retain_attachment(error)) return true;
+    std::string recovery_error;
+    const bool restored = transaction.restore(&recovery_error);
+    if (error && !recovery_error.empty()) *error += "; " + recovery_error;
+    if (!restored && error) *error += "; display recovery or release remains pending";
+    return false;
+}
+} // namespace
+
+bool attach_virtual_display_outputs(uint32_t count, std::string* error, const DisplayChangeLease* owner) {
+    return attach_transaction(count, owner, recovery_helper_path(), error);
+}
+
+bool change_and_attach_virtual_display_outputs(uint32_t count, const DisplayChangeLease& owner,
+    const std::function<bool(const DisplayChangeLease&, std::string*)>& change, std::string* error) {
+    if (!change) return fail(error, "virtual display change callback is missing");
+    return attach_transaction(count, &owner, recovery_helper_path(), error, change);
+}
+
+bool create_and_attach_virtual_display_outputs(uint32_t count, const DisplayChangeLease& owner,
+    const std::function<bool(const DisplayChangeLease&, std::string*)>& create, std::string* error) {
+    return change_and_attach_virtual_display_outputs(count, owner, create, error);
 }
 
 int run_display_recovery_guard(int argc, wchar_t** argv) {
-    if (argc != 6) return 2;
-    std::array<Handle, 5> handles;
+    if (argc != 8) return 2;
+    std::array<Handle, 7> handles;
     for (size_t i = 0; i < handles.size(); ++i) {
         if (!parse_handle(argv[i + 1], &handles[i].value)) return 2;
     }
@@ -622,24 +1157,134 @@ int run_display_recovery_guard(int argc, wchar_t** argv) {
     const DWORD parent_pid = GetProcessId(handles[0].value);
     if (!parent_pid || !ProcessIdToSessionId(parent_pid, &parent_session) ||
         !ProcessIdToSessionId(GetCurrentProcessId(), &own_session) || parent_session != own_session) return 2;
-    const auto* data = static_cast<const RecoveryData*>(MapViewOfFile(handles[1].value,
-        FILE_MAP_READ, 0, 0, sizeof(RecoveryData)));
+    auto* data = static_cast<RecoveryData*>(MapViewOfFile(handles[1].value,
+        FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(RecoveryData)));
     if (!data) return 3;
-    Snapshot snapshot;
-    if (data->magic == 0x43564431 && data->paths <= 64 && data->modes <= 256) {
-        snapshot.paths.assign(data->path, data->path + data->paths);
-        snapshot.modes.assign(data->mode, data->mode + data->modes);
-    }
-    UnmapViewOfFile(data);
-    if (!display_topology::valid(snapshot)) return 3;
+    struct Unmap { void* data; ~Unmap() { UnmapViewOfFile(data); } } unmap{data};
+    auto* growth = static_cast<DisplayGrowthJournal*>(MapViewOfFile(handles[5].value,
+        FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(DisplayGrowthJournal)));
+    if (!growth) return 3;
+    Unmap unmap_growth{growth};
+    if (!valid_display_growth_journal(*growth)) return 3;
+    std::vector<DisplayTopologyRecord> records;
+    bool partial = false;
+    if (!load_display_topology_records(handles[6].value, records, &partial, nullptr) || partial) return 3;
+    const auto find_last = [&](DisplayTopologyRecordKind kind) -> const DisplayTopologyRecord* {
+        for (auto it = records.rbegin(); it != records.rend(); ++it) if (it->kind == kind) return &*it;
+        return nullptr;
+    };
+    const auto* saved_recovery = find_last(DisplayTopologyRecordKind::Recovery);
+    const auto* saved_growth = find_last(DisplayTopologyRecordKind::Growth);
+    if (!saved_recovery || saved_recovery->payload.size() != sizeof(*data) ||
+        std::memcmp(saved_recovery->payload.data(), data, sizeof(*data)) ||
+        !saved_growth || saved_growth->payload.size() != sizeof(*growth) ||
+        std::memcmp(saved_growth->payload.data(), growth, sizeof(*growth))) return 3;
+    KnownTopology original;
+    if (!version(*data) || !unpack(data->original, original) ||
+        (!display_topology::valid(original.layout) && !(data->attachment && original.layout.paths.empty()))) return 3;
     if (!SetEvent(handles[2].value)) return 4;
     HANDLE waits[] = {handles[0].value, handles[3].value};
     const DWORD result = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
     if (result != WAIT_OBJECT_0 && result != WAIT_OBJECT_0 + 1) return 4;
+    const LONG retained = InterlockedCompareExchange(&data->retained, 0, 0);
+    if (retained == 1 && data->attachment) {
+        InterlockedExchange(&data->outcome, 4);
+        if (!persist_terminal(*data, handles[6].value, 4, nullptr) ||
+            !retire_display_topology_store(handles[6].value, nullptr)) return 8;
+        return 7;
+    }
+    if (retained) return 3;
     // The guardian deliberately outlives the host and retries through a
     // disconnected monitor / locked desktop until a usable original output
     // is available. Restarting Windows uses its unchanged persistent topology.
-    while (!restore_snapshot(snapshot)) Sleep(1000);
-    return 0;
+    for (;;) {
+        std::string error;
+        const auto restored = restore_owned(*data, &error, growth, handles[6].value);
+        if (restored != TopologyRestore::Failed) {
+            const LONG outcome = restored == TopologyRestore::Skipped ? 2 :
+                restored == TopologyRestore::Unchanged ? 3 : 1;
+            InterlockedExchange(&data->outcome, outcome);
+            if (!persist_terminal(*data, handles[6].value, outcome, nullptr) ||
+                !retire_display_topology_store(handles[6].value, nullptr)) return 8;
+            if (restored == TopologyRestore::Skipped) return 5;
+            if (restored == TopologyRestore::Unchanged) return 6;
+            return 0;
+        }
+        Sleep(1000);
+    }
+}
+
+DisplayTopologyRestore recover_display_topology_state(std::string* error) {
+    return recover_display_topology_state_at(display_topology_store_path(), error);
+}
+
+DisplayTopologyRestore recover_display_topology_state_at(const std::wstring& path,
+                                                          std::string* error) {
+    if (error) error->clear();
+    if (path.empty()) { fail(error, "topology journal location is unavailable"); return TopologyRestore::Failed; }
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const DWORD code = GetLastError();
+        if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) return TopologyRestore::Unchanged;
+        fail(error, "cannot inspect the topology recovery journal (" + std::to_string(code) + ")");
+        return TopologyRestore::Failed;
+    }
+    Handle store;
+    store.reset(open_display_topology_store(path, error));
+    if (store.value == INVALID_HANDLE_VALUE) return TopologyRestore::Failed;
+    std::vector<DisplayTopologyRecord> records;
+    bool partial = false;
+    if (!load_display_topology_records(store.value, records, &partial, error) || records.empty())
+        return TopologyRestore::Failed;
+    const auto find_last = [&](DisplayTopologyRecordKind kind) -> const DisplayTopologyRecord* {
+        for (auto it = records.rbegin(); it != records.rend(); ++it) if (it->kind == kind) return &*it;
+        return nullptr;
+    };
+    const auto* terminal = find_last(DisplayTopologyRecordKind::Terminal);
+    const auto* recovery = find_last(DisplayTopologyRecordKind::Recovery);
+    const auto* growth_record = find_last(DisplayTopologyRecordKind::Growth);
+    int32_t terminal_value = -1;
+    if (terminal && terminal->sequence == records.back().sequence &&
+        terminal->payload.size() == sizeof(terminal_value)) {
+        std::memcpy(&terminal_value, terminal->payload.data(), sizeof(terminal_value));
+        if (terminal_value < 0 || terminal_value > 4) {
+            fail(error, "topology terminal result is invalid"); return TopologyRestore::Failed;
+        }
+        if (partial && !append_display_topology_record(store.value, DisplayTopologyRecordKind::Terminal,
+                                                       &terminal_value, sizeof(terminal_value), error))
+            return TopologyRestore::Failed;
+        if (!retire_display_topology_store(store.value, error)) return TopologyRestore::Failed;
+        if (terminal_value == 2) {
+            fail(error, "display layout changed externally; the current layout was preserved");
+            return TopologyRestore::Skipped;
+        }
+        return terminal_value == 1 ? TopologyRestore::Restored : TopologyRestore::Unchanged;
+    }
+    if (!recovery || recovery->payload.size() != sizeof(RecoveryData) || !growth_record ||
+        growth_record->payload.size() != sizeof(DisplayGrowthJournal)) {
+        fail(error, "topology or growth journal is missing or has an unsupported format");
+        return TopologyRestore::Failed;
+    }
+    RecoveryData data{};
+    DisplayGrowthJournal growth{};
+    std::memcpy(&data, recovery->payload.data(), sizeof(data));
+    std::memcpy(&growth, growth_record->payload.data(), sizeof(growth));
+    if (!version(data) || !valid_display_growth_journal(growth)) {
+        fail(error, "topology or growth journal is invalid");
+        return TopologyRestore::Failed;
+    }
+    std::string lease_error;
+    auto lease = DisplayChangeLease::topology_for_recovery(&lease_error);
+    if (!lease) { if (error) *error = lease_error; return TopologyRestore::Failed; }
+    const auto result = restore_owned(data, error, &growth, store.value);
+    if (result == TopologyRestore::Failed) return result;
+    const int32_t outcome = result == TopologyRestore::Skipped ? 2 :
+        result == TopologyRestore::Unchanged ? 3 : 1;
+    if (!persist_terminal(data, store.value, outcome, error) ||
+        !retire_display_topology_store(store.value, error)) return TopologyRestore::Failed;
+    if (result == TopologyRestore::Skipped && error && error->empty())
+        *error = "display layout changed externally; the current layout was preserved";
+    else if (result != TopologyRestore::Skipped && error) error->clear();
+    return result;
 }
 }  // namespace chast

@@ -33,8 +33,11 @@ class FlutterWindow : public Win32Window {
   // destroyed, so the runner can still read its final bounds.
   void SetCloseHook(std::function<void(HWND)> hook);
   void SetDisplayTopologyHook(std::function<bool(HWND)> hook);
-  void SetTabVisible(bool visible);
+  void SetTabVisible(bool visible, bool focus_content = true);
   void SetTabInputActive(bool active);
+  void SetSessionHeaderFocusHook(std::function<bool(HWND, bool)> hook);
+  void FocusContentFromHeader(bool reverse);
+  bool RemoteKeyboardOwnsFocus() const;
   const void* session_identity() const;
 
  protected:
@@ -57,6 +60,7 @@ class FlutterWindow : public Win32Window {
   bool managed_visibility_ = false;
   std::function<void(HWND)> close_hook_;
   std::function<bool(HWND)> display_topology_hook_;
+  std::function<bool(HWND, bool)> session_header_focus_hook_;
   UINT display_topology_retries_ = 0;
   UINT_PTR display_topology_timer_ = 0;
 

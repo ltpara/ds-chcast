@@ -2,6 +2,7 @@
 #define RUNNER_WIN32_WINDOW_H_
 
 #include <windows.h>
+#include "window_fullscreen.h"
 
 #include <functional>
 #include <memory>
@@ -66,6 +67,7 @@ class Win32Window {
   RECT GetClientArea();
 
  protected:
+  bool IsFullscreen() const { return fullscreen_state_.enabled(); }
   // Processes and route salient window messages for mouse handling,
   // size change and DPI. Delegates handling of these to member overloads that
   // inheriting classes can handle.
@@ -104,7 +106,13 @@ class Win32Window {
   // Update the window frame's theme to match the system theme.
   static void UpdateTheme(HWND const window);
 
+  void RefitFullscreen(const RECT* suggested = nullptr);
+  void CancelFullscreenRetry();
+
   bool quit_on_close_ = false;
+  chast::WindowFullscreenState fullscreen_state_;
+  UINT_PTR fullscreen_retry_timer_ = 0;
+  UINT fullscreen_retry_count_ = 0;
 
   // window handle for top level window.
   HWND window_handle_ = nullptr;

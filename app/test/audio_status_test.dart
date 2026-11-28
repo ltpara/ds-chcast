@@ -3,6 +3,48 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:chast_viewer/viewer_bridge.dart';
 
 void main() {
+  test('voice status separates established call from local playback', () {
+    final status = ViewerStatus.fromMap(<Object?, Object?>{
+      'state': 'streaming',
+      'permissions': ViewerPermission.microphone,
+      'voiceEnabled': true,
+      'voicePlaybackEnabled': false,
+      'voiceDevice': 'headset',
+      'voiceDeviceName': 'USB headset',
+      'voiceError': 'playback: disconnected',
+    });
+    expect(status.voiceEnabled, isTrue);
+    expect(status.voicePlaybackEnabled, isFalse);
+    expect(status.voiceDevice, 'headset');
+    expect(status.voiceDeviceName, 'USB headset');
+    expect(status.acceptsAudio, isFalse);
+    expect(status.acceptsAudioOutput, isTrue);
+    expect(
+      ViewerStatus.fromMap({'voiceEnabled': true}).voicePlaybackEnabled,
+      isTrue,
+    );
+    expect(
+      ViewerStatus.fromMap({
+        'state': 'ended',
+        'permissions': ViewerPermission.microphone,
+      }).acceptsAudioOutput,
+      isFalse,
+    );
+  });
+  test(
+    'announced audio keeps recovery controls available after output failure',
+    () {
+      for (final state in ['streaming', 'handshaking', 'ended']) {
+        final status = ViewerStatus.fromMap(<Object?, Object?>{
+          'state': state,
+          'audioAnnounced': true,
+          'audioEnabled': false,
+          'audioError': 'playback: device unavailable',
+        });
+        expect(status.acceptsAudio, state == 'streaming');
+      }
+    },
+  );
   test('status carries the audio pipeline and counters', () {
     final ViewerStatus status = ViewerStatus.fromMap(<Object?, Object?>{
       'state': 'streaming',
@@ -130,7 +172,8 @@ void main() {
 
   test('playback endpoint entries parse from the bridge map', () {
     final ViewerAudioOutput? device = ViewerAudioOutput.fromMap(
-        <Object?, Object?>{'id': 'out-2', 'name': '耳机', 'default': false});
+      <Object?, Object?>{'id': 'out-2', 'name': '耳机', 'default': false},
+    );
     expect(device?.id, 'out-2');
     expect(device?.label, '耳机');
     expect(device?.isDefault, isFalse);

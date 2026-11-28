@@ -25,6 +25,8 @@ class SessionTabHostWindow : public Win32Window {
                      const std::string& device_hint,
                      OpenSessionWindow open_session,
                      FlutterWindow::OpenDisplayWindow open_display);
+  bool SelectRelative(bool reverse);
+  bool HandleKeyboardNavigation(const MSG& message);
   bool OwnsSession(const void* session) const;
   size_t session_count() const { return entries_.size(); }
   void PruneClosed();
@@ -51,8 +53,11 @@ class SessionTabHostWindow : public Win32Window {
 
   void Layout();
   void RebuildTabs();
-  void SyncVisibility();
+  void SyncVisibility(bool focus_content = true);
   void SelectIndex(int index);
+  bool FocusHeaderFromSession(HWND session, bool reverse);
+  bool HandleTabShortcut(const MSG& message);
+  bool HandleHeaderNavigation(const MSG& message);
   void CloseTab(SessionTabModel::Id id);
   void CloseAll();
   Entry* Find(SessionTabModel::Id id);
@@ -68,6 +73,10 @@ class SessionTabHostWindow : public Win32Window {
   bool updating_tabs_ = false;
   bool closing_container_ = false;
   bool final_close_posted_ = false;
+  uint8_t header_navigation_key_ups_ = 0;
+  bool header_content_focus_pending_ = false;
+  bool header_content_focus_reverse_ = false;
+  uint8_t shortcut_key_ups_ = 0;
 };
 
 #endif  // RUNNER_SESSION_TAB_HOST_H_

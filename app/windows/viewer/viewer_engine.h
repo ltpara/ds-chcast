@@ -456,13 +456,16 @@ struct ViewerStatus {
     bool microphone_recovering = false;
     std::string microphone_error;
     // Voice call (protocol v37): `voice_authorized` mirrors the host
-    // microphone permission, `voice_enabled` means the call is up and the
-    // host's Opus packets are being played, `voice_pending` covers the
+    // microphone permission, `voice_enabled` means the call is established,
+    // `voice_playback_enabled` reports the local output, and `voice_pending` covers the
     // request/answer round trip. `voice_error` explains a refusal or a
     // host-initiated close. Uplink and downlink are independent: this call
     // never changes the system audio path.
     bool voice_authorized = false;
     bool voice_enabled = false;
+    bool voice_playback_enabled = false;
+    std::string voice_device;
+    std::string voice_device_name;
     bool voice_pending = false;
     uint64_t voice_packets = 0;
     uint64_t voice_dropped = 0;
@@ -551,6 +554,8 @@ struct ViewerStatus {
     // means the picture is the union of every listed display, so no entry
     // describes the streamed surface and per-display mode changes are off.
     std::vector<chast::DisplayDescription> displays;
+    uint64_t display_topology_revision = 0;
+    uint64_t display_modes_topology_revision = 0;
     bool multiple_displays = false;
     std::optional<uint32_t> focused_display;
     uint64_t display_subscription_results = 0;
@@ -558,31 +563,39 @@ struct ViewerStatus {
     std::string display_subscription_error;
     std::vector<DisplayVideoStatus> display_streams;
     bool merged_layout = false;
-    // Display switches the host accepted (including a request for the output
-    // already streaming) and the refusals this engine learned about, plus the
-    // host's reason for the most recent refusal. A success clears the error.
-    // The UI compares both counters with the previous poll, so it can tell a
-    // new refusal from the stale text of an old one; the error alone cannot
-    // distinguish two identical reasons.
+    // Only current explicit switch answers affect these counters/errors.
+    // Stale, duplicate and automatic-follow results cannot acknowledge a new
+    // choice. UI completion must match the caller tag and target below.
     uint64_t display_switches = 0;
     uint64_t display_switch_failures = 0;
     std::string display_switch_error;
+    // The latest completed explicit switch's caller tag, target and result.
+    // Counters alone cannot distinguish a reply to an earlier menu choice.
+    uint64_t display_switch_request_id = 0;
+    uint16_t display_switch_index = chast::kDisplayAuto;
+    int display_switch_code = 0;
     // Resolution picker. The engine asks for the streamed output's modes on
     // demand; display_modes_display says which announced index the newest
     // answer describes, display_modes_code is the host's DisplayModeCode
     // (0 = Ok) and display_modes_error its reason. display_mode_changes and
     // display_mode_failures count SetDisplayMode answers, with the host's
     // reason for the most recent refusal in display_mode_error (cleared by an
-    // accepted change). The UI compares the counters so two identical
-    // refusals still read as two answers.
+    // accepted change). Caller ids below associate completions with the UI;
+    // counters remain observations, not request identities.
     std::vector<chast::DisplayModeInfo> display_modes;
     uint16_t display_modes_display = 0;
     int display_modes_code = 0;
     std::string display_modes_error;
     uint64_t display_mode_lists = 0;
+    uint64_t display_modes_request_id = 0;
     uint64_t display_mode_changes = 0;
     uint64_t display_mode_failures = 0;
     std::string display_mode_error;
+    chast::DisplayRecoveryState display_recovery;
+    bool display_recovery_received = false;
+    uint64_t display_mode_request_id = 0;
+    uint16_t display_mode_index = 0;
+    int display_mode_code = 0;
     // Automatic display following. `display_follow_flags` is what the host
     // reports in effect (chast::kDisplayFollowCursor/kDisplayFollowWindow),
     // so the menu reflects a host-initiated disable too. The code describes
@@ -592,6 +605,12 @@ struct ViewerStatus {
     int display_follow_code = 0;
     std::string display_follow_error;
     uint64_t display_follow_results = 0;
+    uint64_t display_follow_request_id = 0;
+    // Command completion is independent of later unsolicited host state.
+    uint8_t display_follow_request_flags = 0;
+    int display_follow_request_code = 0;
+    std::string display_follow_request_error;
+    uint64_t display_follow_notifications = 0;
     // Stream preferences. `stream_quality` is the host's effective
     // StreamQuality (0 = High); the effective codec and frame rate are the
     // existing `codec`/`framerate`, which the host's StreamInfo also updates.
@@ -708,6 +727,8 @@ class ViewerEngine {
 public:
     using AudioPlayerFactory = std::function<std::unique_ptr<chast::IAudioPlayer>(
         const chast::AudioPlayerConfig&, std::string*)>;
+    using MicrophoneCaptureFactory = std::function<std::unique_ptr<chast::IMicrophoneCapture>(
+        const chast::MicrophoneCaptureConfig&, std::string*)>;
 
     // `sink` publishes the desktop picture; `camera_sink`, when present,
     // publishes the shared camera. The camera decodes on its own sink because
@@ -715,7 +736,8 @@ public:
     // sinks may render at the same time.
     explicit ViewerEngine(FrameSink* sink, FrameSink* camera_sink = nullptr,
                           DisplayVideoReceiver::DecoderFactory decoder_factory = chast::create_decoder,
-                          AudioPlayerFactory audio_player_factory = {});
+                          AudioPlayerFactory audio_player_factory = {},
+                          MicrophoneCaptureFactory microphone_capture_factory = {});
     ~ViewerEngine();
 
     ViewerEngine(const ViewerEngine&) = delete;
@@ -776,11 +798,12 @@ public:
     bool ReleaseInput();
     // Queues a mid-session switch to another announced display. Returns false
     // when no desktop session is streaming, or no such display is in the
-    // announced list. The answer arrives through ViewerStatus: display_switches
-    // on success and display_switch_error on refusal. The new geometry travels
+    // announced list. ViewerStatus echoes the caller's request_id and target
+    // with its result code; only the latest explicit choice completes. The
+    // engine assigns a separate wire sequence. The new geometry travels
     // in the StreamInfo the host sends after an accepted switch.
-    bool SwitchDisplay(uint16_t display);
-    bool CaptureDisplays(chast::CaptureDisplaysRequest request);
+    bool SwitchDisplay(uint16_t display, uint64_t request_id = 0, std::optional<uint64_t> topology_revision = std::nullopt);
+    bool CaptureDisplays(chast::CaptureDisplaysRequest request, std::optional<uint64_t> topology_revision = std::nullopt);
     bool BindDisplay(uint32_t stream_id, std::shared_ptr<FrameSink> sink);
     bool FocusDisplay(uint32_t stream_id);
     bool TakeDisplayCursor(chast::DisplayCursorUpdate& update);
@@ -789,7 +812,7 @@ public:
     // list. The answer arrives through ViewerStatus::display_modes, which
     // pairs it with display_modes_display/display_modes_code; listing needs
     // no input permission.
-    bool RequestDisplayModes(uint16_t display);
+    bool RequestDisplayModes(uint16_t display, uint64_t request_id = 0, std::optional<uint64_t> topology_revision = std::nullopt);
     // Queues a mode change for the streamed output. Returns false when no
     // session is streaming, the host did not grant input, or the display is
     // not in the announced list. The answer arrives through
@@ -797,14 +820,14 @@ public:
     // followed by a StreamInfo with the new source size. One request is kept:
     // a newer one replaces an unsent one.
     bool SetDisplayMode(uint16_t display, uint16_t width, uint16_t height,
-                        uint16_t refresh_hz);
+                         uint16_t refresh_hz, uint64_t request_id = 0, std::optional<uint64_t> topology_revision = std::nullopt);
     // Queues the automatic follow modes: move the host's capture to whichever
     // output holds its pointer and/or foreground window. Returns false when
     // no session is streaming or the host did not grant input. One request is
     // kept, so two quick toggles send only the final state. The host answers
     // through display_follow_flags/display_follow_code, which the menu reads;
     // a merged stream is refused because it already shows every display.
-    bool SetDisplayFollow(bool cursor, bool window);
+    bool SetDisplayFollow(bool cursor, bool window, uint64_t request_id = 0);
     // Queues the viewer pointer position drawn on the host desktop ("show my
     // cursor"). Returns false when no session is streaming. No input
     // permission is required: the hint is draw-only and never injected. Only
@@ -1003,8 +1026,9 @@ public:
                             uint32_t stream_id = chast::kCursorCurrentStream);
 
     // Mutes or unmutes system sound. Safe from the UI thread; the session
-    // thread applies it to the render session. Returns false when no audio
-    // pipeline is running, so the caller knows the tap had no effect.
+    // thread applies it to the render session, including the next player
+    // after a local endpoint failure. Requires a live session with announced
+    // audio; stopping/ended sessions reject stale changes.
     bool SetAudioMuted(bool mute);
 
     // Starts or stops a local, lossless recording of the received stream. The
@@ -1030,14 +1054,14 @@ public:
 
     // Turns the microphone uplink on or off. Opening the capture device and
     // the CMIC stream happens on the session thread; switching off stops them
-    // and ends the stream immediately. Returns false when no session is
-    // running or the host did not grant kPermissionMicrophone (a revocation
-    // also clears the switch and reports why in microphone_error).
+    // and ends the stream on the next poll. Enabling requires a live,
+    // authorized session; disabling is always safe and idempotent. Cancelled
+    // initialization cannot start, even after a subsequent explicit enable.
     bool SetMicrophone(bool enabled);
     // Starts or ends a voice call with the host microphone. The answer, the
     // decoded Opus packets and a host-initiated close arrive through
-    // ViewerStatus::voice_*. Returns false when no session is running or the
-    // host did not grant kPermissionMicrophone.
+    // ViewerStatus::voice_*. Enabling requires a live, authorized session;
+    // disabling is always safe and idempotent.
     bool SetVoiceCall(bool enabled);
     // Pins the capture endpoint. Empty follows the default communications
     // device. An open capture is reopened on the new id within one poll; the
@@ -1048,14 +1072,17 @@ public:
     // Pins the playback endpoint. Empty follows the default output. A live
     // player is rebuilt on the next poll with the same decoder and clock
     // offset; an id that cannot be opened falls back to the default and
-    // explains itself in audio_error. Returns false when no session is
-    // running.
+    // explains itself in audio_error. A new selection retries a failed local
+    // player, including the same device id. Superseded factories cannot start.
+    // Returns false when no session is running or it is stopping.
     bool SelectAudioOutput(std::string device_id);
     // Switches microphone echo cancellation and noise suppression. The
     // capture reopens on the next poll (only when it is running), and the
-    // choices are kept for later sessions. Returns false when no session is
-    // running.
-    bool SetAudioProcessing(bool echo_cancellation, bool noise_suppression);
+    // choices are kept for later sessions. Omitted choices are preserved, so
+    // independent windows can update different switches without lost updates.
+    // Returns false for an empty update or when no session is running.
+    bool SetAudioProcessing(std::optional<bool> echo_cancellation,
+                            std::optional<bool> noise_suppression);
 
     // Queues a request to hide (true) or restore (false) the host's physical
     // display. Returns false when no session is streaming or the host did not
@@ -1219,6 +1246,7 @@ private:
     FrameSink* camera_sink_;
     DisplayVideoReceiver::DecoderFactory decoder_factory_;
     AudioPlayerFactory audio_player_factory_;
+    MicrophoneCaptureFactory microphone_capture_factory_;
     // Kept alive for the whole session because QuicClientConfig borrows it.
     std::shared_ptr<chast::DeviceIdentity> device_identity_;
     mutable std::mutex mutex_;
@@ -1240,13 +1268,22 @@ private:
     // missing permission clears the flag rather than leaving it queued.
     std::atomic<bool> microphone_wanted_{false};
     std::atomic<bool> voice_wanted_{false};
+    // Guarded by mutex_. Off/on must invalidate an in-flight device factory,
+    // not merely leave the same final wanted flag for the old request.
+    uint64_t microphone_request_generation_ = 0;
+    uint64_t voice_request_generation_ = 0;
     mutable std::mutex microphone_mutex_;
     std::string microphone_device_id_;
     // The playback choice survives reconnects, like the microphone device.
     mutable std::mutex audio_output_mutex_;
     std::string audio_output_device_id_;
-    std::atomic<bool> microphone_aec_{true};
-    std::atomic<bool> microphone_noise_{true};
+    // Every explicit selection, including a retry of the same failed device.
+    uint64_t audio_output_generation_ = 0; // guarded by audio_output_mutex_
+    static constexpr uint8_t kMicrophoneAec = 1;
+    static constexpr uint8_t kMicrophoneNoise = 2;
+    // Writers merge under mutex_ with status_; the capture thread reads one
+    // coherent configuration without holding that mutex while opening devices.
+    std::atomic<uint8_t> microphone_processing_{kMicrophoneAec | kMicrophoneNoise};
 
     // Viewer-side recording. The switch crosses to the session thread, which
     // owns the muxer; the directory and optional reserved base path are read
@@ -1631,7 +1668,15 @@ private:
     // wants where the picker last pointed, not a tour of the list it passed
     // through.
     mutable std::mutex switch_mutex_;
-    std::optional<uint16_t> pending_switch_;
+    struct PendingSwitch {
+        uint16_t display = chast::kDisplayAuto;
+        uint64_t sequence = 0;
+        uint64_t caller_id = 0;
+        uint64_t topology_revision = 0;
+    };
+    uint64_t switch_sequence_ = 0;
+    std::optional<PendingSwitch> pending_switch_;
+    std::optional<PendingSwitch> latest_switch_;
     std::mutex displays_mutex_;
     std::deque<chast::CaptureDisplaysRequest> pending_displays_;
     std::map<uint32_t, std::shared_ptr<FrameSink>> pending_display_sinks_;
@@ -1644,15 +1689,22 @@ private:
         uint16_t width = 0;
         uint16_t height = 0;
         uint16_t refresh_hz = 0;
+        uint64_t sequence = 0;
+        uint64_t caller_id = 0;
+        uint64_t topology_revision = 0;
     };
     mutable std::mutex mode_mutex_;
-    std::optional<uint16_t> pending_mode_list_;
+    std::optional<PendingMode> pending_mode_list_, latest_mode_list_;
     std::optional<PendingMode> pending_mode_set_;
+    std::optional<PendingMode> latest_mode_set_;
+    uint64_t mode_sequence_ = 0;
 
     // Follow toggles are a snapshot too: only the state the menu last showed
     // matters, so an unsent request is replaced rather than queued.
     mutable std::mutex follow_mutex_;
-    std::optional<uint8_t> pending_follow_;
+    struct PendingFollow { uint8_t flags; uint64_t sequence; uint64_t caller_id; };
+    std::optional<PendingFollow> pending_follow_, latest_follow_;
+    uint64_t follow_sequence_ = 0;
 
     // Cursor hints are a snapshot too: only the latest pointer position
     // matters to the host overlay.

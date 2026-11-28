@@ -3,6 +3,7 @@
 #include "chast/elevation.h"
 #include "portable_helper_manager_channel.h"
 
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -15,10 +16,13 @@ namespace chast::host {
 // a race with cancellation.
 class PortableHelperElevatedManagerTask final : public chast::IElevationTask {
  public:
+  using LifecycleNotice = std::function<void(const std::string&)>;
+
   static std::shared_ptr<PortableHelperElevatedManagerTask> Start(
       PortableHelperLocalApprovalReceipt&& approval, uint32_t timeout_ms,
       PortableHelperElevatedManagerSession::Revalidate revalidate,
-      std::string* error, PortableHelperElevatedManagerSession::Launcher launcher = {});
+      std::string* error, PortableHelperElevatedManagerSession::Launcher launcher = {},
+      LifecycleNotice lifecycle_notice = {});
   ~PortableHelperElevatedManagerTask() override;
 
   PortableHelperElevatedManagerTask(const PortableHelperElevatedManagerTask&) =
@@ -28,6 +32,9 @@ class PortableHelperElevatedManagerTask final : public chast::IElevationTask {
 
   chast::ElevationState poll() override;
   void commit() override;
+  // Immediately closes the task's Ready gate; if a capture RPC is in flight,
+  // bounded Stop/exit cleanup continues on a background thread so the viewer
+  // control loop is not held behind the RPC.
   void cancel() override;
 
   bool ready() const;
@@ -38,6 +45,8 @@ class PortableHelperElevatedManagerTask final : public chast::IElevationTask {
   struct State;
   explicit PortableHelperElevatedManagerTask(std::shared_ptr<State> state);
   static void stop_session(const std::shared_ptr<State>& state) noexcept;
+  static void report_cleanup_pending(const std::shared_ptr<State>& state,
+                                    const std::string& error) noexcept;
 
   std::shared_ptr<State> state_;
 };

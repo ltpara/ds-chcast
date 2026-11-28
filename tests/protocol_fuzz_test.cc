@@ -113,6 +113,11 @@ chast::ServerInfo desktop_server_info() {
 // message fails here instead of silently shrinking the fuzzed surface.
 std::vector<Target> make_targets() {
     std::vector<Target> targets;
+    targets.push_back(message_target("display_recovery", chast::make_display_recovery_state({}),
+        [](const std::vector<uint8_t>& payload) {
+            chast::DisplayRecoveryState state;
+            return chast::parse_display_recovery_state(payload, state, &parse_error);
+        }));
     chast::CaptureDisplaysRequest capture;
     capture.request_id = 1;
     capture.add = {0, 1}; capture.sub = {1}; capture.set = {0};

@@ -111,6 +111,38 @@ ViewerStatus _status({
 }
 
 void main() {
+  test('voice playback failure retains call and output diagnostics', () {
+    final previous = ViewerStatus.fromMap({
+      'voiceAuthorized': true,
+      'voiceEnabled': true,
+      'voicePlaybackEnabled': true,
+    });
+    final failed = ViewerStatus.fromMap({
+      'voiceAuthorized': true,
+      'voiceEnabled': true,
+      'voicePlaybackEnabled': false,
+      'voiceDevice': 'headset',
+      'voiceDeviceName': 'USB headset',
+      'voiceErrors': 1,
+      'voiceError': 'playback: unavailable',
+    });
+    final event = ViewerFailureDiagnostic(
+      category: ViewerFailureCategory.voice,
+      previous: previous,
+      status: failed,
+      reason: failed.voiceError,
+      triggers: ['counter_increased'],
+      timestamp: DateTime.utc(2026, 11, 28),
+    ).toJson();
+    expect(event['transition'], {'from': 'active', 'to': 'playback_failed'});
+    final voice =
+        (event['current']! as Map<String, Object?>)['voice']!
+            as Map<String, Object?>;
+    expect(voice['enabled'], true);
+    expect(voice['playback_enabled'], false);
+    expect(voice['device'], 'headset');
+    expect(voice['device_name'], 'USB headset');
+  });
   group('voice failures', () {
     test('reports counter and reason events exactly once', () {
       final ViewerStatus idle = _status();

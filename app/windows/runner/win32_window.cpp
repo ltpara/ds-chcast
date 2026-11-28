@@ -216,6 +216,14 @@ Win32Window::MessageHandler(HWND hwnd,
                             WPARAM const wparam,
                             LPARAM const lparam) noexcept {
   switch (message) {
+    case chast::kSetWindowFullscreen: {
+      const bool enabled = fullscreen_state_.Set(hwnd, wparam != 0);
+      if (enabled) RefitFullscreen();
+      else CancelFullscreenRetry();
+      return enabled;
+    }
+    case chast::kGetWindowFullscreen:
+      return fullscreen_state_.enabled();
     case WM_DESTROY:
       window_handle_ = nullptr;
       Destroy();
@@ -228,6 +236,11 @@ Win32Window::MessageHandler(HWND hwnd,
 
     case WM_DPICHANGED: {
       auto newRectSize = reinterpret_cast<RECT*>(lparam);
+      if (fullscreen_state_.enabled()) {
+        RefitFullscreen(newRectSize);
+        return 0;
+      }
+      if (!newRectSize) return 0;
       LONG newWidth = newRectSize->right - newRectSize->left;
       LONG newHeight = newRectSize->bottom - newRectSize->top;
 
@@ -236,7 +249,20 @@ Win32Window::MessageHandler(HWND hwnd,
 
       return 0;
     }
+    case WM_DISPLAYCHANGE:
+      RefitFullscreen();
+      break;
+    case WM_TIMER:
+      if (fullscreen_retry_timer_ != 0 && wparam == fullscreen_retry_timer_) {
+        if (!fullscreen_state_.enabled() || fullscreen_state_.Refit(hwnd) ||
+            ++fullscreen_retry_count_ >= 40) {
+          CancelFullscreenRetry();
+        }
+        return 0;
+      }
+      break;
     case WM_SIZE: {
+      if (wparam != SIZE_MINIMIZED) RefitFullscreen();
       RECT rect = GetClientArea();
       if (child_content_ != nullptr) {
         // Size and position the child window.
@@ -258,6 +284,26 @@ Win32Window::MessageHandler(HWND hwnd,
   }
 
   return DefWindowProc(window_handle_, message, wparam, lparam);
+}
+
+void Win32Window::CancelFullscreenRetry() {
+  if (fullscreen_retry_timer_ != 0) {
+    KillTimer(window_handle_, fullscreen_retry_timer_);
+    fullscreen_retry_timer_ = 0;
+  }
+}
+
+void Win32Window::RefitFullscreen(const RECT* suggested) {
+  if (!window_handle_ || !IsWindow(window_handle_) || !fullscreen_state_.enabled() ||
+      fullscreen_state_.Refit(window_handle_, suggested)) {
+    CancelFullscreenRetry();
+    return;
+  }
+  if (fullscreen_retry_timer_ == 0) {
+    fullscreen_retry_count_ = 0;
+    fullscreen_retry_timer_ = SetTimer(
+        window_handle_, reinterpret_cast<UINT_PTR>(&fullscreen_state_), 250, nullptr);
+  }
 }
 
 void Win32Window::Destroy() {

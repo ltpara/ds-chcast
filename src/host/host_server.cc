@@ -33,6 +33,9 @@
 #include "chast/user_context.h"
 #include "host/display_selection.h"
 #include "host/display_topology.h"
+#include "host/display_mode_recovery.h"
+#include "host/display_topology_recovery.h"
+#include "win/display_change_lease.h"
 #include "host/shared_loopback.h"
 #include "host/audio_forwarder.h"
 #include "chast/display_mode.h"
@@ -290,6 +293,8 @@ struct ViewerRegistry {
 
     // Pipelines outlive individual connections while their display is subscribed.
     DesktopStreamPool desktop_streams;
+    std::unique_ptr<DisplayModeRecovery> display_modes;
+    DisplayTopologyRecovery display_topologies;
     SharedLoopback system_audio;
     // Every viewer's microphone playback reaches the same speakers, so one
     // reference feeds all host voice captures. Producer acquire/release keeps
@@ -1238,7 +1243,7 @@ std::string remote_config_change_names(uint32_t mask) {
 // it ends: the viewer left, the run stopped, or an error unwound the loop.
 class ModeRestoreGuard {
 public:
-    ModeRestoreGuard(std::unique_ptr<DisplayModeChange>& change,
+    ModeRestoreGuard(std::unique_ptr<DisplayModeRecovery::Session>& change,
                      std::function<void(const std::string&)> log)
         : change_(change), log_(std::move(log)) {}
     ModeRestoreGuard(const ModeRestoreGuard&) = delete;
@@ -1248,7 +1253,7 @@ public:
             return;
         }
         std::string error;
-        switch (change_->restore(&error)) {
+        switch (change_->release(&error)) {
             case ModeRestore::Restored:
                 log_("display mode restored to the one from before the session");
                 break;
@@ -1256,7 +1261,7 @@ public:
                 log_("display mode left alone: it was changed outside the session");
                 break;
             case ModeRestore::Failed:
-                log_("display mode restore failed: " + error);
+                log_("display mode restore failed; listener recovery pending: " + error);
                 break;
             case ModeRestore::None:
                 break;
@@ -1264,7 +1269,7 @@ public:
     }
 
 private:
-    std::unique_ptr<DisplayModeChange>& change_;
+    std::unique_ptr<DisplayModeRecovery::Session>& change_;
     std::function<void(const std::string&)> log_;
 };
 
@@ -1298,6 +1303,7 @@ std::unique_ptr<HostServer> HostServer::create(HostServerConfig config, std::str
         server->security_config(server->session_->server_fingerprint()));
     {
         server->registry_ = std::make_shared<ViewerRegistry>();
+        server->registry_->display_modes = std::make_unique<DisplayModeRecovery>(server->config_.display_modes);
         server->registry_->max_viewers = server->settings_.max_viewers;
         copy_remote_config_fields(server->settings_, server->registry_->remote_settings);
         server->registry_->remote_settings_valid = true;
@@ -1406,6 +1412,26 @@ HostStatus HostServer::status() const {
         std::lock_guard<std::mutex> lock(status_mutex_);
         snapshot = status_;
     }
+    if (registry_ && registry_->display_modes) {
+        const auto recovery = registry_->display_modes->status();
+        snapshot.display_mode_recoveries_pending = recovery.pending;
+        snapshot.display_mode_recovery_error = recovery.error;
+        snapshot.display_recovery.pending = static_cast<uint32_t>(std::min<size_t>(recovery.pending, UINT32_MAX));
+        snapshot.display_recovery.reason = recovery.error;
+        snapshot.display_recovery.restored = recovery.restored;
+        snapshot.display_recovery.skipped = recovery.skipped;
+    }
+    if (registry_) {
+        const auto topology = registry_->display_topologies.status();
+        snapshot.display_recovery.topology_pending = topology.pending;
+        snapshot.display_recovery.topology_restored = topology.restored;
+        snapshot.display_recovery.topology_skipped = topology.skipped;
+        snapshot.display_recovery.topology_reason = topology.error;
+    }
+    const auto occupancy = DisplayChangeLease::observe();
+    snapshot.display_recovery.modes_busy = occupancy.modes;
+    snapshot.display_recovery.topology_busy = occupancy.topology;
+    snapshot.display_recovery.occupancy_known = occupancy.known;
     if (carrier_) {
         const CarrierServerStats stats = carrier_->stats();
         snapshot.carrier_connections = stats.connections;
@@ -2569,6 +2595,8 @@ void HostServer::run_multi() {
 
     while (!stopping_.load()) {
         reap_viewers();
+        registry_->display_modes->retry([this](const std::string& message) { log(message); });
+        registry_->display_topologies.retry();
         if (config_.serve_once) {
             std::lock_guard lock(registry_->mutex);
             stop_after_viewer = registry_->admitted != 0;
@@ -2703,6 +2731,22 @@ void HostServer::run_multi() {
     }
 
     stop_viewers();
+    // Drain transient driver failures after all viewers have released their
+    // media. Persistent failures remain observable instead of hanging stop.
+    const auto recovery_deadline = Clock::now() + std::chrono::seconds(2);
+    bool first_recovery_attempt = true;
+    do {
+        registry_->display_modes->retry([this](const std::string& message) { log(message); }, first_recovery_attempt);
+        registry_->display_topologies.retry(first_recovery_attempt);
+        first_recovery_attempt = false;
+        if ((!registry_->display_modes->status().pending && !registry_->display_topologies.status().pending) ||
+            Clock::now() >= recovery_deadline) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    } while (true);
+    if (registry_->display_modes->status().pending)
+        log("display mode recovery remains pending after the host shutdown budget");
+    if (registry_->display_topologies.status().pending)
+        log("display topology recovery remains pending after the host shutdown budget");
     {
         std::lock_guard<std::mutex> lock(status_mutex_);
         if (status_.state != HostState::Failed) {
@@ -2968,6 +3012,12 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
     // The last scale the ladder asked for. A merged canvas may cap it lower,
     // and stats.resolution_percent reports what is actually encoded.
     std::vector<DisplayInfo> attached = config_.displays();
+    DisplayTopologyRevision topology_revision;
+    auto describe_desktop = [&](const std::vector<DisplayInfo>& displays, auto&&... args) {
+        auto info = describe_stream(displays, std::forward<decltype(args)>(args)...);
+        info.display_topology_revision = topology_revision.observe(displays);
+        return info;
+    };
     if (attached.empty()) {
         *error = "no displays are attached";
         return false;
@@ -2985,6 +3035,8 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
             if (backend) {
                 std::string error;
                 if (!backend->restore(&error)) log("display recovery is pending: " + error);
+                else if (backend->restore_result() == DisplayTopologyRestore::Skipped)
+                    log("display recovery preserved external layout changes");
             }
         }
     } managed_displays{nullptr, [this](const std::string& message) { log(message); }};
@@ -2997,7 +3049,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
     // the output ran before the session, and the guard puts it back on every
     // exit path. Declared before the capturer so the mode is restored even when
     // an early error stops the session.
-    std::unique_ptr<DisplayModeChange> mode_change = std::make_unique<DisplayModeChange>();
+    auto mode_change = registry_->display_modes->open();
     ModeRestoreGuard mode_guard(mode_change,
                                 [this](const std::string& message) { log(message); });
 
@@ -3379,7 +3431,8 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
     const auto initial_deadline = Clock::now() + std::chrono::seconds(30);
     auto wait_deadline = initial_deadline;
     auto next_local_reinitialize = Clock::now();
-    while (!stopping_.load() && !disconnect_requested_.load()) {
+    while (!stopping_.load() && !disconnect_requested_.load() &&
+           session_->peer_alive()) {
         if (!handle_elevation_requests(error)) return false;
         wait_deadline = initial_deadline;
         if (elevation_task_ && elevation_deadline_ > wait_deadline)
@@ -3655,7 +3708,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
     stats.framerate = static_cast<uint16_t>(framerate);
 
     stream_info =
-        describe_stream(attached, *capturer, *encoder, first.width, first.height,
+        describe_desktop(attached, *capturer, *encoder, first.width, first.height,
                         static_cast<uint16_t>(framerate), granted_permissions, audio_info,
                         settings_.allow_terminal_persist);
     publish_current(stream_info);
@@ -4002,7 +4055,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
                                     std::string* failure) -> bool {
         std::vector<DisplayInfo> fresh = config_.displays();
         const std::wstring device =
-            monitor.empty() ? privacy_original_device : virtual_display_device_name(monitor);
+            monitor.empty() ? privacy_original_device : config_.display_device(monitor);
         const bool merged = monitor.empty() && privacy_original_merged;
         size_t target = fresh.size();
         for (size_t i = 0; i < fresh.size(); ++i) {
@@ -4099,7 +4152,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
             stats.resolution_percent = next_effective_percent;
             ++stats.resolution_changes;
         }
-        stream_info = describe_stream(attached, *capturer, *encoder, frame.width, frame.height,
+        stream_info = describe_desktop(attached, *capturer, *encoder, frame.width, frame.height,
                                       static_cast<uint16_t>(framerate),
                                       session_->permissions(), audio_info,
                                       settings_.allow_terminal_persist);
@@ -4153,10 +4206,14 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
         if (!virtual_privacy->disable(failure)) {
             return false;
         }
+        const std::string recovery_detail = virtual_privacy->restore_result() == DisplayTopologyRestore::Skipped
+            ? "external display changes were preserved; the original layout was not reapplied" : std::string();
         privacy_active = false;
         stats.privacy_mode_active = false;
         if (!privacy_capture({}, true, failure)) return false;
-        return !restore_display_subscriptions || restore_display_subscriptions(failure);
+        if (restore_display_subscriptions && !restore_display_subscriptions(failure)) return false;
+        *failure = recovery_detail;
+        return true;
     };
     set_privacy_mode = [&](bool wanted) -> bool {
         if (wanted && managed_displays.backend) {
@@ -4171,6 +4228,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
                                       "invalid privacy mode implementation");
         }
         if (!wanted) {
+            std::string recovery_detail;
             if (virtual_privacy && virtual_privacy->recovery_pending()) {
                 std::string failure;
                 if (!stop_virtual_privacy(&failure)) {
@@ -4179,9 +4237,11 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
                     return false;  // the guardian keeps retrying
                 }
                 ++stats.privacy_mode_changes;
-                log("virtual display privacy is off; physical outputs are back");
+                recovery_detail = failure;
+                log(recovery_detail.empty() ? "virtual display privacy is off; available original outputs verified"
+                                            : "virtual display privacy released: " + recovery_detail);
             }
-            return send_privacy_state(false, PrivacyModeCode::Ok, {});
+            return send_privacy_state(false, PrivacyModeCode::Ok, recovery_detail);
         }
         if ((session_->permissions() & kPermissionPrivacyMode) == 0 ||
             (registry_ && !registry_->may_change_host_state(this))) {
@@ -4209,8 +4269,8 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
         privacy_original_merged = capturer ? capturer->merged() : stream_info.merged;
         if (!virtual_privacy) {
             virtual_privacy = std::make_unique<VirtualDisplayPrivacy>(
-                make_display_privacy_backend(settings_.virtual_display_resolution,
-                                             default_virtual_display_package_dir()));
+                registry_->display_topologies.track(config_.display_privacy_factory(settings_.virtual_display_resolution,
+                                             default_virtual_display_package_dir())));
         }
         if (!virtual_privacy->enable(privacy_capture, &failure)) {
             ++stats.privacy_mode_changes;
@@ -4249,7 +4309,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
     auto refresh_display_identities = [&](DisplayControlState* state,
                                           std::string* failure) -> bool {
         std::vector<VirtualDisplayOutput> outputs;
-        if (!enumerate_virtual_display_outputs(outputs, failure)) {
+        if (!config_.display_outputs(outputs, failure)) {
             return false;
         }
         std::erase_if(display_identities, [&](const auto& item) {
@@ -4281,13 +4341,11 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
                                     const std::string& reason) -> bool {
         DisplayControlState state;
         const VirtualDisplayStatus driver =
-            classify_virtual_display_probe(probe_virtual_display());
+            config_.virtual_display_status();
         state.supported = settings_.virtual_display_provider != "vdd" &&
                           (driver.state == VirtualDisplayState::Installed ||
                            driver.state == VirtualDisplayState::Active);
         state.managed = managed_displays.backend != nullptr;
-        state.count = static_cast<uint8_t>(
-            std::min(attached_virtual_display_count(), kMaxVirtualDisplayMonitors));
         state.privacy = privacy_implementation == "virtual_display"
                             ? PrivacyImplementation::VirtualDisplay
                             : PrivacyImplementation::Overlay;
@@ -4323,11 +4381,16 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
         if (!managed_displays.backend->restore(failure)) {
             return false;
         }
+        const std::string recovery_detail = managed_displays.backend->restore_result() == DisplayTopologyRestore::Skipped
+            ? "external display changes were preserved; the original layout was not reapplied" : std::string();
         managed_displays.backend.reset();
         privacy_original_device = managed_original_device;
         privacy_original_merged = managed_original_merged;
         if (!privacy_capture({}, true, failure)) return false;
-        return !restore_display_subscriptions || restore_display_subscriptions(failure);
+        if (restore_display_subscriptions && !restore_display_subscriptions(failure)) return false;
+        *failure = recovery_detail;
+        if (!recovery_detail.empty()) log("managed display recovery released: " + recovery_detail);
+        return true;
     };
     auto control_displays = [&](const DisplayControlRequest& request) -> bool {
         if (request.action == DisplayControlAction::Query) {
@@ -4340,7 +4403,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
                 *error = "display recovery failed: " + failure;
                 return false;
             }
-            return send_display_control(DisplayControlCode::Ok, {});
+            return send_display_control(DisplayControlCode::Ok, failure);
         }
         const uint16_t need =
             (request.action == DisplayControlAction::SetCount ||
@@ -4366,7 +4429,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
             if (request.value ==
                 static_cast<uint8_t>(PrivacyImplementation::VirtualDisplay)) {
                 const VirtualDisplayStatus driver =
-                    classify_virtual_display_probe(probe_virtual_display());
+                    config_.virtual_display_status();
                 if (settings_.virtual_display_provider == "vdd" ||
                     (driver.state != VirtualDisplayState::Installed &&
                      driver.state != VirtualDisplayState::Active)) {
@@ -4406,8 +4469,8 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
         }
         if (!managed_displays.backend) {
             std::unique_ptr<DisplayPrivacyBackend> backend =
-                make_display_management_backend(default_virtual_display_package_dir());
-            if (!backend->arm(&failure)) {
+                registry_->display_topologies.track(config_.display_management_factory(default_virtual_display_package_dir()));
+            if (!backend || !backend->arm(&failure)) {
                 return send_display_control(DisplayControlCode::Failed, failure);
             }
             remember_display_subscriptions();
@@ -4420,7 +4483,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
         std::wstring streamed_virtual_identity;
         if (capturer && !capturer->merged()) {
             for (const auto& item : display_identities) {
-                if (virtual_display_device_name(item.second) == privacy_original_device) {
+                if (config_.display_device(item.second) == privacy_original_device) {
                     streamed_virtual_identity = item.second;
                     break;
                 }
@@ -4615,7 +4678,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
         entry.framerate = entry.encoder->framerate();
         entry.target_bitrate = entry.encoder->bitrate();
         entry.resolution_percent = static_cast<uint16_t>(entry.capture->nv12_scale_percent());
-        entry.info = describe_stream(attached, *entry.capture, *entry.encoder,
+        entry.info = describe_desktop(attached, *entry.capture, *entry.encoder,
             frame.width ? frame.width : entry.info.source_width,
             frame.height ? frame.height : entry.info.source_height,
             static_cast<uint16_t>(entry.framerate), session_->permissions(), audio_info,
@@ -4675,13 +4738,45 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
     auto topology_due = Clock::now();
     bool recover_primary = false;
     auto refresh_topology = [&](bool force) -> bool {
-        if (!multiple_streams || (!force && Clock::now() < topology_due)) return true;
+        if (!force && Clock::now() < topology_due) return true;
         topology_due = Clock::now() + std::chrono::milliseconds(300);
         auto fresh = config_.displays();
         if (fresh.size() > kMaxDisplayCount) fresh.resize(kMaxDisplayCount);
         const bool changed = !same_display_layout(topology_seen, fresh);
         if (!changed && !recover_primary) return true;
         topology_seen = fresh;
+        const auto revision = topology_revision.observe(fresh);
+        if (!multiple_streams) {
+            // Single-stream capture retains its existing recovery path. Publish
+            // the index map even when no capture rebuild was needed (reorder).
+            attached = fresh;
+            if (capturer && capturer->merged()) {
+                const auto members = merged_members(fresh, capturer->display());
+                if (members.empty()) return true;
+                auto bounds = members.front().rect;
+                for (const auto& d : members) {
+                    bounds.left = std::min(bounds.left, d.rect.left);
+                    bounds.top = std::min(bounds.top, d.rect.top);
+                    bounds.right = std::max(bounds.right, d.rect.right);
+                    bounds.bottom = std::max(bounds.bottom, d.rect.bottom);
+                }
+                // The wire requires merged members to match the advertised
+                // canvas. Retain its old revision until capture rebuilds it.
+                if (bounds.left != stream_info.origin_x || bounds.top != stream_info.origin_y ||
+                    bounds.right - bounds.left != stream_info.source_width ||
+                    bounds.bottom - bounds.top != stream_info.source_height) return true;
+            }
+            stream_info.displays.clear();
+            const auto listed = capturer && capturer->merged() ? merged_members(fresh, capturer->display()) : fresh;
+            for (const auto& display : listed) stream_info.displays.push_back({
+                display_name_utf8(display), display.rect.left, display.rect.top,
+                display.rect.right, display.rect.bottom, static_cast<uint16_t>(display.rotation_degrees), display.primary});
+            stream_info.display_topology_revision = revision;
+            const auto sent = session_->refresh_stream(stream_info);
+            if (!sent.ok()) { *error = "display topology: " + sent.to_string(); return false; }
+            publish_current(stream_info);
+            return true;
+        }
         const bool had_video = capturer || !other_videos.empty();
         auto present = [&](const IDxgiCapturer& source) {
             return source.merged() ? !fresh.empty() : find_display(fresh, source.display()) < fresh.size();
@@ -4737,6 +4832,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
                 }
                 entry.info.origin_x = display.rect.left; entry.info.origin_y = display.rect.top;
             }
+            entry.info.display_topology_revision = revision;
             entry.info.displays.clear();
             for (const auto& display : fresh) entry.info.displays.push_back({
                 display_name_utf8(display), display.rect.left, display.rect.top,
@@ -4746,6 +4842,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
         for (auto& [id, entry] : other_videos) update(entry);
         // The display list is connection state even while no video is selected.
         if (!capturer) {
+            stream_info.display_topology_revision = revision;
             stream_info.displays.clear();
             for (const auto& display : fresh) stream_info.displays.push_back({
                 display_name_utf8(display), display.rect.left, display.rect.top,
@@ -4769,7 +4866,10 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
         }
         multiple_streams = true;
         if (!refresh_topology(true)) return false;
-        const auto fresh = topology_seen;
+        auto fresh = topology_seen;
+        if (!topology_revision.matches(request.topology_revision, fresh))
+            return send_subscriptions(request.request_id, DisplaySwitchCode::Busy,
+                "display topology changed; select from the refreshed display list");
         std::vector<uint16_t> current;
         auto index_in = [&](const IDxgiCapturer& source) -> uint16_t {
             return source.merged() ? kDisplayAll : static_cast<uint16_t>(find_display(fresh, source.display()));
@@ -4803,6 +4903,40 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
             // Existing adapters will follow the surviving source's format on
             // the next tick; a rejected request never removes a subscription.
             return send_subscriptions(request.request_id, DisplaySwitchCode::Failed, failure);
+        }
+        if (!topology_revision.matches(request.topology_revision, config_.displays())) {
+            prepared.clear();
+            if (!refresh_topology(true)) return false;
+            return send_subscriptions(request.request_id, DisplaySwitchCode::Busy,
+                "display topology changed while opening capture; select again");
+        }
+        const bool removes_changed_output = mode_change->active() &&
+            std::none_of(wanted.begin(), wanted.end(), [&](auto index) {
+                return mode_change->targets(fresh[index]);
+            });
+        if (removes_changed_output) {
+            std::string restore_error;
+            if (mode_change->restore(&restore_error) == ModeRestore::Failed) {
+                prepared.clear();
+                if (!refresh_topology(true)) return false;
+                return send_subscriptions(request.request_id, DisplaySwitchCode::Failed,
+                    "the previous output's mode cannot be restored: " + restore_error);
+            }
+            auto after_restore = config_.displays();
+            // Indexes may change while the driver restores the old output.
+            // Every retained/prepared target must still name the same layout.
+            const bool targets_ready = std::all_of(wanted.begin(), wanted.end(), [&](auto index) {
+                return index < after_restore.size() &&
+                    same_display_identity(fresh[index], after_restore[index]) &&
+                    same_display_geometry(fresh[index], after_restore[index]);
+            });
+            if (!targets_ready) {
+                prepared.clear();
+                if (!refresh_topology(true)) return false;
+                return send_subscriptions(request.request_id, DisplaySwitchCode::Busy,
+                    "display topology changed during mode recovery; select again");
+            }
+            fresh = std::move(after_restore);
         }
         attached = std::move(fresh);
         recover_primary = false; // An explicit empty set must stay empty after a hotplug.
@@ -4933,10 +5067,11 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
     // stream untouched. Runs on the host thread at the top of the loop.
     bool switched_once = false;
     Clock::time_point last_switch_at{};
-    auto switch_display = [&](uint16_t requested_index) -> bool {
+    auto switch_display = [&](uint16_t requested_index, uint64_t request_id = 0,
+                              std::optional<uint64_t> expected_topology = std::nullopt) -> bool {
         const auto now = Clock::now();
         auto answer = [&](DisplaySwitchCode code, const std::string& reason) {
-            Error sent = session_->send_display_switch_result(requested_index, code, reason);
+            Error sent = session_->send_display_switch_result(requested_index, code, reason, request_id);
             if (sent.ok()) {
                 return true;
             }
@@ -4969,6 +5104,10 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
 
         // Re-enumerate: a hotplug can renumber the outputs since HelloAck.
         std::vector<DisplayInfo> fresh = config_.displays();
+        if (expected_topology && !topology_revision.matches(*expected_topology, fresh)) {
+            if (!refresh_topology(true)) return false;
+            return refuse(DisplaySwitchCode::Busy, "display topology changed; select from the refreshed display list");
+        }
         if (fresh.empty()) {
             return refuse(DisplaySwitchCode::NotFound, "no displays are attached");
         }
@@ -5027,6 +5166,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
 
         if (multiple_streams && !merged_target) {
             CaptureDisplaysRequest add;
+            add.topology_revision = topology_revision.value();
             add.add = {static_cast<uint16_t>(target)};
             if (!capture_displays(add)) return false;
             auto selected = std::find_if(other_videos.begin(), other_videos.end(), [&](const auto& entry) {
@@ -5108,10 +5248,17 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
             }
         }
 
+        if (expected_topology && !topology_revision.matches(*expected_topology, config_.displays())) {
+            next_encoder.reset();
+            next.reset();
+            if (!refresh_topology(true)) return false;
+            return refuse(DisplaySwitchCode::Busy, "display topology changed while opening capture; select again");
+        }
+
         // The abandoned output must not keep a mode this session applied; the
         // new output starts from its own current mode.
         if (mode_change->active() &&
-            mode_change->device_name() != next->display().device_name) {
+            !mode_change->targets(next->display())) {
             std::string restore_error;
             switch (mode_change->restore(&restore_error)) {
                 case ModeRestore::Restored:
@@ -5122,13 +5269,30 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
                         "keeping it");
                     break;
                 case ModeRestore::Failed:
-                    log("display switch: could not restore the old output's mode: " +
-                        restore_error);
-                    break;
+                    next_encoder.reset();
+                    next.reset();
+                    if (!refresh_topology(true)) return false;
+                    return refuse(DisplaySwitchCode::Failed,
+                        "the previous output's mode cannot be restored: " + restore_error);
                 case ModeRestore::None:
                     break;
             }
         }
+
+        // Restoring the abandoned output can change topology. Never publish
+        // its old dimensions or commit a prepared capture whose target moved.
+        auto after_restore = config_.displays();
+        const bool target_still_ready = merged_target
+            ? same_display_layout(fresh, after_restore)
+            : target < after_restore.size() &&
+                same_display_identity(fresh[target], after_restore[target]) &&
+                same_display_geometry(next->display(), after_restore[target]);
+        if (!target_still_ready) {
+            next_encoder.reset(); next.reset();
+            if (!refresh_topology(true)) return false;
+            return refuse(DisplaySwitchCode::Busy, "display topology changed during mode recovery; select again");
+        }
+        fresh = std::move(after_restore);
 
         // Both sides are ready; swap and describe what now runs. `next_frame`
         // preserves the source dimensions across the subscription swap.
@@ -5158,7 +5322,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
         if (video.cursor) video.cursor->reset();
         const size_t new_index =
             capturer->merged() ? size_t{0} : find_display(attached, capturer->display());
-        stream_info = describe_stream(attached, *capturer, *encoder, next_frame.width,
+        stream_info = describe_desktop(attached, *capturer, *encoder, next_frame.width,
                                       next_frame.height, static_cast<uint16_t>(framerate),
                                       session_->permissions(), audio_info,
                                       settings_.allow_terminal_persist);
@@ -5213,11 +5377,12 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
     constexpr auto kFollowPollInterval = std::chrono::milliseconds(200);
     constexpr auto kFollowSettleTime = std::chrono::milliseconds(400);
     auto send_follow_state = [&](uint8_t flags, DisplayFollowCode code,
-                                 const std::string& reason) -> bool {
+                                 const std::string& reason, uint64_t request_id = 0) -> bool {
         DisplayFollowState state;
         state.flags = code == DisplayFollowCode::Ok ? flags : 0;
         state.code = code;
         state.reason = reason;
+        state.request_id = request_id;
         Error sent = session_->send_display_follow_state(state);
         if (sent.ok()) {
             return true;
@@ -5236,12 +5401,17 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
     // the mode is applied, capture is recreated at the new size, a new encoder
     // is built and announced, and only then does the viewer get Ok. Any
     // failure puts the old mode back and leaves the old stream running.
-    auto send_mode_list = [&](uint16_t requested_index) -> bool {
+    auto send_mode_list = [&](uint16_t requested_index, uint64_t request_id, uint64_t expected_topology) -> bool {
         DisplayModeList answer_list;
         answer_list.display = requested_index;
+        answer_list.request_id = request_id;
         std::vector<DisplayInfo> fresh = config_.displays();
         std::string list_error;
-        if (capturer && capturer->merged()) {
+        if (!topology_revision.matches(expected_topology, fresh)) {
+            if (!refresh_topology(true)) return false;
+            answer_list.code = DisplayModeCode::Busy;
+            answer_list.reason = "display topology changed; refresh display modes";
+        } else if (capturer && capturer->merged()) {
             answer_list.code = DisplayModeCode::Failed;
             answer_list.reason = "the merged view does not support single display modes";
         } else if (fresh.empty()) {
@@ -5253,7 +5423,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
                 "display " + std::to_string(requested_index) + " is not attached";
         } else {
             const std::vector<DisplayMode> modes =
-                list_display_modes(fresh[requested_index], &list_error);
+                list_display_modes(fresh[requested_index], &list_error, config_.display_modes);
             if (modes.empty()) {
                 answer_list.code = DisplayModeCode::Failed;
                 answer_list.reason =
@@ -5331,12 +5501,13 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
                                      std::chrono::milliseconds(3000), rebuild_error);
     };
 
+    bool mode_topology_stale = false;
     auto change_display_mode = [&](uint16_t requested_index, uint16_t width, uint16_t height,
-                                   uint16_t refresh_hz) -> bool {
+                                   uint16_t refresh_hz, uint64_t request_id, uint64_t expected_topology) -> bool {
         const auto now = Clock::now();
         auto answer = [&](DisplayModeCode code, const std::string& reason) {
             Error sent = session_->send_display_mode_result(requested_index, width, height,
-                                                            refresh_hz, code, reason);
+                                                            refresh_hz, code, reason, request_id);
             if (sent.ok()) {
                 return true;
             }
@@ -5380,6 +5551,10 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
 
         // Re-enumerate like the switch path: a hotplug can renumber outputs.
         std::vector<DisplayInfo> fresh = config_.displays();
+        if (!topology_revision.matches(expected_topology, fresh)) {
+            mode_topology_stale = true;
+            return refuse(DisplayModeCode::Busy, "display topology changed; refresh display modes");
+        }
         if (fresh.empty()) {
             return refuse(DisplayModeCode::NotFound, "no displays are attached");
         }
@@ -5388,12 +5563,12 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
                           "display " + std::to_string(requested_index) + " is not attached");
         }
         const DisplayInfo& target_display = fresh[requested_index];
-        if (target_display.device_name != capturer->display().device_name) {
+        if (!same_display_identity(target_display, capturer->display())) {
             return refuse(DisplayModeCode::Failed,
                           "only the streamed output can change its mode");
         }
         std::string mode_error;
-        const std::vector<DisplayMode> modes = list_display_modes(target_display, &mode_error);
+        const std::vector<DisplayMode> modes = list_display_modes(target_display, &mode_error, config_.display_modes);
         if (modes.empty()) {
             return refuse(DisplayModeCode::Failed, mode_error);
         }
@@ -5408,19 +5583,10 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
                               std::to_string(height) + " at " + std::to_string(refresh_hz) +
                               " Hz");
         }
-        if (wanted->current) {
-            mode_changed_once = true;
-            last_mode_change_at = now;
-            ++stats.display_mode_changes;
-            log("display mode: already " + std::to_string(width) + "x" +
-                std::to_string(height) + " at " + std::to_string(refresh_hz) + " Hz");
-            return answer(DisplayModeCode::Ok, std::string());
-        }
-
         // One saved original covers one output. The host restores before it
         // switches outputs; a request for a different output starts over.
         if (mode_change->has_saved() &&
-            mode_change->device_name() != target_display.device_name) {
+            !mode_change->targets(target_display)) {
             if (mode_change->active()) {
                 std::string restore_error;
                 if (mode_change->restore(&restore_error) == ModeRestore::Failed) {
@@ -5429,17 +5595,29 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
                                       restore_error);
                 }
             }
-            mode_change = std::make_unique<DisplayModeChange>();
+            mode_change = registry_->display_modes->open();
         }
-        if (!mode_change->save(target_display, &mode_error)) {
-            return refuse(DisplayModeCode::Failed,
+        bool mode_owned_elsewhere = false;
+        if (!mode_change->save(target_display, &mode_error, &mode_owned_elsewhere)) {
+            return refuse(mode_owned_elsewhere ? DisplayModeCode::Busy : DisplayModeCode::Failed,
                           "cannot read the current mode: " + mode_error);
         }
-        if (!mode_change->apply(*wanted, &mode_error)) {
-            return refuse(DisplayModeCode::Failed, "cannot change the mode: " + mode_error);
+        if (!topology_revision.matches(expected_topology, config_.displays())) {
+            mode_topology_stale = true;
+            if (!mode_change->active()) mode_change->restore(nullptr);
+            return refuse(DisplayModeCode::Busy, "display topology changed before applying the mode");
+        }
+        if (wanted->current) {
+            if (!mode_change->active()) mode_change->restore(nullptr);
+            mode_changed_once = true;
+            last_mode_change_at = now;
+            ++stats.display_mode_changes;
+            log("display mode: already " + std::to_string(width) + "x" +
+                std::to_string(height) + " at " + std::to_string(refresh_hz) + " Hz");
+            return answer(DisplayModeCode::Ok, std::string());
         }
 
-        // From here the output runs the new mode; every failure puts the old
+        // Once an OS write succeeds, every later failure attempts to put the old
         // one back before the answer goes out and before the old stream is
         // touched.
         auto rollback = [&](const std::string& why) {
@@ -5471,6 +5649,11 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
             return refuse(DisplayModeCode::Failed, why);
         };
 
+        bool mode_written = false;
+        if (!mode_change->apply(*wanted, &mode_error, &mode_written)) {
+            const std::string why = "cannot change the mode: " + mode_error;
+            return mode_written ? rollback(why) : refuse(DisplayModeCode::Failed, why);
+        }
         if (!rebuild_after_mode_change(*wanted, true, &mode_error)) {
             return rollback("the display produced no frame in the new mode: " + mode_error);
         }
@@ -5510,7 +5693,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
         // `fresh` was read before ChangeDisplaySettingsExW, so its rects
         // describe the old mode. Announce the list as it is now.
         attached = config_.displays();
-        stream_info = describe_stream(attached, *capturer, *encoder, mode_frame.width,
+        stream_info = describe_desktop(attached, *capturer, *encoder, mode_frame.width,
                                       mode_frame.height, static_cast<uint16_t>(framerate),
                                       session_->permissions(), audio_info,
                                       settings_.allow_terminal_persist);
@@ -5683,7 +5866,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
             framerate = encoder->framerate();
             force_keyframe = force_keyframe || keyframe_required;
             stream_info =
-                describe_stream(attached, *capturer, *encoder, stream_info.source_width,
+                describe_desktop(attached, *capturer, *encoder, stream_info.source_width,
                                 stream_info.source_height, static_cast<uint16_t>(framerate),
                                 session_->permissions(), audio_info,
                                 settings_.allow_terminal_persist);
@@ -6158,7 +6341,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
             // the viewer is about to receive.
             if (!multiple_streams) attached = refreshed;
             stream_info =
-                describe_stream(attached, *capturer, *encoder, frame.width, frame.height,
+                describe_desktop(attached, *capturer, *encoder, frame.width, frame.height,
                                 static_cast<uint16_t>(framerate), session_->permissions(),
                                 audio_info, settings_.allow_terminal_persist);
             publish_current(stream_info);
@@ -6250,7 +6433,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
             stats.target_bitrate = encoder->bitrate();
             stats.framerate = static_cast<uint16_t>(framerate);
             stream_info =
-                describe_stream(attached, *capturer, *encoder, frame.width, frame.height,
+                describe_desktop(attached, *capturer, *encoder, frame.width, frame.height,
                                 static_cast<uint16_t>(framerate), session_->permissions(),
                                 audio_info, settings_.allow_terminal_persist);
             publish_current(stream_info);
@@ -6457,7 +6640,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
         }
 
         const FrameInfo frame = capturer->frame();
-        stream_info = describe_stream(attached, *capturer, *encoder, frame.width,
+        stream_info = describe_desktop(attached, *capturer, *encoder, frame.width,
             frame.height, static_cast<uint16_t>(framerate), session_->permissions(),
             audio_info, settings_.allow_terminal_persist);
         publish_current(stream_info);
@@ -6512,9 +6695,19 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
         return true;
     };
 
+    auto next_recovery_status = Clock::time_point{};
+    std::optional<DisplayRecoveryState> last_recovery_status;
     while (!stopping_.load() && !disconnect_requested_.load()) {
         const auto now = Clock::now();
         if (!apply_ticket_renewals(error)) return false;
+        if (now >= next_recovery_status) {
+            next_recovery_status = now + std::chrono::milliseconds(500);
+            const auto recovery = status().display_recovery;
+            if (!last_recovery_status || recovery != *last_recovery_status) {
+                const auto sent = session_->send_display_recovery_state(recovery);
+                if (sent.ok()) last_recovery_status = recovery;
+            }
+        }
         if (ticket_lease_expired(now)) {
             drain_peer(stats);
             return error->empty();
@@ -6650,18 +6843,20 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
             }
         }
         uint16_t switch_index = kDisplayAuto;
-        if (session_->take_display_switch_request(switch_index)) {
+        uint64_t switch_request_id = 0, switch_topology = 0;
+        if (session_->take_display_switch_request(switch_index, &switch_request_id, &switch_topology)) {
             touch_viewer_activity();
-            if (!switch_display(switch_index)) {
+            if (!switch_display(switch_index, switch_request_id, switch_topology)) {
                 const bool clean = error->empty();
                 drain_peer(stats);
                 return clean;
             }
         }
         uint16_t modes_index = 0;
-        if (session_->take_list_display_modes_request(modes_index)) {
+        uint64_t modes_request_id = 0, modes_topology = 0;
+        if (session_->take_list_display_modes_request(modes_index, &modes_request_id, &modes_topology)) {
             touch_viewer_activity();
-            if (!send_mode_list(modes_index)) {
+            if (!send_mode_list(modes_index, modes_request_id, modes_topology)) {
                 const bool clean = error->empty();
                 drain_peer(stats);
                 return clean;
@@ -6671,21 +6866,26 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
         uint16_t mode_width = 0;
         uint16_t mode_height = 0;
         uint16_t mode_refresh = 0;
+        uint64_t mode_request_id = 0, mode_topology = 0;
         if (session_->take_set_display_mode_request(mode_index, mode_width, mode_height,
-                                                    mode_refresh)) {
+                                                    mode_refresh, &mode_request_id, &mode_topology)) {
             touch_viewer_activity();
             // Apply the mode to the requested subscription while retaining the
             // viewer's focused display, including when permission is refused.
             const auto fresh = config_.displays();
             auto mode_target = other_videos.end();
-            if (mode_index < fresh.size()) {
+            if (topology_revision.matches(mode_topology, fresh) && mode_index < fresh.size()) {
                 mode_target = std::find_if(other_videos.begin(), other_videos.end(), [&](const auto& entry) {
-                    return entry.second.capture->display().device_name == fresh[mode_index].device_name;
+                    return same_display_identity(entry.second.capture->display(), fresh[mode_index]);
                 });
             }
             if (mode_target != other_videos.end()) { swap_video(mode_target->second); pumping_extra = true; }
-            const bool changed = change_display_mode(mode_index, mode_width, mode_height, mode_refresh);
+            mode_topology_stale = false;
+            const bool changed = change_display_mode(mode_index, mode_width, mode_height, mode_refresh, mode_request_id, mode_topology);
             if (mode_target != other_videos.end()) { swap_video(mode_target->second); pumping_extra = false; }
+            // Refresh only after restoring focus: refreshing can retire the
+            // map entry temporarily swapped into video above.
+            if (mode_topology_stale && !refresh_topology(true)) return false;
             if (!changed) {
                 const bool clean = error->empty();
                 drain_peer(stats);
@@ -6693,7 +6893,8 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
             }
         }
         uint8_t follow_request = 0;
-        if (session_->take_display_follow_request(follow_request)) {
+        uint64_t follow_request_id = 0;
+        if (session_->take_display_follow_request(follow_request, &follow_request_id)) {
             touch_viewer_activity();
             uint8_t applied = follow_request & kDisplayFollowAll;
             DisplayFollowCode code = DisplayFollowCode::Ok;
@@ -6709,7 +6910,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
             }
             follow_flags = applied;
             follow_candidate = kDisplayAuto;
-            if (!send_follow_state(follow_flags, code, reason)) {
+            if (!send_follow_state(follow_flags, code, reason, follow_request_id)) {
                 const bool clean = error->empty();
                 drain_peer(stats);
                 return clean;
@@ -6789,9 +6990,9 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
                 return clean;
             }
         }
-        // A revoked permission or a layout another application changed must
-        // return this host's original topology before the session keeps using
-        // it. The independent guardian retries when the restore fails here.
+        // Release host ownership after revocation or an external layout edit.
+        // Restore only the recorded layout; preserve external changes. The
+        // independent guardian retries when the restore fails here.
         if (managed_displays.backend) {
             std::string recovery_reason;
             const PermissionMask management_need = kPermissionInput | kPermissionPrivacyMode;
@@ -6807,7 +7008,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
                 if (!send_display_control(
                         permitted ? DisplayControlCode::Failed
                                   : DisplayControlCode::Denied,
-                        permitted
+                        !recovery_reason.empty() ? recovery_reason : permitted
                             ? "display management interrupted; original layout restored"
                             : "display permission revoked; original layout restored")) {
                     const bool clean = error->empty();
@@ -8641,29 +8842,32 @@ bool HostServer::reject_desktop_requests(std::string* error, bool camera_options
         return sent.ok();
     };
     uint16_t display = 0, width = 0, height = 0, refresh = 0;
-    if (session_->take_display_switch_request(display) &&
+    uint64_t switch_request_id = 0;
+    if (session_->take_display_switch_request(display, &switch_request_id) &&
         !answered(session_->send_display_switch_result(
-            display, DisplaySwitchCode::Failed, reason))) {
+            display, DisplaySwitchCode::Failed, reason, switch_request_id))) {
         return false;
     }
-    if (session_->take_list_display_modes_request(display)) {
+    uint64_t control_request_id = 0;
+    if (session_->take_list_display_modes_request(display, &control_request_id)) {
         DisplayModeList result;
         result.display = display;
+        result.request_id = control_request_id;
         result.code = DisplayModeCode::Failed;
         result.reason = reason;
         if (!answered(session_->send_display_modes(result))) {
             return false;
         }
     }
-    if (session_->take_set_display_mode_request(display, width, height, refresh) &&
+    if (session_->take_set_display_mode_request(display, width, height, refresh, &control_request_id) &&
         !answered(session_->send_display_mode_result(display, width, height, refresh,
-                                                     DisplayModeCode::Failed, reason))) {
+                                                     DisplayModeCode::Failed, reason, control_request_id))) {
         return false;
     }
     uint8_t follow = 0;
-    if (session_->take_display_follow_request(follow) &&
+    if (session_->take_display_follow_request(follow, &control_request_id) &&
         !answered(session_->send_display_follow_state(
-            {0, DisplayFollowCode::Unsupported, reason}))) {
+            {0, DisplayFollowCode::Unsupported, reason, control_request_id}))) {
         return false;
     }
     StreamOptions options;

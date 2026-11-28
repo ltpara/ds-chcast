@@ -3,6 +3,55 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:chast_viewer/viewer_bridge.dart';
 
 void main() {
+  test('parses correlated display controls and host notification counters', () {
+    const keys = [
+      'displayModesRequestId',
+      'displayModeRequestId',
+      'displayModeIndex',
+      'displayModeCode',
+      'displayFollowRequestId',
+      'displayFollowRequestFlags',
+      'displayFollowRequestCode',
+      'displayFollowNotifications',
+      'displayTopologyRevision',
+      'displayModesTopologyRevision',
+    ];
+    final status = ViewerStatus.fromMap(<Object?, Object?>{
+      for (var i = 0; i < keys.length; ++i) keys[i]: i + 21,
+      'displayFollowRequestError': 'refused',
+    });
+    expect(
+      [
+        status.displayModesRequestId,
+        status.displayModeRequestId,
+        status.displayModeIndex,
+        status.displayModeCode,
+        status.displayFollowRequestId,
+        status.displayFollowRequestFlags,
+        status.displayFollowRequestCode,
+        status.displayFollowNotifications,
+        status.displayTopologyRevision,
+        status.displayModesTopologyRevision,
+      ],
+      [21, 22, 23, 24, 25, 26, 27, 28, 29, 30],
+    );
+    expect(status.displayFollowRequestError, 'refused');
+    final fresh = ViewerStatus.fromMap(<Object?, Object?>{});
+    expect(fresh.displayFollowRequestError, isEmpty);
+    expect([
+      fresh.displayModesRequestId,
+      fresh.displayModeRequestId,
+      fresh.displayModeIndex,
+      fresh.displayModeCode,
+      fresh.displayFollowRequestId,
+      fresh.displayFollowRequestFlags,
+      fresh.displayFollowRequestCode,
+      fresh.displayFollowNotifications,
+      fresh.displayTopologyRevision,
+      fresh.displayModesTopologyRevision,
+    ], everyElement(0));
+  });
+
   Map<Object?, Object?> display({
     required String name,
     required List<int> rect,
@@ -28,7 +77,11 @@ void main() {
       'originX': 0,
       'originY': 0,
       'displays': <Object?>[
-        display(name: r'\\.\DISPLAY1', rect: <int>[0, 0, 2560, 1440], primary: true),
+        display(
+          name: r'\\.\DISPLAY1',
+          rect: <int>[0, 0, 2560, 1440],
+          primary: true,
+        ),
         display(
           name: r'\\.\DISPLAY2',
           rect: <int>[-1080, 0, 0, 1920],
@@ -56,7 +109,11 @@ void main() {
       'originX': -1080,
       'originY': 0,
       'displays': <Object?>[
-        display(name: r'\\.\DISPLAY1', rect: <int>[0, 0, 2560, 1440], primary: true),
+        display(
+          name: r'\\.\DISPLAY1',
+          rect: <int>[0, 0, 2560, 1440],
+          primary: true,
+        ),
         display(
           name: r'\\.\DISPLAY2',
           rect: <int>[-1080, 0, 0, 1920],
@@ -76,7 +133,11 @@ void main() {
       'originX': 0,
       'originY': 0,
       'displays': <Object?>[
-        display(name: r'\\.\DISPLAY1', rect: <int>[0, 0, 2560, 1440], primary: true),
+        display(
+          name: r'\\.\DISPLAY1',
+          rect: <int>[0, 0, 2560, 1440],
+          primary: true,
+        ),
         display(name: r'\\.\DISPLAY2', rect: <int>[2560, 0, 4480, 1080]),
       ],
     });
@@ -91,7 +152,11 @@ void main() {
       'originX': 2560,
       'originY': 0,
       'displays': <Object?>[
-        display(name: r'\\.\DISPLAY1', rect: <int>[0, 0, 2560, 1440], primary: true),
+        display(
+          name: r'\\.\DISPLAY1',
+          rect: <int>[0, 0, 2560, 1440],
+          primary: true,
+        ),
         display(name: r'\\.\DISPLAY2', rect: <int>[2560, 0, 4480, 1080]),
       ],
     });
@@ -100,30 +165,37 @@ void main() {
     expect(after.originX, 2560);
   });
 
-  test('keeps the source size for pointer space when the picture is scaled', () {
-    final ViewerStatus status = ViewerStatus.fromMap(<Object?, Object?>{
-      'state': 'streaming',
-      'width': 1280,
-      'height': 720,
-      'sourceWidth': 2560,
-      'sourceHeight': 1440,
-      'published': 3,
-      'originX': 0,
-      'originY': 0,
-      'displays': <Object?>[
-        display(name: r'\\.\DISPLAY1', rect: <int>[0, 0, 2560, 1440], primary: true),
-      ],
-    });
+  test(
+    'keeps the source size for pointer space when the picture is scaled',
+    () {
+      final ViewerStatus status = ViewerStatus.fromMap(<Object?, Object?>{
+        'state': 'streaming',
+        'width': 1280,
+        'height': 720,
+        'sourceWidth': 2560,
+        'sourceHeight': 1440,
+        'published': 3,
+        'originX': 0,
+        'originY': 0,
+        'displays': <Object?>[
+          display(
+            name: r'\\.\DISPLAY1',
+            rect: <int>[0, 0, 2560, 1440],
+            primary: true,
+          ),
+        ],
+      });
 
-    expect(status.width, 1280);
-    expect(status.height, 720);
-    expect(status.sourceWidth, 2560);
-    expect(status.sourceHeight, 1440);
-    expect(status.hasFrame, isTrue);
-    // The display rect is the desktop, so it matches the source size, not the
-    // smaller picture the host encodes.
-    expect(status.streamedDisplayIndex, 0);
-  });
+      expect(status.width, 1280);
+      expect(status.height, 720);
+      expect(status.sourceWidth, 2560);
+      expect(status.sourceHeight, 1440);
+      expect(status.hasFrame, isTrue);
+      // The display rect is the desktop, so it matches the source size, not the
+      // smaller picture the host encodes.
+      expect(status.streamedDisplayIndex, 0);
+    },
+  );
 
   test('falls back to the encoded size when the source size is absent', () {
     final ViewerStatus status = ViewerStatus.fromMap(<Object?, Object?>{
@@ -141,7 +213,11 @@ void main() {
       'state': 'streaming',
       'displays': <Object?>[
         display(name: r'\\.\DISPLAY1', rect: <int>[0, 0, 0, 0]),
-        display(name: r'\\.\DISPLAY2', rect: <int>[0, 0, 1920, 1080], primary: true),
+        display(
+          name: r'\\.\DISPLAY2',
+          rect: <int>[0, 0, 1920, 1080],
+          primary: true,
+        ),
       ],
     });
     expect(withBadEntry.displays.length, 1);
@@ -161,8 +237,16 @@ void main() {
       'originX': -1080,
       'originY': 0,
       'displays': <Object?>[
-        display(name: r'\\.\DISPLAY1', rect: <int>[0, 0, 2560, 1440], primary: true),
-        display(name: r'\\.\DISPLAY2', rect: <int>[-1080, 0, 0, 1920], rotation: 90),
+        display(
+          name: r'\\.\DISPLAY1',
+          rect: <int>[0, 0, 2560, 1440],
+          primary: true,
+        ),
+        display(
+          name: r'\\.\DISPLAY2',
+          rect: <int>[-1080, 0, 0, 1920],
+          rotation: 90,
+        ),
       ],
     });
 
@@ -183,21 +267,35 @@ void main() {
       'displaySwitches': 2,
       'displaySwitchFailures': 1,
       'displaySwitchError': 'display 3 is not attached',
+      'displaySwitchRequestId': 31,
+      'displaySwitchIndex': 3,
+      'displaySwitchCode': 2,
     });
 
     expect(status.displaySwitches, 2);
     expect(status.displaySwitchFailures, 1);
     expect(status.displaySwitchError, 'display 3 is not attached');
+    expect(status.displaySwitchRequestId, 31);
+    expect(status.displaySwitchIndex, 3);
+    expect(status.displaySwitchCode, 2);
     const ViewerStatus fresh = ViewerStatus();
     expect(fresh.displaySwitches, 0);
     expect(fresh.displaySwitchFailures, 0);
     expect(fresh.displaySwitchError, isEmpty);
+    expect(fresh.displaySwitchRequestId, 0);
+    expect(fresh.displaySwitchIndex, kViewerDisplayAuto);
+    expect(fresh.displaySwitchCode, 0);
+    final ViewerStatus absent = ViewerStatus.fromMap(<Object?, Object?>{});
+    expect(absent.displaySwitchRequestId, 0);
+    expect(absent.displaySwitchIndex, kViewerDisplayAuto);
+    expect(absent.displaySwitchCode, 0);
   });
 
   test('parses the follow modes and the host refusal', () {
     final ViewerStatus following = ViewerStatus.fromMap(<Object?, Object?>{
       'state': 'streaming',
-      'displayFollowFlags': ViewerDisplayFollow.cursor | ViewerDisplayFollow.window,
+      'displayFollowFlags':
+          ViewerDisplayFollow.cursor | ViewerDisplayFollow.window,
       'displayFollowCode': 0,
       'displayFollowResults': 3,
     });

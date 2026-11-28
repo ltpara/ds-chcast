@@ -123,8 +123,9 @@ void main() {
           return true;
         case 'setAudioProcessing':
           final args = call.arguments as Map<Object?, Object?>;
-          audioAec = args['aec'] as bool;
-          audioNoiseSuppression = args['noiseSuppression'] as bool;
+          audioAec = args['aec'] as bool? ?? audioAec;
+          audioNoiseSuppression =
+              args['noiseSuppression'] as bool? ?? audioNoiseSuppression;
           calls.update(
             'setAudioProcessing',
             (value) => value + 1,
@@ -223,10 +224,10 @@ void main() {
     await nextPoll();
     expect(find.byTooltip('关闭麦克风（长按选择设备）'), findsNWidgets(2));
 
-    await tester.tap(find.byTooltip('收听主机麦克风').first);
+    await tester.tap(find.byTooltip('收听主机麦克风（长按选择输出设备）').first);
     await tester.pump();
     await nextPoll();
-    expect(find.byTooltip('结束语音通话'), findsNWidgets(2));
+    expect(find.byTooltip('结束语音通话（长按选择输出设备）'), findsNWidgets(2));
 
     final Finder recordButton = find.descendant(
       of: find.byTooltip('录制到本地（保存为 MP4）').first,
@@ -267,7 +268,7 @@ void main() {
     await tester.tap(find.byTooltip('关闭麦克风（长按选择设备）').first);
     await tester.pump();
     await nextPoll();
-    await tester.tap(find.byTooltip('结束语音通话').first);
+    await tester.tap(find.byTooltip('结束语音通话（长按选择输出设备）').first);
     await tester.pump();
     await nextPoll();
     recording = false;
@@ -300,6 +301,7 @@ void main() {
         reverseWheel: true,
         swapButtons: true,
         showMyCursor: true,
+        trackpadSpeedPercent: 200,
       ),
       peerId: 'review-peer',
     );
@@ -391,6 +393,19 @@ void main() {
       inputs.firstWhere((v) => v['action'] == ViewerMouse.buttonUp)['buttons'],
       ViewerMouse.right,
     );
+    expect(view.trackpadSpeedPercent, 200);
+    view.onGesture!(const Offset(100, 50), false, 120, -240);
+    view.onGesture!(const Offset(100, 50), true, 0, 120);
+    await tester.pump();
+    expect(
+      inputs
+          .where((i) => i['kind'] == 5)
+          .map((i) => [i['action'], i['x'], i['y']]),
+      [
+        [0, -120, 240],
+        [1, 0, 120],
+      ],
+    );
 
     // The child window forwards the draw-only cursor hint with the same
     // desktop mapping as its mouse input and clears it on exit.
@@ -454,12 +469,14 @@ void main() {
       swapButtons: false,
       keyboardMode: 'physical',
       showMyCursor: false,
+      trackpadSpeedPercent: 300,
     );
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pump();
     await tester.pump();
     final refreshed = tester.widget<RemoteView>(find.byType(RemoteView));
     expect(refreshed.fit, ViewFit.original);
+    expect(refreshed.trackpadSpeedPercent, 300);
     expect(
       tester.widget<KeyboardModeButton>(find.byType(KeyboardModeButton)).mode,
       ViewerKeyboardMode.physical,
@@ -490,6 +507,18 @@ void main() {
     expect(
       inputs.firstWhere((v) => v['action'] == ViewerMouse.wheelHorizontal)['x'],
       kViewerWheelDelta,
+    );
+    refreshed.onGesture!(const Offset(100, 50), false, 120, -240);
+    refreshed.onGesture!(const Offset(100, 50), true, 0, 120);
+    await tester.pump();
+    expect(
+      inputs
+          .where((i) => i['kind'] == 5)
+          .map((i) => [i['action'], i['x'], i['y']]),
+      [
+        [0, 120, -240],
+        [1, 0, 120],
+      ],
     );
 
     await tester.pumpWidget(const SizedBox.shrink());

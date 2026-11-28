@@ -70,6 +70,7 @@ public:
     Error encode(const int16_t* samples, size_t frames, uint64_t capture_ms,
                  std::vector<EncodedAudio>& out) override;
     Error flush(std::vector<EncodedAudio>& out) override;
+    void discard_pending() override;
 
     uint32_t sample_rate() const noexcept override { return kOpusRate; }
     uint16_t channels() const noexcept override { return config_.channels; }
@@ -261,6 +262,13 @@ Error OpusEncoderImpl::flush(std::vector<EncodedAudio>& out) {
     }
     flushed_ = true;
     return pad_pending(out);
+}
+
+void OpusEncoderImpl::discard_pending() {
+    pending_.clear();
+    pending_offset_ = 0;
+    pending_start_us_ = 0;
+    have_start_ = false;
 }
 
 class OpusDecoderImpl final : public IAudioDecoder {

@@ -14,6 +14,13 @@ bool machine_state_directory_trusted(const std::wstring& path, std::string* erro
 
 bool machine_state_file_trusted(const std::wstring& path, std::string* error);
 
+// Hardens an already-open no-follow file handle beneath a trusted machine-state
+// directory. This avoids reopening a newly created, exclusively shared file by
+// path while its transaction handle is still active.
+bool harden_machine_state_file_handle(void* file_handle,
+                                      const std::wstring& path,
+                                      std::string* error);
+
 // Validates an already-open no-follow file handle. Callers must also validate
 // the containing directory; this avoids reopening a file by name when a shared
 // handle would otherwise cause a sharing conflict.

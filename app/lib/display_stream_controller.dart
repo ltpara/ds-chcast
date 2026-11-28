@@ -53,7 +53,7 @@ class DisplayStreamController extends ChangeNotifier {
   List<DisplayTexture> get textures => List.unmodifiable(_textures.values);
   DisplayTexture? get selected => _textures[focused];
 
-  Future<bool> select(List<int> displays) async {
+  Future<bool> select(List<int> displays, {int? topologyRevision}) async {
     if (_closed || busy) return false;
     final request = ++_request;
     _pending = request;
@@ -64,6 +64,7 @@ class DisplayStreamController extends ChangeNotifier {
     try {
       final accepted = await DisplayStreamBridge.capture(
         requestId: request,
+        topologyRevision: topologyRevision,
         set: displays,
       );
       if (!accepted) {

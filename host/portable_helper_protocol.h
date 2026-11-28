@@ -53,6 +53,9 @@ enum class PortableHelperMessageType : uint32_t {
     ManagerStopped = 20,
     ManagerCaptureFrameRequest = 21,
     ManagerInputEventRequest = 22,
+    // Correlated one-byte result sent before CaptureFrameChunk data. Failure
+    // is intentionally generic; manager-local diagnostics stay off the pipe.
+    ManagerCaptureFrameResult = 23,
 };
 
 struct PortableHelperMessage {

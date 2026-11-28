@@ -2,7 +2,7 @@
 //
 // The default render endpoint's mix is captured in shared mode with event
 // callbacks, resampled to the fixed wire format (48 kHz stereo s16) and handed
-// to the AAC encoder. Nothing here touches the video thread: the capture
+// to the Opus encoder. Nothing here touches the video thread: the capture
 // thread wakes on the endpoint's cadence, and only finished packets cross into
 // the bounded queue the host drains.
 //
@@ -42,6 +42,7 @@ extern "C" {
 #include <vector>
 
 #include "chast/com_ptr.h"
+#include "capture_buffer.h"
 #include "wasapi_common.h"
 
 namespace chast {
@@ -88,6 +89,7 @@ public:
     void start() override;
     void stop() override;
     bool take_packet(EncodedAudio& packet) override;
+    uint64_t capture_generation() const override { return capture_generation_.load(); }
 
     bool failed() const override { return failed_.load(); }
     std::string error() const override {
@@ -127,7 +129,7 @@ private:
     void close();
     void capture_loop();
     bool drain();
-    bool process(const BYTE* data, UINT32 frames, DWORD flags);
+    bool process(const BYTE* data, UINT32 frames, DWORD flags, std::optional<int64_t> capture_start_us);
     void encode_block(const int16_t* samples, size_t frames, int64_t capture_ms);
     void apply_fade(int16_t* samples, size_t frames);
     void fail(const std::string& message, bool count_error);
@@ -175,6 +177,7 @@ private:
 
     std::mutex queue_mutex_;
     std::deque<EncodedAudio> queue_;
+    std::atomic<uint64_t> capture_generation_{0};
 
     std::atomic<bool> failed_{false};
     std::atomic<bool> recovering_{false};
@@ -441,6 +444,7 @@ bool WasapiLoopbackCapture::open_device(std::string* error) {
 }
 
 void WasapiLoopbackCapture::close_device() {
+    discard_capture_audio(encoder_.get(), queue_, queue_mutex_, dropped_, &capture_generation_);
     if (client_ && client_started_) {
         client_->Stop();
         client_started_ = false;
@@ -567,11 +571,12 @@ bool WasapiLoopbackCapture::drain() {
         BYTE* data = nullptr;
         UINT32 frames = 0;
         DWORD flags = 0;
-        hr = capture_->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
+        UINT64 qpc_position = 0;
+        hr = capture_->GetBuffer(&data, &frames, &flags, nullptr, &qpc_position);
         if (FAILED(hr)) {
             return false;
         }
-        const bool processed = process(data, frames, flags);
+        const bool processed = process(data, frames, flags, wasapi::capture_start_us(qpc_position, flags));
         capture_->ReleaseBuffer(frames);
         if (!processed) {
             return false;
@@ -579,15 +584,30 @@ bool WasapiLoopbackCapture::drain() {
     }
 }
 
-bool WasapiLoopbackCapture::process(const BYTE* data, UINT32 frames, DWORD flags) {
+bool WasapiLoopbackCapture::process(const BYTE* data, UINT32 frames, DWORD flags,
+                                    std::optional<int64_t> capture_start_us) {
     if (frames == 0) {
         return true;
     }
     const int64_t duration_ms =
         static_cast<int64_t>(frames) * 1000 / static_cast<int64_t>(format_.sample_rate);
     const int64_t end_ms = wasapi::now_ms();
-    const int64_t capture_ms = end_ms > duration_ms ? end_ms - duration_ms : 0;
+    const int64_t packet_start_us = capture_start_us.value_or(
+        (end_ms > duration_ms ? end_ms - duration_ms : 0) * 1000);
+    const int64_t capture_ms = packet_start_us / 1000;
     const bool silent_flag = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data;
+
+    if ((flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0) {
+        discard_capture_audio(encoder_.get(), queue_, queue_mutex_, dropped_, &capture_generation_);
+        if (dsp_) dsp_->reset();
+        swr_close(swr_);
+        if (swr_init(swr_) < 0) {
+            fail("loopback resampler reset failed after capture discontinuity", true);
+            return false;
+        }
+        fade_remaining_ = fade_frames();
+    }
+    const int64_t delay_frames = swr_get_delay(swr_, kCaptureRate);
 
     const uint8_t* input = data;
     if (silent_flag) {
@@ -618,10 +638,12 @@ bool WasapiLoopbackCapture::process(const BYTE* data, UINT32 frames, DWORD flags
         return false;
     }
     const size_t out_frames = static_cast<size_t>(converted);
+    const auto span = audio_capture_timing::resampled_span(packet_start_us, delay_frames, out_frames);
     if (dsp_ && out_frames > 0) {
         // Cancellation runs on the fixed 48 kHz stereo stream, after the
         // device conversion and before the silence gate.
-        dsp_->process(pcm_.data(), out_frames);
+        dsp_->process(pcm_.data(), out_frames,
+                      capture_start_us ? std::optional<int64_t>(span.end_us) : std::nullopt);
     }
 
     bool silent = silent_flag;
@@ -669,7 +691,7 @@ bool WasapiLoopbackCapture::process(const BYTE* data, UINT32 frames, DWORD flags
         if (!silent && fade_remaining_ > 0) {
             apply_fade(pcm_.data(), out_frames);
         }
-        encode_block(pcm_.data(), out_frames, capture_ms);
+        encode_block(pcm_.data(), out_frames, span.start_us / 1000);
     }
     last_capture_end_ms_ = capture_ms + duration_ms;
     return !failed_.load();
@@ -703,6 +725,7 @@ void WasapiLoopbackCapture::encode_block(const int16_t* samples, size_t frames,
     }
     std::lock_guard<std::mutex> lock(queue_mutex_);
     for (EncodedAudio& packet : packets) {
+        packet.capture_generation = capture_generation_.load();
         if (queue_.size() >= config_.queue_packets) {
             queue_.pop_front();
             dropped_.fetch_add(1);

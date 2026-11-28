@@ -48,6 +48,33 @@ constexpr auto kMediaPoll = std::chrono::milliseconds(10);
 constexpr auto kFrameStall = std::chrono::seconds(20);
 constexpr auto kKeyframeRetry = std::chrono::seconds(1);
 
+// One source per player, sharing the session's timed AEC reference. Muting or
+// retiring one source must not clear a sibling's history. The source lock
+// also rejects a render callback that arrives after its player was retired.
+class PlaybackReferenceSource {
+public:
+    explicit PlaybackReferenceSource(std::shared_ptr<chast::AudioReference> reference)
+        : reference_(std::move(reference)) {}
+    ~PlaybackReferenceSource() { set_active(false); }
+
+    void set_active(bool active) {
+        std::lock_guard lock(mutex_);
+        if (active_ == active) return;
+        active_ = active;
+        if (active) reference_->acquire();
+        else reference_->release();
+    }
+
+    void render(const int16_t* pcm, size_t frames, uint16_t channels, int64_t audible_start_ms) {
+        std::lock_guard lock(mutex_);
+        if (active_) reference_->push_rendered(pcm, frames, channels, audible_start_ms);
+    }
+private:
+    std::shared_ptr<chast::AudioReference> reference_;
+    std::mutex mutex_;
+    bool active_ = false;
+};
+
 
 constexpr auto kProbeInterval = std::chrono::seconds(1);
 // Matches GpuFrameSink's cap. Checking the announced size here fails the
@@ -535,10 +562,12 @@ constexpr size_t kMaxCompletedFiles = 512;
 
 ViewerEngine::ViewerEngine(FrameSink* sink, FrameSink* camera_sink,
                            DisplayVideoReceiver::DecoderFactory decoder_factory,
-                           AudioPlayerFactory audio_player_factory)
+                           AudioPlayerFactory audio_player_factory,
+                           MicrophoneCaptureFactory microphone_capture_factory)
     : sink_(sink), camera_sink_(camera_sink),
       decoder_factory_(std::move(decoder_factory)),
-      audio_player_factory_(std::move(audio_player_factory)) {}
+      audio_player_factory_(std::move(audio_player_factory)),
+      microphone_capture_factory_(std::move(microphone_capture_factory)) {}
 
 ViewerEngine::~ViewerEngine() {
     Stop();
@@ -615,10 +644,11 @@ bool ViewerEngine::Start(const std::string& host, uint16_t port, uint16_t displa
         status_.transport = transport == ViewerTransport::kTcp
                                 ? "tcp"
                                 : transport == ViewerTransport::kWebSocket ? "ws" : "quic";
-        status_.audio_device = std::move(selected_output);
-        status_.audio_aec = microphone_aec_.load(std::memory_order_relaxed);
-        status_.audio_noise_suppression =
-            microphone_noise_.load(std::memory_order_relaxed);
+        status_.audio_device = selected_output;
+        status_.voice_device = std::move(selected_output);
+        const auto processing = microphone_processing_.load(std::memory_order_relaxed);
+        status_.audio_aec = (processing & kMicrophoneAec) != 0;
+        status_.audio_noise_suppression = (processing & kMicrophoneNoise) != 0;
         status_.audit_ref = audit_ref;
         started_at_ = Clock::now();
     }
@@ -636,6 +666,8 @@ bool ViewerEngine::Start(const std::string& host, uint16_t port, uint16_t displa
     {
         std::lock_guard<std::mutex> lock(switch_mutex_);
         pending_switch_.reset();
+        latest_switch_.reset();
+        switch_sequence_ = 0;
     }
     {
         std::lock_guard lock(displays_mutex_);
@@ -646,10 +678,15 @@ bool ViewerEngine::Start(const std::string& host, uint16_t port, uint16_t displa
         std::lock_guard<std::mutex> lock(mode_mutex_);
         pending_mode_list_.reset();
         pending_mode_set_.reset();
+        latest_mode_list_.reset();
+        latest_mode_set_.reset();
+        mode_sequence_ = 0;
     }
     {
         std::lock_guard<std::mutex> lock(follow_mutex_);
         pending_follow_.reset();
+        latest_follow_.reset();
+        follow_sequence_ = 0;
     }
     {
         std::lock_guard<std::mutex> lock(cursor_hint_mutex_);
@@ -779,7 +816,16 @@ bool ViewerEngine::RenewAccessTicket(std::vector<uint8_t> signed_ticket) {
 }
 
 void ViewerEngine::Stop() {
-    stop_requested_.store(true, std::memory_order_release);
+    {
+        std::lock_guard lock(mutex_);
+        stop_requested_.store(true, std::memory_order_release);
+        microphone_wanted_.store(false, std::memory_order_relaxed);
+        voice_wanted_.store(false, std::memory_order_relaxed);
+        ++microphone_request_generation_;
+        ++voice_request_generation_;
+        status_.microphone_authorized = false;
+        status_.voice_authorized = false;
+    }
     if (thread_.joinable() && thread_.get_id() != std::this_thread::get_id()) {
         thread_.join();
     }
@@ -832,14 +878,15 @@ bool ViewerEngine::ReleaseInput() {
     return true;
 }
 
-bool ViewerEngine::CaptureDisplays(chast::CaptureDisplaysRequest request) {
-    if (!running_.load(std::memory_order_acquire) || chast::make_capture_displays(request).empty()) return false;
-    {
-        std::lock_guard lock(mutex_);
-        if (status_.state != ViewerState::kStreaming || status_.control_only) return false;
-    }
-    std::lock_guard lock(displays_mutex_);
-    if (pending_displays_.size() >= 32) return false;
+bool ViewerEngine::CaptureDisplays(chast::CaptureDisplaysRequest request, std::optional<uint64_t> topology_revision) {
+    std::scoped_lock lock(mutex_, displays_mutex_);
+    if (!running_.load() || stop_requested_.load() ||
+        status_.state != ViewerState::kStreaming || status_.control_only || status_.files_only ||
+        chast::make_capture_displays(request).empty() ||
+        (topology_revision && *topology_revision != status_.display_topology_revision) ||
+        (request.topology_revision && request.topology_revision != status_.display_topology_revision) ||
+        pending_displays_.size() >= 32) return false;
+    request.topology_revision = status_.display_topology_revision;
     pending_displays_.push_back(std::move(request));
     return true;
 }
@@ -874,88 +921,54 @@ bool ViewerEngine::FocusDisplay(uint32_t id) {
     return true;
 }
 
-bool ViewerEngine::SwitchDisplay(uint16_t display) {
-    if (!running_.load(std::memory_order_acquire)) {
+bool ViewerEngine::SwitchDisplay(uint16_t display, uint64_t request_id, std::optional<uint64_t> topology_revision) {
+    std::scoped_lock lock(mutex_, switch_mutex_);
+    if ((topology_revision && *topology_revision != status_.display_topology_revision) || !running_.load(std::memory_order_acquire) ||
+        stop_requested_.load(std::memory_order_acquire) ||
+        status_.state != ViewerState::kStreaming || status_.files_only ||
+        switch_sequence_ == std::numeric_limits<uint64_t>::max()) {
         return false;
     }
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (status_.state != ViewerState::kStreaming) {
-            return false;
-        }
-        if (display != chast::kDisplayAuto && display != chast::kDisplayAll &&
-            static_cast<size_t>(display) >= status_.displays.size()) {
-            return false;
-        }
+    if (display != chast::kDisplayAuto && display != chast::kDisplayAll &&
+        static_cast<size_t>(display) >= status_.displays.size()) {
+        return false;
     }
-    std::lock_guard<std::mutex> lock(switch_mutex_);
-    pending_switch_ = display;
+    latest_switch_ = PendingSwitch{display, ++switch_sequence_, request_id, status_.display_topology_revision};
+    pending_switch_ = latest_switch_;
     return true;
 }
 
-bool ViewerEngine::RequestDisplayModes(uint16_t display) {
-    if (!running_.load(std::memory_order_acquire)) {
-        return false;
-    }
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (status_.state != ViewerState::kStreaming || status_.merged_layout ||
-            static_cast<size_t>(display) >= status_.displays.size()) {
-            return false;
-        }
-    }
-    std::lock_guard<std::mutex> lock(mode_mutex_);
-    pending_mode_list_ = display;
+bool ViewerEngine::RequestDisplayModes(uint16_t display, uint64_t request_id, std::optional<uint64_t> topology_revision) {
+    std::scoped_lock lock(mutex_, mode_mutex_);
+    if ((topology_revision && *topology_revision != status_.display_topology_revision) || !running_.load() || stop_requested_.load() || status_.state != ViewerState::kStreaming ||
+        status_.files_only || status_.merged_layout || display >= status_.displays.size() ||
+        mode_sequence_ == std::numeric_limits<uint64_t>::max()) return false;
+    latest_mode_list_ = PendingMode{display, 0, 0, 0, ++mode_sequence_, request_id, status_.display_topology_revision};
+    pending_mode_list_ = latest_mode_list_;
     return true;
 }
 
 bool ViewerEngine::SetDisplayMode(uint16_t display, uint16_t width, uint16_t height,
-                                  uint16_t refresh_hz) {
-    if (!running_.load(std::memory_order_acquire)) {
-        return false;
-    }
-    if (width == 0 || height == 0 || refresh_hz == 0) {
-        return false;
-    }
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (status_.state != ViewerState::kStreaming || !status_.input_enabled ||
-            status_.merged_layout) {
-            return false;
-        }
-        if (static_cast<size_t>(display) >= status_.displays.size()) {
-            return false;
-        }
-    }
-    std::lock_guard<std::mutex> lock(mode_mutex_);
-    PendingMode pending;
-    pending.display = display;
-    pending.width = width;
-    pending.height = height;
-    pending.refresh_hz = refresh_hz;
-    pending_mode_set_ = pending;
+                                  uint16_t refresh_hz, uint64_t request_id, std::optional<uint64_t> topology_revision) {
+    std::scoped_lock lock(mutex_, mode_mutex_);
+    if ((topology_revision && *topology_revision != status_.display_topology_revision) || !running_.load() || stop_requested_.load() || status_.state != ViewerState::kStreaming ||
+        status_.files_only || !status_.input_enabled || status_.merged_layout ||
+        display >= status_.displays.size() || !width || !height || !refresh_hz ||
+        mode_sequence_ == std::numeric_limits<uint64_t>::max()) return false;
+    latest_mode_set_ = PendingMode{display, width, height, refresh_hz, ++mode_sequence_, request_id, status_.display_topology_revision};
+    pending_mode_set_ = latest_mode_set_;
     return true;
 }
 
-bool ViewerEngine::SetDisplayFollow(bool cursor, bool window) {
-    if (!running_.load(std::memory_order_acquire)) {
-        return false;
-    }
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (status_.state != ViewerState::kStreaming || !status_.input_enabled) {
-            return false;
-        }
-    }
-    uint8_t flags = 0;
-    if (cursor) {
-        flags |= chast::kDisplayFollowCursor;
-    }
-    if (window) {
-        flags |= chast::kDisplayFollowWindow;
-    }
-    std::lock_guard<std::mutex> lock(follow_mutex_);
-    pending_follow_ = flags;
+bool ViewerEngine::SetDisplayFollow(bool cursor, bool window, uint64_t request_id) {
+    std::scoped_lock lock(mutex_, follow_mutex_);
+    if (!running_.load() || stop_requested_.load() || status_.state != ViewerState::kStreaming ||
+        status_.files_only || !status_.input_enabled ||
+        follow_sequence_ == std::numeric_limits<uint64_t>::max()) return false;
+    const uint8_t flags = (cursor ? chast::kDisplayFollowCursor : 0) |
+                          (window ? chast::kDisplayFollowWindow : 0);
+    latest_follow_ = PendingFollow{flags, ++follow_sequence_, request_id};
+    pending_follow_ = latest_follow_;
     return true;
 }
 
@@ -1654,13 +1667,15 @@ bool ViewerEngine::RequestCursorShape(uint64_t shape_id, uint32_t stream_id) {
 }
 
 bool ViewerEngine::SetAudioMuted(bool mute) {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!status_.audio_enabled) {
-            return false;
-        }
+    std::lock_guard lock(mutex_);
+    if (!running_.load(std::memory_order_acquire) ||
+        stop_requested_.load(std::memory_order_acquire) ||
+        status_.state != ViewerState::kStreaming ||
+        (!status_.audio_announced && !status_.audio_enabled)) {
+        return false;
     }
     audio_muted_.store(mute, std::memory_order_relaxed);
+    status_.audio_muted = mute;
     return true;
 }
 
@@ -1836,56 +1851,76 @@ void ViewerEngine::SaveScreenshotFromSink(FrameSink* sink, const std::string& di
 }
 
 bool ViewerEngine::SetMicrophone(bool enabled) {
-    if (enabled) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!status_.microphone_authorized) {
-            return false;
-        }
+    std::lock_guard lock(mutex_);
+    if (enabled && (!running_.load(std::memory_order_acquire) ||
+                    stop_requested_.load(std::memory_order_acquire) ||
+                    status_.state != ViewerState::kStreaming ||
+                    !status_.microphone_authorized)) {
+        return false;
     }
-    microphone_wanted_.store(enabled, std::memory_order_relaxed);
+    if (microphone_wanted_.exchange(enabled, std::memory_order_relaxed) != enabled)
+        ++microphone_request_generation_;
     return true;
 }
 
 bool ViewerEngine::SetVoiceCall(bool enabled) {
-    if (enabled) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!status_.voice_authorized) {
-            return false;
-        }
+    std::lock_guard lock(mutex_);
+    if (enabled && (!running_.load(std::memory_order_acquire) ||
+                    stop_requested_.load(std::memory_order_acquire) ||
+                    status_.state != ViewerState::kStreaming ||
+                    !status_.voice_authorized)) {
+        return false;
     }
-    voice_wanted_.store(enabled, std::memory_order_relaxed);
+    if (voice_wanted_.exchange(enabled, std::memory_order_relaxed) != enabled)
+        ++voice_request_generation_;
     return true;
 }
 
 bool ViewerEngine::SelectMicrophone(std::string device_id) {
-    if (!running_.load(std::memory_order_acquire)) {
+    std::lock_guard state_lock(mutex_);
+    if (!running_.load(std::memory_order_acquire) ||
+        stop_requested_.load(std::memory_order_acquire)) {
         return false;
     }
     std::lock_guard<std::mutex> lock(microphone_mutex_);
-    microphone_device_id_ = std::move(device_id);
+    if (microphone_device_id_ != device_id) {
+        microphone_device_id_ = std::move(device_id);
+        ++microphone_request_generation_;
+    }
     return true;
 }
 
 bool ViewerEngine::SelectAudioOutput(std::string device_id) {
-    if (!running_.load(std::memory_order_acquire)) {
+    std::lock_guard state_lock(mutex_);
+    if (!running_.load(std::memory_order_acquire) ||
+        stop_requested_.load(std::memory_order_acquire)) {
         return false;
     }
     std::lock_guard<std::mutex> lock(audio_output_mutex_);
     audio_output_device_id_ = std::move(device_id);
+    ++audio_output_generation_;
     return true;
 }
 
-bool ViewerEngine::SetAudioProcessing(bool echo_cancellation, bool noise_suppression) {
-    if (!running_.load(std::memory_order_acquire)) {
+bool ViewerEngine::SetAudioProcessing(std::optional<bool> echo_cancellation,
+                                     std::optional<bool> noise_suppression) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if ((!echo_cancellation.has_value() && !noise_suppression.has_value()) ||
+        !running_.load(std::memory_order_acquire) ||
+        stop_requested_.load(std::memory_order_acquire)) {
         return false;
     }
-    microphone_aec_.store(echo_cancellation, std::memory_order_relaxed);
-    microphone_noise_.store(noise_suppression, std::memory_order_relaxed);
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        status_.audio_aec = echo_cancellation;
-        status_.audio_noise_suppression = noise_suppression;
-    }
+    auto processing = microphone_processing_.load(std::memory_order_relaxed);
+    if (echo_cancellation.has_value())
+        processing = static_cast<uint8_t>(*echo_cancellation ? processing | kMicrophoneAec
+                                                           : processing & ~kMicrophoneAec);
+    if (noise_suppression.has_value())
+        processing = static_cast<uint8_t>(*noise_suppression ? processing | kMicrophoneNoise
+                                                           : processing & ~kMicrophoneNoise);
+    if (microphone_processing_.exchange(processing, std::memory_order_relaxed) != processing)
+        ++microphone_request_generation_;
+    status_.audio_aec = (processing & kMicrophoneAec) != 0;
+    status_.audio_noise_suppression = (processing & kMicrophoneNoise) != 0;
     return true;
 }
 
@@ -2555,6 +2590,7 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
     bool microphone_authorized = false;
     bool microphone_enabled = false;
     bool microphone_stream_open = false;
+    uint64_t microphone_generation = 0;
     std::string microphone_device;
     std::string microphone_name;
     uint64_t microphone_packets = 0;
@@ -2570,6 +2606,10 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
     bool voice_authorized = false;
     bool voice_active = false;
     bool voice_pending = false;
+    uint64_t voice_generation = 0;
+    uint64_t voice_output_generation = 0;
+    std::string voice_device;
+    std::string voice_device_name;
     uint64_t voice_packets = 0;
     uint64_t voice_dropped = 0;
     uint64_t voice_errors = 0;
@@ -2609,6 +2649,18 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
     uint64_t display_switches = 0;
     uint64_t display_switch_failures = 0;
     std::string display_switch_error;
+    uint64_t display_switch_request_id = 0;
+    uint16_t display_switch_index = chast::kDisplayAuto;
+    int display_switch_code = 0;
+    uint64_t settled_switch_sequence = 0;
+    uint64_t display_modes_request_id = 0, display_mode_request_id = 0;
+    uint64_t settled_list = 0, settled_mode = 0, settled_follow = 0;
+    uint16_t display_mode_index = 0;
+    int display_mode_code = 0;
+    uint64_t display_follow_request_id = 0, display_follow_notifications = 0;
+    uint8_t display_follow_request_flags = 0;
+    int display_follow_request_code = 0;
+    std::string display_follow_request_error;
     uint64_t display_mode_lists = 0;
     uint64_t display_mode_changes = 0;
     uint64_t display_mode_failures = 0;
@@ -2672,27 +2724,29 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
     std::unique_ptr<chast::IAudioDecoder> audio_decoder;
     std::unique_ptr<chast::IAudioPlayer> audio_player;
     chast::AudioPacketReorderBuffer audio_reorder;
-    // One reference per session: system-audio PCM feeds it while the player is
-    // audible, and the microphone capture cancels against the same ring. It
-    // stays inactive until a player actually starts.
+    // Actual system and voice renders mix on one session-local AEC timeline.
+    // Each player owns a source so mute, failure and replacement are isolated.
     std::shared_ptr<chast::AudioReference> audio_reference =
         std::make_shared<chast::AudioReference>();
+    std::shared_ptr<PlaybackReferenceSource> audio_reference_source;
+    std::shared_ptr<PlaybackReferenceSource> voice_reference_source;
     // The endpoint the player was opened with (empty = default), so the menu
     // knows what is actually rendering, plus the selection whose switch was
     // last attempted. They differ after a fallback, which must not rebuild
     // the player on every poll.
     std::string audio_device;
-    std::string audio_output_requested;
+    uint64_t audio_output_generation;
     {
         std::lock_guard<std::mutex> lock(audio_output_mutex_);
-        audio_output_requested = audio_output_device_id_;
+        audio_device = audio_output_device_id_;
+        audio_output_generation = audio_output_generation_;
     }
-    audio_device = audio_output_requested;
     std::string audio_device_name;
     // What the running microphone capture was opened with, plus the processed
     // frame totals of captures that have already stopped this session.
-    bool microphone_processing_aec = microphone_aec_.load(std::memory_order_relaxed);
-    bool microphone_processing_ns = microphone_noise_.load(std::memory_order_relaxed);
+    const auto initial_processing = microphone_processing_.load(std::memory_order_relaxed);
+    bool microphone_processing_aec = (initial_processing & kMicrophoneAec) != 0;
+    bool microphone_processing_ns = (initial_processing & kMicrophoneNoise) != 0;
     uint64_t microphone_aec_base = 0;
     uint64_t microphone_ns_base = 0;
     uint64_t microphone_aec_frames = 0;
@@ -3019,12 +3073,14 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
             status_.audio_error = audio_error_snapshot;
             status_.audio_device = audio_device_snapshot;
             status_.audio_device_name = audio_device_name_snapshot;
-            status_.audio_aec = microphone_aec_.load(std::memory_order_relaxed);
-            status_.audio_noise_suppression =
-                microphone_noise_.load(std::memory_order_relaxed);
+            const auto processing = microphone_processing_.load(std::memory_order_relaxed);
+            status_.audio_aec = (processing & kMicrophoneAec) != 0;
+            status_.audio_noise_suppression = (processing & kMicrophoneNoise) != 0;
             status_.microphone_aec_frames = microphone_aec_frames;
             status_.microphone_ns_frames = microphone_ns_frames;
-            status_.microphone_authorized = microphone_authorized;
+            const bool media_live = !stop_requested_.load(std::memory_order_acquire);
+            status_.microphone_authorized = media_live && microphone_authorized;
+            status_.voice_authorized = media_live && voice_authorized;
             status_.microphone_enabled = microphone_enabled;
             status_.microphone_device = microphone_device;
             status_.microphone_name = microphone_name;
@@ -3038,6 +3094,15 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                 voice_dropped = voice_player->stats().dropped;
             }
             status_.voice_enabled = voice_active;
+            status_.voice_playback_enabled = voice_active && voice_player != nullptr;
+            if (voice_active) {
+                status_.voice_device = voice_device;
+                status_.voice_device_name = voice_device_name;
+            } else {
+                std::lock_guard output_lock(audio_output_mutex_);
+                status_.voice_device = audio_output_device_id_;
+                status_.voice_device_name.clear();
+            }
             status_.voice_pending = voice_pending;
             status_.voice_packets = voice_packets;
             status_.voice_dropped = voice_dropped;
@@ -3089,6 +3154,18 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
             status_.display_switches = display_switches;
             status_.display_switch_failures = display_switch_failures;
             status_.display_switch_error = display_switch_error;
+            status_.display_switch_request_id = display_switch_request_id;
+            status_.display_switch_index = display_switch_index;
+            status_.display_switch_code = display_switch_code;
+            status_.display_modes_request_id = display_modes_request_id;
+            status_.display_mode_request_id = display_mode_request_id;
+            status_.display_mode_index = display_mode_index;
+            status_.display_mode_code = display_mode_code;
+            status_.display_follow_request_id = display_follow_request_id;
+            status_.display_follow_request_flags = display_follow_request_flags;
+            status_.display_follow_request_code = display_follow_request_code;
+            status_.display_follow_request_error = display_follow_request_error;
+            status_.display_follow_notifications = display_follow_notifications;
             status_.display_mode_lists = display_mode_lists;
             status_.display_mode_changes = display_mode_changes;
             status_.display_mode_failures = display_mode_failures;
@@ -3139,6 +3216,35 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
     // has been destroyed.
     std::unique_ptr<chast::CarrierBridge> carrier_bridge;
     std::unique_ptr<chast::QuicSession> session;
+    uint64_t microphone_permission_revocations = 0;
+
+    // mutex_ serializes the final start with UI cancellation and Stop. Device
+    // creation/teardown stays outside it; the WASAPI start methods only signal
+    // their already-created workers. Transport consent is checked separately
+    // because its callback can revoke while this thread is opening a device.
+    auto media_request_current_locked = [&](bool voice, uint64_t generation) {
+        return !stop_requested_.load(std::memory_order_acquire) &&
+            running_.load(std::memory_order_acquire) &&
+            status_.state == ViewerState::kStreaming &&
+            (voice ? status_.voice_authorized : status_.microphone_authorized) &&
+            (voice ? voice_wanted_ : microphone_wanted_).load(std::memory_order_relaxed) &&
+            generation == (voice ? voice_request_generation_ : microphone_request_generation_) &&
+            session->peer_alive() && !session->video_finished() &&
+            session->microphone_permission_revocations() == microphone_permission_revocations &&
+            (session->permissions() & chast::kPermissionMicrophone) != 0;
+    };
+    auto media_request_current = [&](bool voice, uint64_t generation) {
+        std::lock_guard lock(mutex_);
+        return media_request_current_locked(voice, generation);
+    };
+    auto cancel_media_request = [&](bool voice, uint64_t generation) {
+        std::lock_guard lock(mutex_);
+        auto& current = voice ? voice_request_generation_ : microphone_request_generation_;
+        if (generation == current) {
+            (voice ? voice_wanted_ : microphone_wanted_).store(false, std::memory_order_relaxed);
+            ++current;
+        }
+    };
 
     // Stops the uplink: the capture thread first (it owns the endpoint), then
     // the CMIC stream, so the host sees the switch go off. `switch_off`
@@ -3169,7 +3275,7 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
         microphone_recovering = false;
         microphone_enabled = false;
         if (switch_off) {
-            microphone_wanted_.store(false, std::memory_order_relaxed);
+            cancel_media_request(false, microphone_generation);
         }
         if (!reason.empty()) {
             microphone_error = reason;
@@ -3179,15 +3285,40 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
 
     // Releases the voice-call playback pipeline. The transport-side call is
     // stopped by drain_voice; this only covers the local decoder and player.
-    auto stop_voice = [&] {
+    auto stop_voice_playback = [&] {
+        if (voice_reference_source) {
+            voice_reference_source->set_active(false);
+            voice_reference_source.reset();
+        }
         if (voice_player) {
             voice_player->stop();
             voice_player.reset();
         }
+    };
+    auto stop_voice = [&] {
+        stop_voice_playback();
         voice_decoder.reset();
         voice_info = chast::AudioInfo{};
         voice_active = false;
         voice_pending = false;
+    };
+    auto stop_audio_playback = [&] {
+        if (audio_reference_source) {
+            audio_reference_source->set_active(false);
+            audio_reference_source.reset();
+        }
+        if (audio_player) {
+            const chast::AudioPlayerStats stats = audio_player->stats();
+            audio_buffer_ms = stats.buffer_ms;
+            audio_underruns = stats.underruns;
+            audio_starved_ms = stats.starved_ms;
+            audio_dropped = stats.dropped;
+            audio_recoveries = stats.recoveries;
+            audio_recovering = stats.recovering;
+            audio_player->stop();
+            audio_player.reset();
+        }
+        audio_enabled = false;
     };
 
     const bool automatic = transport == ViewerTransport::kAuto;
@@ -3368,6 +3499,11 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                 status_.clipboard_direction = info.clipboard_direction;
                 status_.origin_x = info.origin_x;
                 status_.origin_y = info.origin_y;
+                if (status_.display_topology_revision != info.display_topology_revision) {
+                    status_.display_modes.clear();
+                    status_.display_modes_topology_revision = 0;
+                }
+                status_.display_topology_revision = info.display_topology_revision;
                 status_.displays = info.displays;
                 status_.merged_layout = info.merged;
                 status_.terminal_persist_supported = info.terminal_persist;
@@ -3382,22 +3518,10 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
             // Audio is optional end to end: a missing render endpoint or a
             // decoder that cannot start leaves video untouched and reports
             // why through audio_error.
-            auto stop_audio_pipeline = [&] {
+            auto stop_audio_pipeline = [&](bool keep_decoder = false) {
                 std::lock_guard<std::mutex> audio_lock(audio_pipeline_mutex);
-                if (audio_player) {
-                    const chast::AudioPlayerStats stats = audio_player->stats();
-                    audio_buffer_ms = stats.buffer_ms;
-                    audio_underruns = stats.underruns;
-                    audio_starved_ms = stats.starved_ms;
-                    audio_dropped = stats.dropped;
-                    audio_recoveries = stats.recoveries;
-                    audio_recovering = stats.recovering;
-                    audio_player->stop();
-                    audio_player.reset();
-                }
-                audio_reference->set_active(false);
-                audio_decoder.reset();
-                audio_enabled = false;
+                stop_audio_playback();
+                if (!keep_decoder) audio_decoder.reset();
             };
             // The menu labels the current endpoint with the name WASAPI
             // reported; an unavailable pinned id stays unlabeled and the
@@ -3412,15 +3536,34 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                 }
                 return {};
             };
+            auto audio_output_current_locked = [&](uint64_t generation) {
+                std::lock_guard output_lock(audio_output_mutex_);
+                return !stop_requested_.load(std::memory_order_acquire) &&
+                    running_.load(std::memory_order_acquire) &&
+                    generation == audio_output_generation_ && session->peer_alive() &&
+                    !session->video_finished();
+            };
+            auto audio_output_current = [&](uint64_t generation) {
+                std::lock_guard lock(mutex_);
+                return audio_output_current_locked(generation);
+            };
+            enum class AudioOpenResult { Opened, Failed, Superseded };
             // Opens and starts a player for `wanted`. A pinned endpoint that
             // fails falls back to the default output so a stale pick never
             // silences the session; `note` explains the fallback. Returns
-            // false with `note` set when no endpoint could be started.
+            // Failed with `note` set when no endpoint could be started;
+            // Superseded leaves the next explicit choice to the next poll.
             auto open_audio_player = [&](const std::string& wanted,
-                                         std::string* note) -> bool {
+                                         uint64_t generation,
+                                         std::string* note) -> AudioOpenResult {
                 std::string setup_error;
                 chast::AudioPlayerConfig player_config;
                 player_config.device_id = wanted;
+                const auto reference_source = std::make_shared<PlaybackReferenceSource>(audio_reference);
+                player_config.render_sink = [reference_source](const int16_t* pcm, size_t frames,
+                                                               uint16_t channels, int64_t audible_start_ms) {
+                    reference_source->render(pcm, frames, channels, audible_start_ms);
+                };
                 // System audio plays as it arrives: no fixed lead and no
                 // host-timeline scheduling, so it cannot trail the video by a
                 // jitter buffer it does not need. Capture stamps still space
@@ -3444,6 +3587,7 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                 std::unique_ptr<chast::IAudioPlayer> player = audio_player_factory_
                     ? audio_player_factory_(player_config, &setup_error)
                     : chast::create_audio_player(player_config, &setup_error);
+                if (!audio_output_current(generation)) return AudioOpenResult::Superseded;
                 std::string used = wanted;
                 if (!player && !wanted.empty()) {
                     player_config.device_id.clear();
@@ -3451,6 +3595,7 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                     player = audio_player_factory_
                         ? audio_player_factory_(player_config, &default_error)
                         : chast::create_audio_player(player_config, &default_error);
+                    if (!audio_output_current(generation)) return AudioOpenResult::Superseded;
                     if (player) {
                         used.clear();
                         *note = "the selected output could not be opened: " +
@@ -3461,23 +3606,25 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                 }
                 if (!player) {
                     *note = setup_error;
-                    return false;
+                    return AudioOpenResult::Failed;
                 }
+                const std::string used_name = audio_output_name(used);
+                std::lock_guard lock(mutex_);
+                if (!audio_output_current_locked(generation)) return AudioOpenResult::Superseded;
                 const bool muted = audio_muted_.load(std::memory_order_relaxed);
                 player->set_mute(muted);
                 chast::Error started = player->start();
                 if (!started.ok()) {
                     *note = started.to_string();
-                    return false;
+                    return AudioOpenResult::Failed;
                 }
+                reference_source->set_active(!muted);
+                audio_reference_source = reference_source;
                 audio_player = std::move(player);
                 audio_muted_applied = muted;
                 audio_device = used;
-                audio_device_name = audio_output_name(used);
-                // A muted player renders silence, so it must not seed the
-                // echo reference.
-                audio_reference->set_active(!muted);
-                return true;
+                audio_device_name = used_name;
+                return AudioOpenResult::Opened;
             };
             auto start_audio = [&](const chast::AudioInfo& audio) {
                 std::lock_guard<std::mutex> audio_lock(audio_pipeline_mutex);
@@ -3504,10 +3651,14 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                 {
                     std::lock_guard<std::mutex> lock(audio_output_mutex_);
                     wanted_device = audio_output_device_id_;
+                    audio_output_generation = audio_output_generation_;
                 }
                 std::string note;
-                if (!open_audio_player(wanted_device, &note)) {
-                    audio_decoder.reset();
+                const auto opened = open_audio_player(wanted_device, audio_output_generation, &note);
+                if (opened == AudioOpenResult::Superseded) return;
+                if (opened == AudioOpenResult::Failed) {
+                    // Keep the decoder so another explicit endpoint choice
+                    // can recover without a reconnect or a new StreamInfo.
                     audio_device = wanted_device;
                     audio_device_name.clear();
                     audio_error = "playback: " + note;
@@ -3590,8 +3741,15 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                     status_.permission_updates = permission_updates;
                     status_.input_enabled = input;
                     status_.clipboard_enabled = clipboard;
-                    status_.microphone_authorized = microphone;
-                    status_.voice_authorized = microphone;
+                    const bool media_live = !stop_requested_.load(std::memory_order_acquire);
+                    status_.microphone_authorized = media_live && microphone;
+                    status_.voice_authorized = media_live && microphone;
+                    if (!microphone) {
+                        microphone_wanted_.store(false, std::memory_order_relaxed);
+                        voice_wanted_.store(false, std::memory_order_relaxed);
+                        ++microphone_request_generation_;
+                        ++voice_request_generation_;
+                    }
                     status_.privacy_supported = privacy;
                     status_.port_forward_enabled = forward_allowed;
                     status_.terminal_supported = terminal_allowed;
@@ -3629,7 +3787,6 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                 }
                 if (!microphone && (voice_active || voice_pending)) {
                     stop_voice();
-                    voice_wanted_.store(false, std::memory_order_relaxed);
                     voice_error = "the host revoked the microphone";
                 }
             };
@@ -3795,7 +3952,7 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                         requests.swap(pending_displays_); outputs.swap(pending_display_sinks_);
                     }
                     for (const auto& request : requests) {
-                        const auto sent = session->request_capture_displays(request);
+                        const auto sent = session->request_capture_displays(request, request.topology_revision);
                         if (!sent.ok()) { fail("display subscriptions: " + sent.to_string()); return false; }
                     }
                     for (auto& [id, output] : outputs) {
@@ -6747,13 +6904,6 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                                     ++audio_errors;
                                     break;
                                 }
-                                if (!audio_muted_applied && block.channels >= 1 &&
-                                    block.channels <= 2 && !block.samples.empty()) {
-                                    audio_reference->push(
-                                        block.samples.data(),
-                                        block.samples.size() / block.channels,
-                                        block.channels);
-                                }
                             }
                         }
                     }
@@ -6788,16 +6938,6 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                                              pushed.to_string().c_str());
                             }
                             break;
-                        }
-                        // Feed the same PCM the player renders to the echo
-                        // reference. Muted output is silence and must not
-                        // train the canceller.
-                        if (!audio_muted_applied && block.channels >= 1 &&
-                            block.channels <= 2 && !block.samples.empty()) {
-                            audio_reference->push(
-                                block.samples.data(),
-                                block.samples.size() / block.channels,
-                                block.channels);
                         }
                     }
                 };
@@ -6870,31 +7010,33 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
 
                 auto drain_audio_playout = [&] {
                     bool stop_pipeline = false;
+                    bool keep_decoder = false;
                     {
                         std::lock_guard<std::mutex> audio_lock(audio_pipeline_mutex);
-                        if (audio_player) {
+                        if (audio_announced && !audio_finished && !audio_broken && audio_decoder) {
                             const bool muted = audio_muted_.load(std::memory_order_relaxed);
-                            if (muted != audio_muted_applied) {
+                            if (audio_player && muted != audio_muted_applied) {
                                 audio_player->set_mute(muted);
                                 audio_muted_applied = muted;
-                                audio_reference->set_active(!muted);
+                                if (audio_reference_source) audio_reference_source->set_active(!muted);
                             }
                             // The picker may have moved the speaker. Rebuild only
                             // the player: the decoder, the timeline and the last
                             // clock offset stay, and a failed id falls back to the
                             // default instead of ending audio.
                             std::string wanted_output;
+                            uint64_t wanted_generation;
                             {
                                 std::lock_guard<std::mutex> lock(audio_output_mutex_);
                                 wanted_output = audio_output_device_id_;
+                                wanted_generation = audio_output_generation_;
                             }
-                            if (wanted_output != audio_output_requested) {
-                                audio_output_requested = wanted_output;
-                                audio_player->stop();
-                                audio_player.reset();
-                                audio_reference->set_active(false);
+                            if (wanted_generation != audio_output_generation) {
+                                audio_output_generation = wanted_generation;
+                                stop_audio_playback();
                                 std::string note;
-                                if (open_audio_player(wanted_output, &note)) {
+                                const auto opened = open_audio_player(wanted_output, wanted_generation, &note);
+                                if (opened == AudioOpenResult::Opened) {
                                     audio_enabled = true;
                                     audio_error = note;
                                     std::fprintf(stderr,
@@ -6902,7 +7044,7 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                                                  audio_device_name.empty()
                                                      ? "the system default"
                                                      : audio_device_name.c_str());
-                                } else {
+                                } else if (opened == AudioOpenResult::Failed) {
                                     audio_enabled = false;
                                     audio_device = wanted_output;
                                     audio_device_name.clear();
@@ -6911,23 +7053,25 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                                 if (!note.empty()) {
                                     std::fprintf(stderr, "viewer: audio %s\n", note.c_str());
                                 }
-                            } else {
+                            } else if (audio_player) {
                                 const std::string player_error = audio_player->error();
                                 if (!player_error.empty()) {
                                     audio_error = "playback: " + player_error;
                                     std::fprintf(stderr, "viewer: audio stopped: %s\n",
                                                  player_error.c_str());
                                     stop_pipeline = true;
+                                    keep_decoder = true;
                                 }
                             }
                         }
                         if ((audio_finished || audio_broken) &&
                             (audio_player || audio_decoder)) {
                             stop_pipeline = true;
+                            keep_decoder = false;
                         }
                     }
                     if (stop_pipeline) {
-                        stop_audio_pipeline();
+                        stop_audio_pipeline(keep_decoder);
                     }
                 };
 
@@ -6938,10 +7082,17 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                 // permission off rebuilds or ends the stream from here.
                 chast::AudioInfo microphone_info;
                 auto drain_microphone = [&] {
+                    uint64_t requested_generation;
+                    {
+                        std::lock_guard lock(mutex_);
+                        requested_generation = microphone_request_generation_;
+                    }
+                    if (microphone_capture && microphone_generation != requested_generation)
+                        stop_microphone({}, false);
                     if (!microphone_authorized ||
-                        !microphone_wanted_.load(std::memory_order_relaxed)) {
+                        !media_request_current(false, requested_generation)) {
                         if (microphone_capture || microphone_stream_open) {
-                            stop_microphone({}, true);
+                            stop_microphone({}, false);
                         }
                         return;
                     }
@@ -6950,10 +7101,10 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                         std::lock_guard<std::mutex> lock(microphone_mutex_);
                         wanted_device = microphone_device_id_;
                     }
-                    const bool wanted_aec =
-                        microphone_aec_.load(std::memory_order_relaxed);
-                    const bool wanted_ns =
-                        microphone_noise_.load(std::memory_order_relaxed);
+                    const auto processing =
+                        microphone_processing_.load(std::memory_order_relaxed);
+                    const bool wanted_aec = (processing & kMicrophoneAec) != 0;
+                    const bool wanted_ns = (processing & kMicrophoneNoise) != 0;
                     if (microphone_capture &&
                         (wanted_device != microphone_device ||
                          wanted_aec != microphone_processing_aec ||
@@ -6964,20 +7115,26 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                         stop_microphone({}, false);
                     }
                     if (!microphone_capture) {
+                        microphone_generation = requested_generation;
                         chast::MicrophoneCaptureConfig config;
                         config.device_id = wanted_device;
                         config.reference = wanted_aec ? audio_reference : nullptr;
                         config.echo_cancellation = wanted_aec;
                         config.noise_suppression = wanted_ns;
                         std::string setup_error;
-                        microphone_capture =
-                            chast::create_microphone_capture(config, &setup_error);
+                        microphone_capture = microphone_capture_factory_
+                            ? microphone_capture_factory_(config, &setup_error)
+                            : chast::create_microphone_capture(config, &setup_error);
+                        if (!media_request_current(false, microphone_generation)) {
+                            stop_microphone({}, false);
+                            return;
+                        }
                         if (!microphone_capture) {
                             ++microphone_errors;
                             microphone_error = "capture: " + setup_error;
                             std::fprintf(stderr, "viewer: microphone %s\n",
                                          microphone_error.c_str());
-                            microphone_wanted_.store(false, std::memory_order_relaxed);
+                            cancel_media_request(false, microphone_generation);
                             return;
                         }
                         microphone_info = microphone_capture->info();
@@ -7004,7 +7161,16 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                         }
                         microphone_processing_aec = wanted_aec;
                         microphone_processing_ns = wanted_ns;
-                        microphone_capture->start();
+                        bool current;
+                        {
+                            std::lock_guard lock(mutex_);
+                            current = media_request_current_locked(false, microphone_generation);
+                            if (current) microphone_capture->start();
+                        }
+                        if (!current) {
+                            stop_microphone({}, false);
+                            return;
+                        }
                         microphone_enabled = true;
                         microphone_error.clear();
                         std::fprintf(stderr,
@@ -7023,7 +7189,8 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                         return;
                     }
                     chast::EncodedAudio packet;
-                    while (microphone_capture->take_packet(packet)) {
+                    while (media_request_current(false, microphone_generation) &&
+                           microphone_capture->take_packet(packet)) {
                         chast::AudioHeader header;
                         header.codec = microphone_info.codec;
                         header.sample_rate = microphone_info.sample_rate;
@@ -7064,6 +7231,15 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                 // enforces the same mask on its side; this keeps the UI's
                 // gates and the queues consistent with it immediately.
                 auto receive_permissions = [&] {
+                    const auto revocations = session->microphone_permission_revocations();
+                    if (revocations != microphone_permission_revocations) {
+                        // The latest mask can already grant consent again.
+                        // Still cancel all requests belonging to the revoked
+                        // grant before accepting a new explicit UI request.
+                        microphone_permission_revocations = revocations;
+                        apply_permissions(permissions & ~chast::kPermissionMicrophone);
+                        apply_permissions(session->permissions());
+                    }
                     chast::PermissionMask updated = 0;
                     while (session->take_permission_update(updated)) {
                         apply_permissions(updated);
@@ -7152,10 +7328,10 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                     while (session->take_privacy_mode_state(enabled, code, reason)) {
                         privacy_enabled = enabled;
                         privacy_code = static_cast<int>(code);
-                        privacy_error = code == chast::PrivacyModeCode::Ok
-                                            ? std::string()
-                                            : (reason.empty() ? privacy_code_name(code)
-                                                              : reason);
+                        // A successful release may preserve an externally
+                        // edited layout. Keep that explanation for the UI.
+                        privacy_error = !reason.empty() ? reason
+                            : code == chast::PrivacyModeCode::Ok ? std::string() : privacy_code_name(code);
                         ++privacy_updates;
                         {
                             std::lock_guard<std::mutex> lock(mutex_);
@@ -7589,28 +7765,119 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                 // Voice call. The request round trip and the host's answer are
                 // taken here; a host-initiated close (permission revocation or
                 // capture failure) clears the switch and explains itself.
+                auto open_voice_player = [&] {
+                    std::string wanted;
+                    {
+                        std::lock_guard lock(audio_output_mutex_);
+                        wanted = audio_output_device_id_;
+                        voice_output_generation = audio_output_generation_;
+                    }
+                    const auto current = [&] {
+                        std::lock_guard lock(mutex_);
+                        return media_request_current_locked(true, voice_generation) &&
+                            audio_output_current_locked(voice_output_generation);
+                    };
+                    std::string setup_error;
+                    std::string note;
+                    chast::AudioPlayerConfig config;
+                    config.arrival_anchored = true;
+                    config.device_id = wanted;
+                    const auto reference_source = std::make_shared<PlaybackReferenceSource>(audio_reference);
+                    config.render_sink = [reference_source](const int16_t* pcm, size_t frames,
+                                                            uint16_t channels, int64_t audible_start_ms) {
+                        reference_source->render(pcm, frames, channels, audible_start_ms);
+                    };
+                    auto player = audio_player_factory_
+                        ? audio_player_factory_(config, &setup_error)
+                        : chast::create_audio_player(config, &setup_error);
+                    if (!current()) return;
+                    std::string used = wanted;
+                    if (!player && !wanted.empty()) {
+                        config.device_id.clear();
+                        std::string default_error;
+                        player = audio_player_factory_
+                            ? audio_player_factory_(config, &default_error)
+                            : chast::create_audio_player(config, &default_error);
+                        if (!current()) return;
+                        if (player) {
+                            used.clear();
+                            note = "the selected output could not be opened: " + setup_error +
+                                   "; using the default output";
+                        } else {
+                            setup_error += "; default output: " + default_error;
+                        }
+                    }
+                    if (!player) {
+                        ++voice_errors;
+                        voice_error = "playback: " + setup_error;
+                        voice_device = wanted;
+                        voice_device_name.clear();
+                        return;
+                    }
+                    const auto name = audio_output_name(used);
+                    chast::Error started = chast::Error::success();
+                    {
+                        std::lock_guard lock(mutex_);
+                        if (!media_request_current_locked(true, voice_generation) ||
+                            !audio_output_current_locked(voice_output_generation)) return;
+                        started = player->start();
+                    }
+                    if (!started.ok()) {
+                        ++voice_errors;
+                        voice_error = "playback: " + started.to_string();
+                        voice_device = wanted;
+                        voice_device_name.clear();
+                        return;
+                    }
+                    reference_source->set_active(true);
+                    voice_reference_source = reference_source;
+                    voice_player = std::move(player);
+                    voice_device = used;
+                    voice_device_name = name;
+                    voice_error = note;
+                };
                 auto drain_voice = [&] {
-                    const bool wanted = voice_wanted_.load(std::memory_order_relaxed);
-                    if (!wanted && (voice_active || voice_pending)) {
+                    if ((voice_active || voice_pending) &&
+                        !media_request_current(true, voice_generation)) {
                         session->request_voice_call_stop();
                         stop_voice();
+                        // Replies already queued before the transport stop
+                        // belong to the old generation. Later replies are
+                        // rejected by the transport's request-id check.
+                        chast::VoiceCallResponse stale;
+                        while (session->take_voice_call_response(stale)) {}
                         voice_error.clear();
                         std::fprintf(stderr, "viewer: voice call stopped\n");
+                    }
+                    if (voice_active) {
+                        uint64_t wanted_generation;
+                        {
+                            std::lock_guard lock(audio_output_mutex_);
+                            wanted_generation = audio_output_generation_;
+                        }
+                        if (wanted_generation != voice_output_generation) {
+                            stop_voice_playback();
+                            open_voice_player();
+                        } else if (voice_player && !voice_player->error().empty()) {
+                            ++voice_errors;
+                            voice_error = "playback: " + voice_player->error();
+                            stop_voice_playback();
+                        }
                         return;
                     }
-                    if (!wanted || voice_active || voice_pending) {
+                    if (voice_pending) {
                         return;
                     }
-                    if (!voice_authorized) {
-                        voice_error = "the host did not grant the microphone";
-                        voice_wanted_.store(false, std::memory_order_relaxed);
-                        return;
+                    {
+                        std::lock_guard lock(mutex_);
+                        voice_generation = voice_request_generation_;
+                        if (!media_request_current_locked(true, voice_generation)) return;
                     }
                     chast::Error requested = session->request_voice_call();
                     if (!requested.ok()) {
                         ++voice_errors;
                         voice_error = "request: " + requested.to_string();
-                        voice_wanted_.store(false, std::memory_order_relaxed);
+                        cancel_media_request(true, voice_generation);
                         std::fprintf(stderr, "viewer: voice call request: %s\n",
                                      requested.to_string().c_str());
                         return;
@@ -7621,10 +7888,15 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                 auto receive_voice = [&] {
                     chast::VoiceCallResponse response;
                     while (session->take_voice_call_response(response)) {
+                        if (!voice_pending || !media_request_current(true, voice_generation)) {
+                            session->request_voice_call_stop();
+                            stop_voice();
+                            continue;
+                        }
                         voice_pending = false;
                         if (response.code != chast::VoiceCallCode::Ok) {
                             stop_voice();
-                            voice_wanted_.store(false, std::memory_order_relaxed);
+                            cancel_media_request(true, voice_generation);
                             voice_error = response.reason.empty()
                                               ? std::string("the host refused the voice call")
                                               : response.reason;
@@ -7636,64 +7908,44 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                         std::string setup_error;
                         voice_decoder =
                             chast::create_audio_decoder(response.audio, &setup_error);
+                        if (!media_request_current(true, voice_generation)) {
+                            session->request_voice_call_stop();
+                            stop_voice();
+                            continue;
+                        }
                         if (!voice_decoder) {
                             ++voice_errors;
                             voice_error = "decoder: " + setup_error;
-                            voice_wanted_.store(false, std::memory_order_relaxed);
+                            cancel_media_request(true, voice_generation);
                             voice_pending = false;
                             session->request_voice_call_stop();
                             std::fprintf(stderr, "viewer: voice decoder: %s\n",
                                          setup_error.c_str());
                             continue;
                         }
-                        chast::AudioPlayerConfig player_config;
-                        // The host's capture clock is unrelated to this
-                        // machine's; anchoring playback on arrival keeps the
-                        // 80 ms jitter buffer and recovers after a stall.
-                        player_config.arrival_anchored = true;
-                        player_config.device_id = audio_device;
-                        voice_player = audio_player_factory_
-                            ? audio_player_factory_(player_config, &setup_error)
-                            : chast::create_audio_player(player_config, &setup_error);
-                        if (!voice_player) {
-                            ++voice_errors;
-                            voice_error = "playback: " + setup_error;
-                            voice_wanted_.store(false, std::memory_order_relaxed);
-                            voice_decoder.reset();
-                            session->request_voice_call_stop();
-                            std::fprintf(stderr, "viewer: voice playback: %s\n",
-                                         setup_error.c_str());
-                            continue;
-                        }
-                        if (chast::Error started = voice_player->start(); !started.ok()) {
-                            ++voice_errors;
-                            voice_error = "playback: " + started.to_string();
-                            voice_wanted_.store(false, std::memory_order_relaxed);
-                            voice_player.reset();
-                            voice_decoder.reset();
-                            session->request_voice_call_stop();
-                            std::fprintf(stderr, "viewer: voice playback: %s\n",
-                                         started.to_string().c_str());
-                            continue;
-                        }
                         voice_info = response.audio;
                         voice_active = true;
                         voice_error.clear();
+                        open_voice_player();
                         std::fprintf(stderr, "viewer: voice call up, Opus %u Hz %u ch\n",
                                      voice_info.sample_rate, voice_info.channels);
                     }
                     if (session->take_voice_call_closed() &&
                         (voice_active || voice_pending)) {
                         stop_voice();
-                        voice_wanted_.store(false, std::memory_order_relaxed);
+                        cancel_media_request(true, voice_generation);
                         voice_error = "the host ended the voice call";
                         std::fprintf(stderr, "viewer: voice call closed by the host\n");
                     }
                     chast::AudioHeader header;
                     std::vector<uint8_t> payload;
-                    while (voice_active && session->take_voice_audio(header, payload)) {
+                    while (voice_active && media_request_current(true, voice_generation) &&
+                           session->take_voice_audio(header, payload)) {
                         if (!voice_decoder || !voice_player) {
-                            break;
+                            // Keep draining the established call while the
+                            // local output is unavailable. A repaired output
+                            // must not replay a backlog of old speech.
+                            continue;
                         }
                         std::vector<chast::DecodedAudio> blocks;
                         chast::Error decoded = voice_decoder->decode(
@@ -7711,11 +7963,13 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                             chast::Error pushed = voice_player->push(block);
                             if (!pushed.ok()) {
                                 ++voice_errors;
+                                voice_error = "playback: " + pushed.to_string();
                                 push_failed = true;
                                 break;
                             }
                         }
                         if (push_failed) {
+                            stop_voice_playback();
                             break;
                         }
                         ++voice_packets;
@@ -7723,8 +7977,7 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                         if (!render_error.empty()) {
                             ++voice_errors;
                             voice_error = "playback: " + render_error;
-                            stop_voice();
-                            voice_wanted_.store(false, std::memory_order_relaxed);
+                            stop_voice_playback();
                             std::fprintf(stderr, "viewer: voice playback lost the "
                                                  "endpoint: %s\n",
                                          render_error.c_str());
@@ -8674,11 +8927,31 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                     }
                 };
 
+                auto finish_display_switch = [&](uint64_t sequence, uint16_t index,
+                                                  chast::DisplaySwitchCode code,
+                                                  const std::string& reason) {
+                    std::lock_guard lock(switch_mutex_);
+                    if (!latest_switch_ || latest_switch_->sequence != sequence ||
+                        latest_switch_->display != index || sequence == settled_switch_sequence)
+                        return;
+                    settled_switch_sequence = sequence;
+                    display_switch_request_id = latest_switch_->caller_id;
+                    display_switch_index = index;
+                    display_switch_code = static_cast<int>(code);
+                    if (code == chast::DisplaySwitchCode::Ok) {
+                        ++display_switches;
+                        display_switch_error.clear();
+                    } else {
+                        ++display_switch_failures;
+                        display_switch_error = reason.empty() ? switch_code_name(code) : reason;
+                    }
+                };
+
                 // Sends the display the picker last pointed at. One slot: a
                 // newer target replaces one the loop has not sent yet, the
                 // same policy the pointer queue uses.
                 auto drain_display_switch = [&] {
-                    std::optional<uint16_t> requested;
+                    std::optional<PendingSwitch> requested;
                     {
                         std::lock_guard<std::mutex> lock(switch_mutex_);
                         requested.swap(pending_switch_);
@@ -8686,10 +8959,11 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                     if (!requested) {
                         return;
                     }
-                    chast::Error sent = session->request_display_switch(*requested);
+                    if (stop_requested_.load(std::memory_order_acquire)) return;
+                    chast::Error sent = session->request_display_switch(requested->display, requested->sequence, requested->topology_revision);
                     if (!sent.ok()) {
-                        ++display_switch_failures;
-                        display_switch_error = "request: " + sent.to_string();
+                        finish_display_switch(requested->sequence, requested->display,
+                            chast::DisplaySwitchCode::Failed, "request: " + sent.to_string());
                         std::fprintf(stderr, "viewer: switch display: %s\n",
                                      sent.to_string().c_str());
                     }
@@ -8702,134 +8976,112 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                 // output that is still streamed.
                 auto receive_display_switch = [&] {
                     uint16_t index = 0;
+                    uint64_t sequence = 0;
                     chast::DisplaySwitchCode code = chast::DisplaySwitchCode::Failed;
                     std::string reason;
-                    while (session->take_display_switch_result(index, code, reason)) {
-                        if (code == chast::DisplaySwitchCode::Ok) {
-                            ++display_switches;
-                            display_switch_error.clear();
-                            std::fprintf(stderr,
-                                         "viewer: switch to display %u accepted\n", index);
-                            continue;
-                        }
-                        display_switch_error =
-                            reason.empty() ? switch_code_name(code) : reason;
-                        ++display_switch_failures;
-                        std::fprintf(stderr, "viewer: switch to display %u refused: %s\n",
-                                     index, display_switch_error.c_str());
+                    while (session->take_display_switch_result(index, code, reason, &sequence)) {
+                        finish_display_switch(sequence, index, code, reason);
                     }
                 };
 
-                // Sends the newest mode query and the newest mode change. Both
-                // slots keep only the newest request, like the switch slot.
+                auto finish_mode_list = [&](const chast::DisplayModeList& list) {
+                    std::scoped_lock lock(mutex_, mode_mutex_);
+                    if (latest_mode_list_) {
+                        if (latest_mode_list_->topology_revision != status_.display_topology_revision ||
+                            list.request_id != latest_mode_list_->sequence ||
+                            list.display != latest_mode_list_->display || list.request_id == settled_list) return;
+                        settled_list = list.request_id;
+                        display_modes_request_id = latest_mode_list_->caller_id;
+                    } else if (list.request_id != 0) return;
+                    ++display_mode_lists;
+                    display_modes_error = list.code == chast::DisplayModeCode::Ok ? std::string() :
+                        (list.reason.empty() ? mode_code_name(list.code) : list.reason);
+                    status_.display_modes_topology_revision = status_.display_topology_revision;
+                    status_.display_modes = list.modes;
+                    status_.display_modes_display = list.display;
+                    status_.display_modes_code = static_cast<int>(list.code);
+                };
+                auto finish_mode = [&](const PendingMode& reply, chast::DisplayModeCode code, const std::string& reason) {
+                    std::lock_guard lock(mode_mutex_);
+                    if (!latest_mode_set_ || reply.sequence != latest_mode_set_->sequence ||
+                        reply.display != latest_mode_set_->display || reply.width != latest_mode_set_->width ||
+                        reply.height != latest_mode_set_->height || reply.refresh_hz != latest_mode_set_->refresh_hz ||
+                        reply.sequence == settled_mode) return;
+                    settled_mode = reply.sequence;
+                    display_mode_request_id = latest_mode_set_->caller_id;
+                    display_mode_index = reply.display;
+                    display_mode_code = static_cast<int>(code);
+                    if (code == chast::DisplayModeCode::Ok) { ++display_mode_changes; display_mode_error.clear(); }
+                    else { ++display_mode_failures; display_mode_error = reason.empty() ? mode_code_name(code) : reason; }
+                };
+                auto finish_follow = [&](const chast::DisplayFollowState& state) {
+                    std::lock_guard lock(follow_mutex_);
+                    if (state.request_id != 0) {
+                        if (!latest_follow_ || state.request_id != latest_follow_->sequence ||
+                            state.request_id == settled_follow) return;
+                        settled_follow = state.request_id;
+                        display_follow_request_id = latest_follow_->caller_id;
+                        display_follow_request_flags = state.flags;
+                        display_follow_request_code = static_cast<int>(state.code);
+                        display_follow_request_error = state.code == chast::DisplayFollowCode::Ok ? std::string() : state.reason;
+                    } else {
+                        ++display_follow_notifications;
+                    }
+                    ++display_follow_results;
+                    display_follow_flags = state.flags;
+                    display_follow_code = static_cast<int>(state.code);
+                    display_follow_error = state.code == chast::DisplayFollowCode::Ok ? std::string() : state.reason;
+                };
                 auto drain_display_modes = [&] {
-                    std::optional<uint16_t> list_request;
-                    std::optional<PendingMode> set_request;
+                    std::optional<PendingMode> list_request, set_request;
                     {
-                        std::lock_guard<std::mutex> lock(mode_mutex_);
+                        std::lock_guard lock(mode_mutex_);
                         list_request.swap(pending_mode_list_);
                         set_request.swap(pending_mode_set_);
                     }
+                    if (stop_requested_.load()) return;
                     if (list_request) {
-                        chast::Error sent = session->request_display_modes(*list_request);
+                        const auto& r = *list_request;
+                        auto sent = session->request_display_modes(r.display, r.sequence, r.topology_revision);
                         if (!sent.ok()) {
-                            display_modes_error = "request: " + sent.to_string();
-                            std::fprintf(stderr, "viewer: list display modes: %s\n",
-                                         sent.to_string().c_str());
+                            chast::DisplayModeList list;
+                            list.display = r.display; list.request_id = r.sequence;
+                            list.code = chast::DisplayModeCode::Failed; list.reason = "request: " + sent.to_string();
+                            finish_mode_list(list);
                         }
                     }
                     if (set_request) {
-                        chast::Error sent = session->request_set_display_mode(
-                            set_request->display, set_request->width, set_request->height,
-                            set_request->refresh_hz);
-                        if (!sent.ok()) {
-                            ++display_mode_failures;
-                            display_mode_error = "request: " + sent.to_string();
-                            std::fprintf(stderr, "viewer: set display mode: %s\n",
-                                         sent.to_string().c_str());
-                        }
+                        const auto& r = *set_request;
+                        auto sent = session->request_set_display_mode(r.display, r.width, r.height, r.refresh_hz, r.sequence, r.topology_revision);
+                        if (!sent.ok()) finish_mode(r, chast::DisplayModeCode::Failed, "request: " + sent.to_string());
                     }
                 };
-
-                // Adopts the newest mode list. A refusal replaces the previous
-                // list too: the UI asked about this display and must not see
-                // the answer to an earlier one.
                 auto receive_display_modes = [&] {
+                    chast::DisplayRecoveryState recovery;
+                    if (session->take_display_recovery_state(recovery)) {
+                        std::lock_guard lock(mutex_);
+                        status_.display_recovery = std::move(recovery);
+                        status_.display_recovery_received = true;
+                    }
                     chast::DisplayModeList list;
-                    while (session->take_display_modes(list)) {
-                        ++display_mode_lists;
-                        display_modes_error =
-                            list.code == chast::DisplayModeCode::Ok
-                                ? std::string()
-                                : (list.reason.empty() ? mode_code_name(list.code) : list.reason);
-                        {
-                            std::lock_guard<std::mutex> lock(mutex_);
-                            status_.display_modes = list.modes;
-                            status_.display_modes_display = list.display;
-                            status_.display_modes_code = static_cast<int>(list.code);
-                            status_.display_modes_error = display_modes_error;
-                        }
-                        std::fprintf(stderr, "viewer: display %u reports %zu mode(s)%s%s\n",
-                                     list.display, list.modes.size(),
-                                     display_modes_error.empty() ? "" : ": ",
-                                     display_modes_error.c_str());
-                    }
+                    while (session->take_display_modes(list)) finish_mode_list(list);
                 };
-
-                // Adopts every mode answer. Ok is followed by a StreamInfo
-                // with the new source size; a refusal leaves the picture as it
-                // was, and the UI returns the menu to the running mode.
                 auto receive_display_mode_results = [&] {
-                    uint16_t display = 0;
-                    uint16_t width = 0;
-                    uint16_t height = 0;
-                    uint16_t refresh_hz = 0;
-                    chast::DisplayModeCode code = chast::DisplayModeCode::Failed;
+                    PendingMode reply;
+                    chast::DisplayModeCode code;
                     std::string reason;
-                    while (session->take_display_mode_result(display, width, height, refresh_hz,
-                                                             code, reason)) {
-                        if (code == chast::DisplayModeCode::Ok) {
-                            ++display_mode_changes;
-                            display_mode_error.clear();
-                            std::fprintf(stderr, "viewer: display %u now %ux%u at %u Hz\n",
-                                         display, width, height, refresh_hz);
-                            continue;
-                        }
-                        display_mode_error = reason.empty() ? mode_code_name(code) : reason;
-                        ++display_mode_failures;
-                        std::fprintf(stderr,
-                                     "viewer: display %u mode %ux%u at %u Hz refused: %s\n",
-                                     display, width, height, refresh_hz,
-                                     display_mode_error.c_str());
-                    }
+                    while (session->take_display_mode_result(reply.display, reply.width, reply.height,
+                               reply.refresh_hz, code, reason, &reply.sequence)) finish_mode(reply, code, reason);
                 };
-
-                // Sends the newest follow toggles. One slot, like the display
-                // pickers: the menu's last state is what matters.
                 auto drain_display_follow = [&] {
-                    std::optional<uint8_t> requested;
-                    {
-                        std::lock_guard<std::mutex> lock(follow_mutex_);
-                        requested.swap(pending_follow_);
-                    }
-                    if (!requested) {
-                        return;
-                    }
-                    chast::Error sent = session->request_display_follow(*requested);
-                    if (sent.ok()) {
-                        return;
-                    }
-                    ++display_follow_results;
-                    display_follow_code = static_cast<int>(chast::DisplayFollowCode::Failed);
-                    display_follow_error = "request: " + sent.to_string();
-                    {
-                        std::lock_guard<std::mutex> lock(mutex_);
-                        status_.display_follow_code = display_follow_code;
-                        status_.display_follow_error = display_follow_error;
-                        status_.display_follow_results = display_follow_results;
-                    }
-                    std::fprintf(stderr, "viewer: set display follow: %s\n",
-                                 sent.to_string().c_str());
+                    std::optional<PendingFollow> requested;
+                    { std::lock_guard lock(follow_mutex_); requested.swap(pending_follow_); }
+                    if (!requested || stop_requested_.load()) return;
+                    auto sent = session->request_display_follow(requested->flags, requested->sequence);
+                    // A local send failure did not change the host's effective
+                    // flags. Keep them until an actual host notification arrives.
+                    if (!sent.ok()) finish_follow({display_follow_flags, chast::DisplayFollowCode::Failed,
+                        "request: " + sent.to_string(), requested->sequence});
                 };
 
                 // Sends the newest pointer hint. Position updates are frequent,
@@ -8875,33 +9127,9 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                     }
                 };
 
-                // Adopts every follow state. The host reports the modes in
-                // effect, not the modes requested, so a refusal or a
-                // host-initiated disable returns the menu to reality.
                 auto receive_display_follow = [&] {
                     chast::DisplayFollowState state;
-                    while (session->take_display_follow_state(state)) {
-                        ++display_follow_results;
-                        display_follow_flags = state.flags;
-                        display_follow_code = static_cast<int>(state.code);
-                        display_follow_error =
-                            state.code == chast::DisplayFollowCode::Ok
-                                ? std::string()
-                                : (state.reason.empty() ? follow_code_name(state.code)
-                                                        : state.reason);
-                        {
-                            std::lock_guard<std::mutex> lock(mutex_);
-                            status_.display_follow_flags = display_follow_flags;
-                            status_.display_follow_code = display_follow_code;
-                            status_.display_follow_error = display_follow_error;
-                            status_.display_follow_results = display_follow_results;
-                        }
-                        std::fprintf(stderr, "viewer: display follow 0x%02x: %s\n",
-                                     static_cast<unsigned>(display_follow_flags),
-                                     display_follow_error.empty()
-                                         ? "ok"
-                                         : display_follow_error.c_str());
-                    }
+                    while (session->take_display_follow_state(state)) finish_follow(state);
                 };
 
                 // Sends the newest stream preferences. One slot, like the
@@ -9030,6 +9258,11 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
                             status_.clipboard_direction = info.clipboard_direction;
                             status_.origin_x = info.origin_x;
                             status_.origin_y = info.origin_y;
+                            if (status_.display_topology_revision != info.display_topology_revision) {
+                                status_.display_modes.clear();
+                                status_.display_modes_topology_revision = 0;
+                            }
+                            status_.display_topology_revision = info.display_topology_revision;
                             status_.displays = info.displays;
                             status_.merged_layout = info.merged;
                             status_.terminal_persist_supported =
@@ -9473,6 +9706,21 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
         }
     }
 
+    // Close media admission on every exit, including a peer disconnect or
+    // transport failure that did not go through Stop().
+    {
+        std::lock_guard lock(mutex_);
+        microphone_wanted_.store(false, std::memory_order_relaxed);
+        voice_wanted_.store(false, std::memory_order_relaxed);
+        ++microphone_request_generation_;
+        ++voice_request_generation_;
+        microphone_authorized = false;
+        voice_authorized = false;
+        status_.microphone_authorized = false;
+        status_.voice_authorized = false;
+    }
+    if (voice_active || voice_pending) session->request_voice_call_stop();
+    stop_voice();
     // Finalise any recording before the session teardown; a file that fails
     // here still reports why through ViewerStatus::record_error.
     close_recording();
@@ -9598,9 +9846,9 @@ void ViewerEngine::Run(std::string host, uint16_t port, uint16_t display,
         }
     }
     // The uplink cannot outlive the session: capture stops first, then the
-    // stream ends so the host tears down its decoder and player. The echo
-    // reference goes inactive with the playback it described.
-    audio_reference->set_active(false);
+    // stream ends so the host tears down its decoder and player. All playback
+    // sources are retired before their remaining callbacks can feed AEC.
+    stop_audio_playback();
     stop_microphone({}, true);
 
     if (handshaken) {

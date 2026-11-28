@@ -1,5 +1,23 @@
 # 本机键盘布局与输入法
 
+2026-11-28 后续输入保护：目标替换/重连在等待停止前立即释放输入并关闭捕获，迟到请求不能在旧停止期间开启捕获；模式回执不再抢走聊天焦点。键盘专项现 **15/15**、相关 Flutter **65/65 PASS**，analyze/Release 构建及实际窗口输入法/发送文本/多标签组合 **43.62 秒 PASS**。主机 dry-run，布局/IME 状态恢复，证据见[键盘边界记录](keyboard-mode-session-boundaries-2026-11-28.md)。
+
+2026-11-28 后续产品修复：键盘模式切换现在拒绝换目标、返回原目标及同主机重连后的旧原生回执，恢复各设备自己的模式，并隔离新旧请求的等待状态。可控延迟回归专项 **10/10**，相关 Flutter **49/49 PASS**、analyze 无问题。当前源码 Release 构建及实际窗口输入法/发送文本/多标签组合 **47.79 秒 PASS**（主机 dry-run）。范围与证据见[键盘模式归属记录](keyboard-mode-session-boundaries-2026-11-28.md)。下方“本轮只新增验收/诊断”仅指较早的输入法专项阶段。
+
+## 2026-11-28 实际 Flutter 输入法专项
+
+最终带诊断复验 **37.20 秒 PASS**：`build/native-runtime-20261128-083824-5b076915/run-3223757081/` 的 `flutter-local-ime.json` 记录 12/12 场景通过，额外物理键拒绝、原输入布局和 IME open/conversion 状态恢复均通过；Go 验收确认所有标志，后续原生栏导航、held-A 切标签释放、隐藏指针拒绝及兄弟录制隔离同时通过。前轮失焦未复现，来源仍未定位，作为独立验收异常保留，不归因于此次诊断改动已修复。
+
+新增可复用 `tools/native-flutter-local-ime.ps1`，经 `tools/test-native-runtime.ps1 -BuildDirectory build\root -Flutter -MultiWindow -MultiWindowInput -LocalIme` 显式启用。普通多窗口输入验收不依赖机器安装哪些布局；专项要求已安装 US、German、中文输入布局且 Caps Lock 关闭，缺失时报告失败，不自动安装布局或修改锁定键。只对隔离查看端线程请求切换输入布局，保存/恢复原布局和该查看端原 IME open/conversion 状态；Go wrapper 检查所有专项完成及状态恢复标志。
+
+实际测试由操作系统按键和字符消息进入产品 `LocalTextInput`/`ViewerBridge`，通过实际 QUIC 到 loopback 主机；从主机 dry-run `INPUT` trace 逐 UTF-16 单元核对内容、down/up 及顺序，不直接调用文字提交回调。12 项场景为：快速 `b→Enter→c`、Unicode `你好🙂`、德语物理位置 `zy`、AltGr `@`、死键等待及组合 `é`、中文未确认 `nihao` 留在本地、空格确认一次 `你好`、快速 `ni+Enter` 只提交 `ni`、未确认 `ni` 留在本地、移焦取消不提交、返回后恢复普通字符。每项还拒绝额外物理/Legacy 非修饰按键；仅英文顺序场景允许对应 Enter。
+
+初始文字/Unicode 专项及输入综合 **32.69 秒 PASS**（`build/native-runtime-20261128-082921-a639b0b1`）；加入中文确认/取消后 **36.49 秒 PASS**（`build/native-runtime-20261128-083221-c3561bfd`）；接入显式 `-LocalIme`、德语 AltGr/死键及 Go evidence 检查后 **36.60 秒 PASS**（`build/native-runtime-20261128-083519-5281fe76/run-1973154097/`）。产物为 `flutter-local-ime.json`、`input-events.jsonl` 和 `flutter-header-input-isolation.json`，上级目录保存 Release 构建及 `acceptance.log`。
+
+进一步收紧“无额外物理键”与 IME open/conversion 恢复断言后，`build/native-runtime-20261128-083651-9d13a8fd/run-3577327392/` 的 12 项 IME 和状态恢复均通过，但随后的本地栏新建按钮聚焦检查因宿主失去前台失败，整体 **32.68 秒 FAIL**。原日志未记录转移后的前台 HWND，不能归因于外部窗口或产品；已增加前台/焦点 HWND 和脚本栈诊断，保留失败证据及严格前台断言。
+
+本轮只新增验收/诊断，没有因通过结果修改输入法产品实现。测试按键进入隔离查看端，主机始终 dry-run，不向远端 OS 注入，不能证明双机目标应用最终字符、其他输入法、候选窗混合 DPI、嵌套远程桌面或安全桌面体验。下方为功能引入时历史记录。
+
 2026-11-09。主会话与共享连接的显示器子窗口新增键盘模式菜单。继续使用已有 TextInput 消息，协议版本仍为 v60。
 
 ## 使用行为

@@ -2,6 +2,7 @@
 
 #include "portable_helper_lifecycle.h"
 
+#include <functional>
 #include <string_view>
 
 namespace chast::host {
@@ -31,6 +32,25 @@ bool verify_configured_portable_helper_publisher_signature(
     const std::wstring& image_path, std::string* error);
 
 namespace detail {
+
+using PortableHelperStagingStep =
+    std::function<bool(std::string* error)>;
+using PortableHelperStagingRollback = std::function<bool(
+    bool recovery_record_written, std::string* error)>;
+
+// Runs the staging transaction in recovery-safe order: persist a root-level
+// owner intent, create the exclusive instance directory, persist its record,
+// then copy and validate the image. The intent remains after successful stage
+// until final instance cleanup. Failures invoke rollback; durable ownership
+// artifacts must remain if cleanup is incomplete.
+bool run_portable_helper_staging_transaction(
+    const PortableHelperStagingStep& write_recovery_intent,
+    const PortableHelperStagingStep& create_directory,
+    const PortableHelperStagingStep& write_recovery_record,
+    const PortableHelperStagingStep& copy_image,
+    const PortableHelperStagingStep& validate_image,
+    const PortableHelperStagingRollback& rollback,
+    std::string* error);
 
 // Internal copy primitive exposed for isolated temp-directory regression
 // tests. Production callers must use stage_portable_helper_service_image.

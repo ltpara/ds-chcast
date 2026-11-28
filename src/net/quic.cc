@@ -763,10 +763,15 @@ struct QuicSession::Impl {
     // last one, not a tour of every output in between.
     bool display_switch_ready = false;
     uint16_t display_switch_index = kDisplayAuto;
+    uint64_t display_switch_request_id = 0;
+    uint64_t display_switch_topology = 0, display_modes_topology = 0, set_display_mode_topology = 0;
     // Client: the newest DisplaySwitchResult. Like the request, only the
     // newest answer matters; an older one describes a target already left.
     bool display_switch_result_ready = false;
     uint16_t display_switch_result_index = 0;
+    uint64_t display_switch_result_request_id = 0;
+    uint64_t display_switch_sent_request_id = 0;
+    uint16_t display_switch_sent_index = kDisplayAuto;
     DisplaySwitchCode display_switch_code = DisplaySwitchCode::Ok;
     std::string display_switch_reason;
     uint64_t display_switch_results_seen = 0;
@@ -780,14 +785,21 @@ struct QuicSession::Impl {
     // the newest answers, for the same reason as the switch pair above.
     bool display_modes_request_ready = false;
     uint16_t display_modes_request_display = 0;
+    uint64_t display_modes_request_id = 0, display_modes_sent_id = 0;
+    uint16_t display_modes_sent_index = 0;
     bool display_modes_ready = false;
     DisplayModeList display_modes;
+    DisplayRecoveryState display_recovery;
+    bool display_recovery_ready = false;
     uint64_t display_mode_lists_seen = 0;
     bool set_display_mode_ready = false;
     uint16_t set_display_mode_index = 0;
     uint16_t set_display_mode_width = 0;
     uint16_t set_display_mode_height = 0;
     uint16_t set_display_mode_refresh = 0;
+    uint64_t set_display_mode_request_id = 0, display_mode_sent_id = 0, display_mode_result_id = 0;
+    uint16_t display_mode_sent_index = 0, display_mode_sent_width = 0;
+    uint16_t display_mode_sent_height = 0, display_mode_sent_refresh = 0;
     bool display_mode_result_ready = false;
     uint16_t display_mode_result_index = 0;
     uint16_t display_mode_result_width = 0;
@@ -800,8 +812,8 @@ struct QuicSession::Impl {
     // the host reported, also used for a host-initiated disable.
     bool display_follow_request_ready = false;
     uint8_t display_follow_flags = 0;
-    bool display_follow_state_ready = false;
-    DisplayFollowState display_follow_state;
+    uint64_t display_follow_request_id = 0, display_follow_sent_id = 0, display_follow_result_id = 0;
+    std::deque<DisplayFollowState> display_follow_states;
     uint64_t display_follow_states_seen = 0;
     // Server: the newest show-cursor hint. The overlay only needs the latest
     // position, so older hints are replaced rather than queued.
@@ -901,6 +913,7 @@ struct QuicSession::Impl {
     // Client: a PermissionUpdate arrived since take_permission_update().
     bool permission_update_ready = false;
     uint64_t permission_updates = 0;
+    uint64_t microphone_permission_revocations = 0;
     // Client: HelloAck was accepted, so the permission mask is meaningful.
     bool hello_complete = false;
     // Server: the one-time token has been spent.
@@ -3667,6 +3680,9 @@ struct QuicSession::Impl {
                 std::vector<HQUIC> aborts;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
+                    if ((session_permissions.load() & kPermissionMicrophone) != 0 &&
+                        (permissions & kPermissionMicrophone) == 0)
+                        ++microphone_permission_revocations;
                     session_permissions = permissions;
                     permission_update_ready = true;
                     ++permission_updates;
@@ -3707,13 +3723,16 @@ struct QuicSession::Impl {
                     break;
                 }
                 uint16_t index = kDisplayAuto;
-                if (!parse_switch_display(payload, index, &error)) {
+                uint64_t request_id = 0, revision = 0;
+                if (!parse_switch_display(payload, index, &error, &request_id, &revision)) {
                     control_protocol_failure("SwitchDisplay: " + error);
                     break;
                 }
                 {
                     std::lock_guard<std::mutex> lock(mutex);
+                    display_switch_topology = revision;
                     display_switch_index = index;
+                    display_switch_request_id = request_id;
                     display_switch_ready = true;
                 }
                 cv.notify_all();
@@ -3801,13 +3820,21 @@ struct QuicSession::Impl {
                 uint16_t index = 0;
                 DisplaySwitchCode code = DisplaySwitchCode::Failed;
                 std::string reason;
-                if (!parse_display_switch_result(payload, index, code, reason, &error)) {
+                uint64_t request_id = 0;
+                if (!parse_display_switch_result(payload, index, code, reason, &error, &request_id)) {
                     control_protocol_failure("DisplaySwitchResult: " + error);
                     break;
                 }
                 {
                     std::lock_guard<std::mutex> lock(mutex);
+                    // Only the latest sent id/target may replace a tagged
+                    // reply. Follow events, duplicates and unknown ids cannot
+                    // consume its slot, even before the worker drains it.
+                    if (request_id != display_switch_sent_request_id ||
+                        (request_id != 0 && index != display_switch_sent_index)) break;
+                    if (request_id != 0 && request_id == display_switch_result_request_id) break;
                     display_switch_result_index = index;
+                    display_switch_result_request_id = request_id;
                     display_switch_code = code;
                     display_switch_reason = std::move(reason);
                     display_switch_result_ready = true;
@@ -3821,13 +3848,16 @@ struct QuicSession::Impl {
                     break;
                 }
                 uint16_t index = 0;
-                if (!parse_list_display_modes(payload, index, &error)) {
+                uint64_t request_id = 0, revision = 0;
+                if (!parse_list_display_modes(payload, index, &error, &request_id, &revision)) {
                     control_protocol_failure("ListDisplayModes: " + error);
                     break;
                 }
                 {
                     std::lock_guard<std::mutex> lock(mutex);
+                    display_modes_topology = revision;
                     display_modes_request_display = index;
+                    display_modes_request_id = request_id;
                     display_modes_request_ready = true;
                 }
                 cv.notify_all();
@@ -3844,6 +3874,9 @@ struct QuicSession::Impl {
                 }
                 {
                     std::lock_guard<std::mutex> lock(mutex);
+                    if (list.request_id != display_modes_sent_id ||
+                        (list.request_id != 0 && (list.display != display_modes_sent_index ||
+                         list.request_id == display_modes.request_id))) break;
                     display_modes = std::move(list);
                     display_modes_ready = true;
                     ++display_mode_lists_seen;
@@ -3862,17 +3895,20 @@ struct QuicSession::Impl {
                 uint16_t width = 0;
                 uint16_t height = 0;
                 uint16_t refresh_hz = 0;
+                uint64_t request_id = 0, revision = 0;
                 if (!parse_set_display_mode(payload, index, width, height, refresh_hz,
-                                            &error)) {
+                                            &error, &request_id, &revision)) {
                     control_protocol_failure("SetDisplayMode: " + error);
                     break;
                 }
                 {
                     std::lock_guard<std::mutex> lock(mutex);
+                    set_display_mode_topology = revision;
                     set_display_mode_index = index;
                     set_display_mode_width = width;
                     set_display_mode_height = height;
                     set_display_mode_refresh = refresh_hz;
+                    set_display_mode_request_id = request_id;
                     set_display_mode_ready = true;
                 }
                 cv.notify_all();
@@ -3888,13 +3924,19 @@ struct QuicSession::Impl {
                 uint16_t refresh_hz = 0;
                 DisplayModeCode code = DisplayModeCode::Failed;
                 std::string reason;
+                uint64_t request_id = 0;
                 if (!parse_display_mode_result(payload, index, width, height, refresh_hz,
-                                               code, reason, &error)) {
+                                               code, reason, &error, &request_id)) {
                     control_protocol_failure("DisplayModeResult: " + error);
                     break;
                 }
                 {
                     std::lock_guard<std::mutex> lock(mutex);
+                    if (request_id != display_mode_sent_id ||
+                        (request_id != 0 && (request_id == display_mode_result_id ||
+                         index != display_mode_sent_index || width != display_mode_sent_width ||
+                         height != display_mode_sent_height || refresh_hz != display_mode_sent_refresh))) break;
+                    display_mode_result_id = request_id;
                     display_mode_result_index = index;
                     display_mode_result_width = width;
                     display_mode_result_height = height;
@@ -3907,6 +3949,18 @@ struct QuicSession::Impl {
                 cv.notify_all();
                 break;
             }
+            case ControlType::DisplayRecoveryState: {
+                if (role != Role::Client) break;
+                DisplayRecoveryState state;
+                if (!parse_display_recovery_state(payload, state, &error)) {
+                    control_protocol_failure("DisplayRecoveryState: " + error); break;
+                }
+                { std::lock_guard lock(mutex);
+                  if (!hello_ack_ready) break;
+                  display_recovery = std::move(state); display_recovery_ready = true; }
+                cv.notify_all();
+                break;
+            }
             case ControlType::SetDisplayFollow: {
                 if (role != Role::Server ||
                     (effective_permissions() & kPermissionInput) == 0) {
@@ -3916,13 +3970,15 @@ struct QuicSession::Impl {
                     break;
                 }
                 uint8_t flags = 0;
-                if (!parse_set_display_follow(payload, flags, &error)) {
+                uint64_t request_id = 0;
+                if (!parse_set_display_follow(payload, flags, &error, &request_id)) {
                     control_protocol_failure("SetDisplayFollow: " + error);
                     break;
                 }
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     display_follow_flags = flags;
+                    display_follow_request_id = request_id;
                     display_follow_request_ready = true;
                 }
                 cv.notify_all();
@@ -3939,8 +3995,19 @@ struct QuicSession::Impl {
                 }
                 {
                     std::lock_guard<std::mutex> lock(mutex);
-                    display_follow_state = std::move(state);
-                    display_follow_state_ready = true;
+                    if (state.request_id != 0) {
+                        if (state.request_id != display_follow_sent_id ||
+                            state.request_id == display_follow_result_id) break;
+                        display_follow_result_id = state.request_id;
+                    }
+                    // Keep one latest command reply and one host notification,
+                    // preserving their receive order. A revocation must not
+                    // overwrite a command completion or be hidden by it.
+                    display_follow_states.erase(std::remove_if(display_follow_states.begin(),
+                        display_follow_states.end(), [&](const auto& old) {
+                            return (old.request_id == 0) == (state.request_id == 0);
+                        }), display_follow_states.end());
+                    display_follow_states.push_back(std::move(state));
                     ++display_follow_states_seen;
                 }
                 cv.notify_all();
@@ -5812,8 +5879,13 @@ struct QuicSession::Impl {
             session_audit_ref.clear();
             display_switch_ready = false;
             display_switch_index = kDisplayAuto;
+            display_switch_request_id = 0;
+            display_switch_topology = display_modes_topology = set_display_mode_topology = 0;
             display_switch_result_ready = false;
             display_switch_result_index = 0;
+            display_switch_result_request_id = 0;
+            display_switch_sent_request_id = 0;
+            display_switch_sent_index = kDisplayAuto;
             display_switch_code = DisplaySwitchCode::Ok;
             display_switch_reason.clear();
             display_switch_results_seen = 0;
@@ -5825,14 +5897,24 @@ struct QuicSession::Impl {
             display_keyframe_requests.clear();
             display_modes_request_ready = false;
             display_modes_request_display = 0;
+            display_modes_request_id = display_modes_sent_id = 0;
+            display_modes_sent_index = 0;
             display_modes_ready = false;
             display_modes = DisplayModeList{};
+            display_recovery = {};
+            display_recovery_ready = false;
             display_mode_lists_seen = 0;
             set_display_mode_ready = false;
             set_display_mode_index = 0;
             set_display_mode_width = 0;
             set_display_mode_height = 0;
             set_display_mode_refresh = 0;
+            set_display_mode_request_id = display_mode_sent_id = display_mode_result_id = 0;
+            display_mode_sent_index = display_mode_sent_width = display_mode_sent_height = display_mode_sent_refresh = 0;
+            display_follow_request_id = display_follow_sent_id = display_follow_result_id = 0;
+            display_follow_request_ready = false;
+            display_follow_states.clear();
+            display_follow_states_seen = 0;
             display_mode_result_ready = false;
             display_mode_result_index = 0;
             display_mode_result_width = 0;
@@ -5907,6 +5989,7 @@ struct QuicSession::Impl {
             permission_ceiling = 0;
             permission_update_ready = false;
             permission_updates = 0;
+            microphone_permission_revocations = 0;
             hello_complete = false;
             peer_info = ServerInfo{};
             peer_stats = ClientStats{};
@@ -6988,6 +7071,11 @@ uint64_t QuicSession::permission_updates() const {
     return impl_->permission_updates;
 }
 
+uint64_t QuicSession::microphone_permission_revocations() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->microphone_permission_revocations;
+}
+
 void QuicSession::set_access_token(std::string token) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->server_config.access_token = std::move(token);
@@ -7240,33 +7328,39 @@ uint64_t QuicSession::stream_updates() const {
     return impl_->stream_updates;
 }
 
-Error QuicSession::request_display_switch(uint16_t display_index) {
+Error QuicSession::request_display_switch(uint16_t display_index, uint64_t request_id, std::optional<uint64_t> topology_revision) {
     Impl& impl = *impl_;
+    uint64_t revision = 0;
     if (impl.role != Impl::Role::Client) {
         return Error(Status::InvalidCall, "request_display_switch is a client operation");
     }
     {
         std::lock_guard<std::mutex> lock(impl.mutex);
+        revision = topology_revision.value_or(impl.peer_info.display_topology_revision);
         if (!impl.hello_complete) {
             return Error(Status::InvalidCall, "the handshake has not completed");
         }
         if (impl.client_config.session_mode != SessionMode::Desktop) {
             return Error(Status::InvalidCall, "display selection requires a desktop session");
         }
+        impl.display_switch_sent_request_id = request_id;
+        impl.display_switch_sent_index = display_index;
     }
-    return impl.send_bytes(impl.control.load(), make_switch_display(display_index),
+    return impl.send_bytes(impl.control.load(), make_switch_display(display_index, request_id, revision),
                            QUIC_SEND_FLAG_NONE);
 }
 
-Error QuicSession::request_capture_displays(const CaptureDisplaysRequest& request) {
+Error QuicSession::request_capture_displays(const CaptureDisplaysRequest& request, std::optional<uint64_t> topology_revision) {
     auto& impl = *impl_;
+    auto tracked = request;
     if (impl.role != Impl::Role::Client) return Error(Status::InvalidCall, "capture displays is a client operation");
     {
         std::lock_guard<std::mutex> lock(impl.mutex);
+        tracked.topology_revision = topology_revision.value_or(request.topology_revision ? request.topology_revision : impl.peer_info.display_topology_revision);
         if (!impl.hello_complete || impl.client_config.session_mode != SessionMode::Desktop)
             return Error(Status::InvalidCall, "display subscriptions require a desktop handshake");
     }
-    auto message = make_capture_displays(request);
+    auto message = make_capture_displays(tracked);
     if (message.empty()) return Error(Status::InvalidCall, "too many display indices");
     return impl.send_bytes(impl.control.load(), std::move(message), QUIC_SEND_FLAG_NONE);
 }
@@ -7441,12 +7535,13 @@ void QuicSession::cancel_screenshot() {
 }
 
 bool QuicSession::take_display_switch_result(uint16_t& display_index, DisplaySwitchCode& code,
-                                             std::string& reason) {
+                                             std::string& reason, uint64_t* request_id) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (!impl_->display_switch_result_ready) {
         return false;
     }
     display_index = impl_->display_switch_result_index;
+    if (request_id) *request_id = impl_->display_switch_result_request_id;
     code = impl_->display_switch_code;
     reason = impl_->display_switch_reason;
     impl_->display_switch_result_ready = false;
@@ -7458,18 +7553,25 @@ uint64_t QuicSession::display_switch_results() const {
     return impl_->display_switch_results_seen;
 }
 
-Error QuicSession::request_display_modes(uint16_t display_index) {
+Error QuicSession::request_display_modes(uint16_t display_index, uint64_t request_id, std::optional<uint64_t> topology_revision) {
     Impl& impl = *impl_;
+    uint64_t revision = 0;
     if (impl.role != Impl::Role::Client) {
         return Error(Status::InvalidCall, "request_display_modes is a client operation");
     }
     {
         std::lock_guard<std::mutex> lock(impl.mutex);
+        revision = topology_revision.value_or(impl.peer_info.display_topology_revision);
         if (!impl.hello_complete) {
             return Error(Status::InvalidCall, "the handshake has not completed");
         }
     }
-    return impl.send_bytes(impl.control.load(), make_list_display_modes(display_index),
+    {
+        std::lock_guard lock(impl.mutex);
+        impl.display_modes_sent_id = request_id;
+        impl.display_modes_sent_index = display_index;
+    }
+    return impl.send_bytes(impl.control.load(), make_list_display_modes(display_index, request_id, revision),
                            QUIC_SEND_FLAG_NONE);
 }
 
@@ -7489,13 +7591,15 @@ uint64_t QuicSession::display_mode_lists() const {
 }
 
 Error QuicSession::request_set_display_mode(uint16_t display_index, uint16_t width,
-                                            uint16_t height, uint16_t refresh_hz) {
+                                            uint16_t height, uint16_t refresh_hz, uint64_t request_id, std::optional<uint64_t> topology_revision) {
     Impl& impl = *impl_;
+    uint64_t revision = 0;
     if (impl.role != Impl::Role::Client) {
         return Error(Status::InvalidCall, "request_set_display_mode is a client operation");
     }
     {
         std::lock_guard<std::mutex> lock(impl.mutex);
+        revision = topology_revision.value_or(impl.peer_info.display_topology_revision);
         if (!impl.hello_complete) {
             return Error(Status::InvalidCall, "the handshake has not completed");
         }
@@ -7503,19 +7607,28 @@ Error QuicSession::request_set_display_mode(uint16_t display_index, uint16_t wid
             return Error(Status::PermissionDenied, "input is disabled by the host");
         }
     }
+    {
+        std::lock_guard lock(impl.mutex);
+        impl.display_mode_sent_id = request_id;
+        impl.display_mode_sent_index = display_index;
+        impl.display_mode_sent_width = width;
+        impl.display_mode_sent_height = height;
+        impl.display_mode_sent_refresh = refresh_hz;
+    }
     return impl.send_bytes(impl.control.load(),
-                           make_set_display_mode(display_index, width, height, refresh_hz),
+                           make_set_display_mode(display_index, width, height, refresh_hz, request_id, revision),
                            QUIC_SEND_FLAG_NONE);
 }
 
 bool QuicSession::take_display_mode_result(uint16_t& display_index, uint16_t& width,
                                            uint16_t& height, uint16_t& refresh_hz,
-                                           DisplayModeCode& code, std::string& reason) {
+                                           DisplayModeCode& code, std::string& reason, uint64_t* request_id) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (!impl_->display_mode_result_ready) {
         return false;
     }
     display_index = impl_->display_mode_result_index;
+    if (request_id) *request_id = impl_->display_mode_result_id;
     width = impl_->display_mode_result_width;
     height = impl_->display_mode_result_height;
     refresh_hz = impl_->display_mode_result_refresh;
@@ -8303,18 +8416,20 @@ bool QuicSession::take_keyframe_request() {
     return requested;
 }
 
-bool QuicSession::take_display_switch_request(uint16_t& display_index) {
+bool QuicSession::take_display_switch_request(uint16_t& display_index, uint64_t* request_id, uint64_t* topology_revision) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (!impl_->display_switch_ready) {
         return false;
     }
+    if (topology_revision) *topology_revision = impl_->display_switch_topology;
     display_index = impl_->display_switch_index;
+    if (request_id) *request_id = impl_->display_switch_request_id;
     impl_->display_switch_ready = false;
     return true;
 }
 
 Error QuicSession::send_display_switch_result(uint16_t display_index, DisplaySwitchCode code,
-                                              const std::string& reason) {
+                                              const std::string& reason, uint64_t request_id) {
     Impl& impl = *impl_;
     if (impl.role != Impl::Role::Server) {
         return Error(Status::InvalidCall, "send_display_switch_result is a server operation");
@@ -8323,16 +8438,18 @@ Error QuicSession::send_display_switch_result(uint16_t display_index, DisplaySwi
         return Error(Status::InvalidCall, "the stream is not open");
     }
     return impl.send_bytes(impl.control.load(),
-                           make_display_switch_result(display_index, code, reason),
+                           make_display_switch_result(display_index, code, reason, request_id),
                            QUIC_SEND_FLAG_NONE);
 }
 
-bool QuicSession::take_list_display_modes_request(uint16_t& display_index) {
+bool QuicSession::take_list_display_modes_request(uint16_t& display_index, uint64_t* request_id, uint64_t* topology_revision) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (!impl_->display_modes_request_ready) {
         return false;
     }
+    if (topology_revision) *topology_revision = impl_->display_modes_topology;
     display_index = impl_->display_modes_request_display;
+    if (request_id) *request_id = impl_->display_modes_request_id;
     impl_->display_modes_request_ready = false;
     return true;
 }
@@ -8349,13 +8466,31 @@ Error QuicSession::send_display_modes(const DisplayModeList& list) {
                            QUIC_SEND_FLAG_NONE);
 }
 
+Error QuicSession::send_display_recovery_state(const DisplayRecoveryState& state) {
+    auto& impl = *impl_;
+    if (impl.role != Impl::Role::Server || !impl.announced)
+        return Error(Status::InvalidCall, "display recovery requires an announced host session");
+    const auto bytes = make_display_recovery_state(state);
+    if (bytes.empty()) return Error(Status::InvalidCall, "invalid display recovery state");
+    return impl.send_bytes(impl.control.load(), bytes, QUIC_SEND_FLAG_NONE);
+}
+bool QuicSession::take_display_recovery_state(DisplayRecoveryState& state) {
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->display_recovery_ready) return false;
+    state = impl_->display_recovery;
+    impl_->display_recovery_ready = false;
+    return true;
+}
+
 bool QuicSession::take_set_display_mode_request(uint16_t& display_index, uint16_t& width,
-                                                uint16_t& height, uint16_t& refresh_hz) {
+                                                uint16_t& height, uint16_t& refresh_hz, uint64_t* request_id, uint64_t* topology_revision) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (!impl_->set_display_mode_ready) {
         return false;
     }
+    if (topology_revision) *topology_revision = impl_->set_display_mode_topology;
     display_index = impl_->set_display_mode_index;
+    if (request_id) *request_id = impl_->set_display_mode_request_id;
     width = impl_->set_display_mode_width;
     height = impl_->set_display_mode_height;
     refresh_hz = impl_->set_display_mode_refresh;
@@ -8365,7 +8500,7 @@ bool QuicSession::take_set_display_mode_request(uint16_t& display_index, uint16_
 
 Error QuicSession::send_display_mode_result(uint16_t display_index, uint16_t width,
                                             uint16_t height, uint16_t refresh_hz,
-                                            DisplayModeCode code, const std::string& reason) {
+                                            DisplayModeCode code, const std::string& reason, uint64_t request_id) {
     Impl& impl = *impl_;
     if (impl.role != Impl::Role::Server) {
         return Error(Status::InvalidCall, "send_display_mode_result is a server operation");
@@ -8375,21 +8510,22 @@ Error QuicSession::send_display_mode_result(uint16_t display_index, uint16_t wid
     }
     return impl.send_bytes(impl.control.load(),
                            make_display_mode_result(display_index, width, height, refresh_hz,
-                                                    code, reason),
+                                                    code, reason, request_id),
                            QUIC_SEND_FLAG_NONE);
 }
 
-bool QuicSession::take_display_follow_request(uint8_t& flags) {
+bool QuicSession::take_display_follow_request(uint8_t& flags, uint64_t* request_id) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (!impl_->display_follow_request_ready) {
         return false;
     }
     flags = impl_->display_follow_flags;
+    if (request_id) *request_id = impl_->display_follow_request_id;
     impl_->display_follow_request_ready = false;
     return true;
 }
 
-Error QuicSession::request_display_follow(uint8_t flags) {
+Error QuicSession::request_display_follow(uint8_t flags, uint64_t request_id) {
     Impl& impl = *impl_;
     if (impl.role != Impl::Role::Client) {
         return Error(Status::InvalidCall, "request_display_follow is a client operation");
@@ -8403,17 +8539,21 @@ Error QuicSession::request_display_follow(uint8_t flags) {
             return Error(Status::PermissionDenied, "input is disabled by the host");
         }
     }
-    return impl.send_bytes(impl.control.load(), make_set_display_follow(flags),
+    {
+        std::lock_guard lock(impl.mutex);
+        impl.display_follow_sent_id = request_id;
+    }
+    return impl.send_bytes(impl.control.load(), make_set_display_follow(flags, request_id),
                            QUIC_SEND_FLAG_NONE);
 }
 
 bool QuicSession::take_display_follow_state(DisplayFollowState& state) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    if (!impl_->display_follow_state_ready) {
+    if (impl_->display_follow_states.empty()) {
         return false;
     }
-    state = impl_->display_follow_state;
-    impl_->display_follow_state_ready = false;
+    state = std::move(impl_->display_follow_states.front());
+    impl_->display_follow_states.pop_front();
     return true;
 }
 

@@ -1,5 +1,6 @@
 #include "chast/machine_state_security.h"
 #include "machine_state_security_policy.h"
+#include "portable_helper_recovery.h"
 
 #include <windows.h>
 #include <aclapi.h>
@@ -11,6 +12,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -315,6 +317,314 @@ void test_trust_checks_do_not_create_missing_state() {
         "checking a missing machine-state file does not create it");
 }
 
+void test_open_handle_file_hardening_avoids_share_conflict() {
+    TempDirectory temp = make_temp_directory(L"chast-state-open-handle");
+    check(!temp.path.empty(), "temporary open-handle fixture is created");
+    if (temp.path.empty()) return;
+
+    const auto state = temp.path / L"chast";
+    const auto handle_state = temp.path / L"handle-hardening";
+    std::string error;
+    check(chast::harden_machine_state_directory(state.wstring(), &error),
+        "the recovery root uses a trusted isolated directory");
+    check(chast::harden_machine_state_directory(handle_state.wstring(), &error),
+        "the open-handle fixture uses a separate trusted isolated directory");
+    if (!std::filesystem::exists(state) ||
+        !std::filesystem::exists(handle_state)) return;
+
+    const auto file_path = handle_state / L"helper.intent";
+    HANDLE file = CreateFileW(file_path.c_str(),
+        GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER | DELETE,
+        FILE_SHARE_READ, nullptr, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    check(file != INVALID_HANDLE_VALUE,
+        "recovery file is created with an exclusive no-follow transaction handle");
+    if (file == INVALID_HANDLE_VALUE) return;
+
+    constexpr char payload[] = "isolated-recovery-intent";
+    DWORD written = 0;
+    const bool flushed = WriteFile(file, payload, sizeof(payload), &written, nullptr) &&
+        written == sizeof(payload) && FlushFileBuffers(file);
+    check(flushed, "the recovery fixture payload is written and flushed");
+    if (!flushed) {
+        CloseHandle(file);
+        return;
+    }
+
+    HANDLE path_reopen = CreateFileW(file_path.c_str(),
+        GENERIC_READ | READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    const DWORD path_reopen_error = path_reopen == INVALID_HANDLE_VALUE
+        ? GetLastError() : ERROR_SUCCESS;
+    if (path_reopen != INVALID_HANDLE_VALUE) CloseHandle(path_reopen);
+    check(path_reopen == INVALID_HANDLE_VALUE &&
+              path_reopen_error == ERROR_SHARING_VIOLATION,
+        "the prior path-based hardener's WRITE_OWNER reopen conflicts with the live transaction handle");
+
+    const bool path_hardened = chast::harden_machine_state_file(
+        file_path.wstring(), &error);
+    check(!path_hardened && error.find("(error 32)") != std::string::npos,
+        "path-based hardening fails closed on the expected sharing violation");
+
+    const bool hardened = chast::harden_machine_state_file_handle(
+        file, file_path.wstring(), &error);
+    if (!hardened) std::printf("open-handle hardening detail: %s\n", error.c_str());
+    check(hardened,
+        "the ACL hardener secures the already-open handle without reopening the path");
+    check(chast::machine_state_file_handle_trusted(file, &error),
+        "the hardened transaction handle passes the machine-state trust check");
+    CloseHandle(file);
+    check(chast::machine_state_file_trusted(file_path.wstring(), &error),
+        "the published file path remains trusted after the transaction handle closes");
+
+    chast::host::PortableHelperInstanceId instance_id{};
+    chast::host::PortableHelperProcessIdentity parent;
+    chast::host::PortableHelperServiceSpec spec;
+    std::wstring staging_directory, executable_path;
+    const bool spec_ready =
+        chast::host::generate_portable_helper_instance_id(&instance_id, &error) &&
+        chast::host::portable_helper_staging_paths(
+            instance_id, &staging_directory, &executable_path, &error) &&
+        chast::host::current_portable_helper_process_identity(&parent, &error) &&
+        chast::host::make_portable_helper_service_spec(
+            instance_id, executable_path, parent, &spec, &error);
+    if (!spec_ready) std::printf("recovery spec fixture detail: %s\n", error.c_str());
+    check(spec_ready, "a canonical recovery spec is built without machine staging");
+    if (!spec_ready) return;
+
+    auto malformed_id = instance_id;
+    malformed_id[0] ^= 0xff;
+    chast::host::PortableHelperServiceSpec malformed_spec;
+    std::wstring malformed_staging_directory, malformed_executable_path;
+    const bool malformed_spec_ready =
+        chast::host::portable_helper_staging_paths(
+            malformed_id, &malformed_staging_directory,
+            &malformed_executable_path, &error) &&
+        chast::host::make_portable_helper_service_spec(
+            malformed_id, malformed_executable_path, parent,
+            &malformed_spec, &error);
+    check(malformed_spec_ready,
+        "a second canonical recovery spec is available for malformed-intent conflict coverage");
+    if (!malformed_spec_ready) return;
+
+    auto intent_only_id = instance_id;
+    intent_only_id[1] ^= 0x33;
+    chast::host::PortableHelperServiceSpec intent_only_spec;
+    std::wstring intent_only_staging_directory, intent_only_executable_path;
+    const bool intent_only_spec_ready =
+        chast::host::portable_helper_staging_paths(
+            intent_only_id, &intent_only_staging_directory,
+            &intent_only_executable_path, &error) &&
+        chast::host::make_portable_helper_service_spec(
+            intent_only_id, intent_only_executable_path, parent,
+            &intent_only_spec, &error);
+    check(intent_only_spec_ready,
+        "a third canonical recovery spec is available for intent-only crash recovery coverage");
+    if (!intent_only_spec_ready) return;
+
+    const auto harden_recovery_handle = [](
+        const std::wstring& path, void* handle, std::string* message) {
+        return chast::harden_machine_state_file_handle(handle, path, message);
+    };
+    const auto verify_recovery_path = [](
+        const std::wstring& path, std::string* message) {
+        return chast::machine_state_file_trusted(path, message);
+    };
+    constexpr wchar_t hex[] = L"0123456789abcdef";
+    const auto instance_name_for = [&](const auto& id) {
+        std::wstring name;
+        for (uint8_t byte : id) {
+            name.push_back(hex[byte >> 4]);
+            name.push_back(hex[byte & 0x0f]);
+        }
+        return name;
+    };
+    const std::wstring instance_name = instance_name_for(instance_id);
+    const std::wstring malformed_name = instance_name_for(malformed_id);
+    const std::wstring intent_only_name = instance_name_for(intent_only_id);
+    const auto instance_directory = state / instance_name;
+    check(CreateDirectoryW(instance_directory.c_str(), nullptr) != FALSE,
+        "a canonical instance directory is created beneath the recovery root");
+    check(chast::harden_machine_state_directory(instance_directory.wstring(), &error),
+        "the actual recovery instance directory is hardened and trusted");
+    const auto malformed_instance_directory = state / malformed_name;
+    check(CreateDirectoryW(malformed_instance_directory.c_str(), nullptr) != FALSE,
+        "a second canonical instance directory is created for a malformed intent case");
+    check(chast::harden_machine_state_directory(
+              malformed_instance_directory.wstring(), &error),
+        "the malformed-intent instance record directory is hardened and trusted");
+    const auto malformed_intent_directory = state / (malformed_name + L".intent");
+    check(CreateDirectoryW(malformed_intent_directory.c_str(), nullptr) != FALSE,
+        "a directory entry occupies the second instance's final-intent path");
+    check(chast::harden_machine_state_directory(
+              malformed_intent_directory.wstring(), &error),
+        "the intent-shaped directory fixture is also protected in the isolated root");
+
+    const auto intent_path = (state / (instance_name + L".intent")).wstring();
+    const auto intent_only_path =
+        (state / (intent_only_name + L".intent")).wstring();
+    const auto record_path = (instance_directory / L"recovery.dat").wstring();
+    const auto malformed_record_path =
+        (malformed_instance_directory / L"recovery.dat").wstring();
+    const auto persist_real_file = [&](
+        const chast::host::PortableHelperServiceSpec& file_spec,
+        const std::wstring& path) {
+        return chast::host::detail::persist_portable_helper_recovery_file(
+            file_spec, path, path + L".tmp", harden_recovery_handle,
+            verify_recovery_path, &error);
+    };
+    const bool intent_persisted = persist_real_file(spec, intent_path);
+    if (!intent_persisted)
+        std::printf("recovery intent persistence detail: %s\n", error.c_str());
+    check(intent_persisted,
+        "the production intent writer hardens the real handle and atomically publishes under the isolated recovery root");
+    const bool intent_only_persisted =
+        persist_real_file(intent_only_spec, intent_only_path);
+    if (!intent_only_persisted)
+        std::printf("intent-only persistence detail: %s\n", error.c_str());
+    check(intent_only_persisted &&
+              !std::filesystem::exists(state / intent_only_name),
+        "a durable intent is published before its instance directory to model an interrupted staging transaction");
+    const bool record_persisted = persist_real_file(spec, record_path);
+    if (!record_persisted)
+        std::printf("recovery record persistence detail: %s\n", error.c_str());
+    check(record_persisted,
+        "the production recovery-record writer applies real ACL hardening inside the instance directory");
+    const bool malformed_record_persisted =
+        persist_real_file(malformed_spec, malformed_record_path);
+    if (!malformed_record_persisted)
+        std::printf("malformed-instance record persistence detail: %s\n", error.c_str());
+    check(malformed_record_persisted,
+        "a second real recovery.dat is present beneath the instance with a malformed intent entry");
+
+    auto orphan_temp_id = instance_id;
+    orphan_temp_id[0] ^= 0x55;
+    const std::wstring orphan_temp_name = instance_name_for(orphan_temp_id);
+    const auto orphan_temp_path = state / (orphan_temp_name + L".intent.tmp");
+    const auto conflicting_temp_path = state / (malformed_name + L".intent.tmp");
+    const auto create_interrupted_temp = [&](const std::filesystem::path& path) {
+        HANDLE interrupted = CreateFileW(path.c_str(), GENERIC_WRITE,
+            FILE_SHARE_READ, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (interrupted == INVALID_HANDLE_VALUE) return false;
+        constexpr char bytes[] = "interrupted recovery write";
+        DWORD count = 0;
+        const bool written = WriteFile(interrupted, bytes, sizeof(bytes), &count, nullptr) &&
+            count == sizeof(bytes) && FlushFileBuffers(interrupted);
+        CloseHandle(interrupted);
+        return written;
+    };
+    check(create_interrupted_temp(orphan_temp_path),
+        "an orphan recovery temp is durably written to the isolated root");
+    check(create_interrupted_temp(conflicting_temp_path),
+        "a second temp is durably written beside a malformed final-intent entry");
+
+    size_t intent_reads = 0;
+    chast::host::detail::PortableHelperRecoveryRootEntries entries;
+    const bool enumerated = chast::host::detail::enumerate_portable_helper_recovery_root(
+        state.wstring(),
+        [&](const chast::host::PortableHelperInstanceId& id,
+            chast::host::PortableHelperServiceSpec* intent,
+            std::string* read_error) {
+            ++intent_reads;
+            if ((id != instance_id && id != intent_only_id) || intent == nullptr) {
+                if (read_error) *read_error = "unexpected isolated recovery intent identity";
+                return false;
+            }
+            const auto path =
+                (state / (instance_name_for(id) + L".intent")).wstring();
+            return chast::host::detail::load_portable_helper_recovery_file(
+                path, intent, verify_recovery_path, read_error);
+        }, {}, &entries, &error);
+    check(enumerated && entries.directories.size() == 2 &&
+              entries.intents.size() == 2 &&
+              entries.intent_temporaries.size() == 2 &&
+              entries.invalid_intents.contains(malformed_name) &&
+              entries.report.invalid == 1 && intent_reads == 2,
+        "the production root enumerator decodes valid and intent-only files and rejects the real intent-shaped directory");
+
+    size_t record_reads = 0;
+    std::vector<chast::host::PortableHelperServiceSpec> selected;
+    chast::host::PortableHelperRecoveryReport selection_report;
+    const bool selected_ok = chast::host::detail::select_portable_helper_recovery_records(
+        entries.directories, entries.intents, entries.invalid_intents,
+        [&](const chast::host::PortableHelperInstanceId& id,
+            const chast::host::PortableHelperServiceSpec* expected,
+            chast::host::PortableHelperServiceSpec* actual,
+            std::string* read_error) {
+            ++record_reads;
+            if (id != instance_id || expected == nullptr || actual == nullptr)
+                return chast::host::detail::PortableHelperRecoveryRecordState::Invalid;
+            if (!chast::host::detail::load_portable_helper_recovery_file(
+                    record_path, actual, verify_recovery_path, read_error))
+                return chast::host::detail::PortableHelperRecoveryRecordState::Invalid;
+            std::vector<uint8_t> expected_bytes, actual_bytes;
+            if (!chast::host::encode_portable_helper_recovery_record(
+                    *expected, &expected_bytes, read_error) ||
+                !chast::host::encode_portable_helper_recovery_record(
+                    *actual, &actual_bytes, read_error) ||
+                expected_bytes != actual_bytes)
+                return chast::host::detail::PortableHelperRecoveryRecordState::Invalid;
+            return chast::host::detail::PortableHelperRecoveryRecordState::Valid;
+        }, &selected, &selection_report, &error);
+    bool selected_valid = false;
+    bool selected_intent_only = false;
+    for (const auto& selected_spec : selected) {
+        selected_valid = selected_valid || selected_spec.instance_id == instance_id;
+        selected_intent_only = selected_intent_only ||
+            selected_spec.instance_id == intent_only_id;
+    }
+    check(selected_ok && selected.size() == 2 && record_reads == 1 &&
+              selection_report.invalid == 0 && selection_report.pending == 0 &&
+              selected_valid && selected_intent_only,
+        "the production selector pairs the real ACL record, recovers durable intent-only state, and skips the malformed-intent record");
+
+    std::set<std::wstring> directory_keys;
+    for (const auto& [key, ignored] : entries.directories) {
+        (void)ignored;
+        directory_keys.insert(key);
+    }
+    std::set<std::wstring> intent_keys = entries.invalid_intents;
+    for (const auto& [key, ignored] : entries.intents) {
+        (void)ignored;
+        intent_keys.insert(key);
+    }
+    size_t hardened_temps = 0;
+    size_t verified_temps = 0;
+    size_t removed_temps = 0;
+    size_t removed_temp_count = 0;
+    chast::host::PortableHelperRecoveryReport temp_cleanup_report;
+    const bool temps_cleaned =
+        chast::host::detail::cleanup_stale_portable_helper_intent_temporaries(
+            entries.intent_temporaries, directory_keys, intent_keys,
+            [&](const std::wstring& path, std::string* cleanup_error) {
+                return chast::host::detail::harden_and_remove_interrupted_recovery_file(
+                    path,
+                    [&](const std::wstring& file, std::string* action_error) {
+                        ++hardened_temps;
+                        return chast::harden_machine_state_file(file, action_error);
+                    },
+                    [&](const std::wstring& file, std::string* action_error) {
+                        ++verified_temps;
+                        return chast::machine_state_file_trusted(file, action_error);
+                    },
+                    [&](const std::wstring& file, std::string* action_error) {
+                        ++removed_temps;
+                        std::error_code remove_error;
+                        const bool removed = std::filesystem::remove(file, remove_error);
+                        if (remove_error && action_error)
+                            *action_error = remove_error.message();
+                        return removed && !remove_error;
+                    }, cleanup_error);
+            }, &temp_cleanup_report, &removed_temp_count, &error);
+    check(temps_cleaned && hardened_temps == 1 && verified_temps == 1 &&
+              removed_temps == 1 && removed_temp_count == 1 &&
+              temp_cleanup_report.invalid == 1 && temp_cleanup_report.pending == 0 &&
+              !std::filesystem::exists(orphan_temp_path) &&
+              std::filesystem::exists(conflicting_temp_path),
+        "actual ACL stale-temp cleanup hardens/removes only the orphan and preserves the malformed-intent conflict");
+}
+
 std::string read_text(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(input), {});
@@ -539,6 +849,7 @@ int main(int argc, char** argv) {
     if (argc != 1) return 2;
     test_owner_policy();
     test_trust_checks_do_not_create_missing_state();
+    test_open_handle_file_hardening_avoids_share_conflict();
     test_legacy_inherited_acl_migrates();
     test_untrusted_entries_fail_closed();
     test_reparse_points_are_rejected();

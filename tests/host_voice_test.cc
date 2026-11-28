@@ -400,6 +400,8 @@ int main() {
         check(viewer != nullptr, "the desktop viewer is admitted");
         if (viewer) {
             check(info.microphone_enabled, "the viewer is offered the microphone");
+            check(viewer->microphone_permission_revocations() == 0,
+                  "a new connection has no microphone revocations");
             const bool streaming = wait_for([&] {
                 return host->status().state == chast::HostState::Streaming;
             }, std::chrono::seconds(5));
@@ -607,6 +609,27 @@ int main() {
                     },
                     std::chrono::seconds(3));
                 check(closed, "the viewer is told the call closed");
+                check(viewer->microphone_permission_revocations() == 1,
+                      "transport remembers the first microphone revocation");
+                host->set_permissions(chast::kPermissionAll);
+                check(wait_for([&] {
+                    return (viewer->permissions() & chast::kPermissionMicrophone) != 0;
+                }, std::chrono::seconds(3)), "restore microphone consent");
+                check(viewer->microphone_permission_revocations() == 1,
+                      "restoring consent preserves the revocation counter");
+                host->set_permissions(chast::kPermissionAll & ~chast::kPermissionMicrophone);
+                check(wait_for([&] {
+                    return viewer->microphone_permission_revocations() == 2;
+                }, std::chrono::seconds(3)), "observe a second microphone revocation");
+                host->set_permissions(chast::kPermissionAll);
+                check(wait_for([&] {
+                    return (viewer->permissions() & chast::kPermissionMicrophone) != 0;
+                }, std::chrono::seconds(3)), "restore the second consent");
+                chast::PermissionMask latest = 0;
+                check(viewer->take_permission_update(latest) &&
+                          (latest & chast::kPermissionMicrophone) != 0 &&
+                          viewer->microphone_permission_revocations() == 2,
+                      "coalesced grants cannot erase intervening revocations");
             }
             chast::ClientStats stats;
             viewer->finish_client(stats, std::chrono::seconds(5));

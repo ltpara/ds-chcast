@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <condition_variable>
 #include <cmath>
@@ -159,12 +160,12 @@ struct SyntheticAudioMetrics {
 
 class SyntheticSilentLoopback final : public chast::ILoopbackCapture {
 public:
-    explicit SyntheticSilentLoopback(std::shared_ptr<SyntheticAudioMetrics> metrics)
+    explicit SyntheticSilentLoopback(std::shared_ptr<SyntheticAudioMetrics> metrics, uint16_t channels = 2)
         : metrics_(std::move(metrics)) {
         chast::AudioEncoderConfig config;
         config.codec = chast::AudioCodec::Opus;
         config.sample_rate = 48000;
-        config.channels = 2;
+        config.channels = channels;
         config.bitrate = 64000;
         encoder_ = chast::create_opus_encoder(config, &error_);
         if (!encoder_) {
@@ -324,10 +325,13 @@ struct ViewerPlaybackMetrics {
 
 class ViewerMetricsPlayer final : public chast::IAudioPlayer {
 public:
-    explicit ViewerMetricsPlayer(std::shared_ptr<ViewerPlaybackMetrics> metrics)
-        : metrics_(std::move(metrics)) {}
+    explicit ViewerMetricsPlayer(std::shared_ptr<ViewerPlaybackMetrics> metrics,
+                                 std::shared_ptr<std::atomic<bool>> failure = {},
+                                 std::function<void()> on_start = {})
+        : metrics_(std::move(metrics)), failure_(std::move(failure)), on_start_(std::move(on_start)) {}
 
     chast::Error start() override {
+        if (on_start_) on_start_();
         running_.store(true, std::memory_order_relaxed);
         return chast::Error::success();
     }
@@ -367,10 +371,14 @@ public:
         return result;
     }
 
-    std::string error() const override { return {}; }
+    std::string error() const override {
+        return failure_ && failure_->load() ? "injected output removal" : std::string{};
+    }
 
 private:
     std::shared_ptr<ViewerPlaybackMetrics> metrics_;
+    std::shared_ptr<std::atomic<bool>> failure_;
+    std::function<void()> on_start_;
     std::atomic<bool> running_{false};
 };
 
@@ -2582,6 +2590,9 @@ int host_recording_probe(bool viewer_session_isolation = false,
         if (viewer_session_isolation) {
             configure = [](chast::HostServerConfig& config) {
                 config.settings.allow_record = true;
+                // Grant the bit to exercise stale consent after Stop(), but
+                // never enable microphone capture or voice during this probe.
+                config.settings.allow_microphone = true;
             };
         }
         host = start_host(utf8(root / "share"), port, &error, false, {}, {}, {},
@@ -2628,6 +2639,72 @@ int host_recording_probe(bool viewer_session_isolation = false,
                         second->Snapshot().audio_aec == true &&
                         second->Snapshot().audio_noise_suppression == false,
                     "audio-processing state is isolated by viewer engine");
+
+            require(!first->SetAudioProcessing(std::nullopt, std::nullopt),
+                    "an empty audio-processing patch is rejected");
+            require(first->SetAudioProcessing(std::nullopt, false) &&
+                        !first->Snapshot().audio_aec &&
+                        !first->Snapshot().audio_noise_suppression &&
+                        first->SetAudioProcessing(true, std::nullopt) &&
+                        first->Snapshot().audio_aec &&
+                        !first->Snapshot().audio_noise_suppression,
+                    "partial updates preserve the other native processing switch");
+
+            // Two display windows can submit different switches before either
+            // has polled the other's state. Apply both directly to the engine.
+            constexpr int rounds = 64;
+            std::barrier phase(3);
+            std::atomic<bool> patches_applied{true};
+            auto patch = [&](bool aec) {
+                for (int i = 0; i < rounds; ++i) {
+                    phase.arrive_and_wait();
+                    if (!first->SetAudioProcessing(
+                            aec ? std::optional<bool>(false) : std::nullopt,
+                            aec ? std::nullopt : std::optional<bool>(false))) {
+                        patches_applied.store(false);
+                    }
+                    phase.arrive_and_wait();
+                }
+            };
+            std::thread aec_writer(patch, true), noise_writer(patch, false);
+            bool merged = true;
+            for (int i = 0; i < rounds; ++i) {
+                merged &= first->SetAudioProcessing(true, true);
+                phase.arrive_and_wait();
+                phase.arrive_and_wait();
+                const auto state = first->Snapshot();
+                merged &= !state.audio_aec && !state.audio_noise_suppression;
+            }
+            aec_writer.join();
+            noise_writer.join();
+            require(merged && patches_applied.load(),
+                    "64 concurrent per-switch updates retain both changes");
+
+            std::atomic<bool> writing{true};
+            std::thread pair_writer([&] {
+                for (int i = 0; i < 4096; ++i) {
+                    if (!first->SetAudioProcessing((i & 1) != 0, (i & 1) != 0))
+                        patches_applied.store(false);
+                }
+                writing.store(false);
+            });
+            bool coherent = true;
+            size_t snapshots = 0;
+            do {
+                const auto state = first->Snapshot();
+                coherent &= state.audio_aec == state.audio_noise_suppression;
+                ++snapshots;
+            } while (writing.load());
+            pair_writer.join();
+            require(coherent && patches_applied.load(),
+                    "paired updates and snapshots stay coherent under contention");
+            require(second->Snapshot().audio_aec &&
+                        !second->Snapshot().audio_noise_suppression,
+                    "processing patches never change another viewer engine");
+            require(first->SetAudioProcessing(false, true),
+                    "restore the first viewer's independent processing choices");
+            std::printf("viewer-session-isolation: 64 concurrent patches and %zu coherent snapshots passed; microphone capture remained disabled\n",
+                        snapshots);
 
             require(first->SetRecording(true, utf8(first_viewer_recordings)) &&
                         second->SetRecording(true, utf8(second_viewer_recordings)),
@@ -2676,7 +2753,19 @@ int host_recording_probe(bool viewer_session_isolation = false,
             require(!first->Snapshot().recording && !second->Snapshot().recording,
                     "viewer-side recorders remain off");
         }
-        first->Stop(); first.reset();
+        first->Stop();
+        if (viewer_session_isolation) {
+            const bool microphone_after_stop = first->SetMicrophone(true);
+            const bool voice_after_stop = first->SetVoiceCall(true);
+            require(!microphone_after_stop && !voice_after_stop,
+                    "stopped viewer rejects stale microphone/voice enable requests: mic=" +
+                        std::to_string(microphone_after_stop) + " voice=" +
+                        std::to_string(voice_after_stop));
+            require(!first->SetAudioProcessing(true, std::nullopt) &&
+                        !first->SetAudioProcessing(std::nullopt, false),
+                    "stopped viewer rejects partial processing updates");
+        }
+        first.reset();
         const auto before = second->Snapshot().received;
         require(wait_frames(*second, before), "remaining viewer survives the first viewer leaving");
         std::this_thread::sleep_for(1100ms);
@@ -3086,6 +3175,840 @@ int media_window_host(const fs::path& directory, bool multi_display = false) {
     if (host) host->stop();
     if (uninitialize_com) CoUninitialize();
     return result;
+}
+
+// Hold a slow device factory until its request is cancelled/replaced/stopped.
+// These endpoints only count lifecycle calls; they never open physical audio.
+struct MediaLifecycleGate {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool entered = false;
+    bool released = false;
+    std::atomic<bool> timed_out{false};
+    std::atomic<unsigned> created{0};
+    std::atomic<unsigned> first_started{0};
+    std::atomic<unsigned> later_started{0};
+    std::atomic<unsigned> first_destroyed{0};
+    std::atomic<unsigned> active{0};
+    std::vector<chast::MicrophoneCaptureConfig> microphone_configs;
+
+    unsigned create() {
+        const auto id = ++created;
+        if (id == 1) {
+            std::unique_lock lock(mutex);
+            entered = true;
+            changed.notify_all();
+            if (!changed.wait_for(lock, 10s, [&] { return released; })) timed_out = true;
+        }
+        return id;
+    }
+    bool wait_entered() {
+        std::unique_lock lock(mutex);
+        return changed.wait_for(lock, 5s, [&] { return entered; });
+    }
+    void release() {
+        std::lock_guard lock(mutex);
+        released = true;
+        changed.notify_all();
+    }
+    void start(unsigned id) { ++(id == 1 ? first_started : later_started); }
+    void destroy(unsigned id) { if (id == 1) ++first_destroyed; }
+};
+
+chast::AudioInfo lifecycle_audio_info() {
+    chast::AudioInfo info;
+    info.enabled = true;
+    info.codec = chast::AudioCodec::Opus;
+    info.sample_rate = 48000;
+    info.channels = 1;
+    info.frame_samples = chast::kOpusFrameSamples;
+    info.bitrate = 32000;
+    info.extradata.assign(19, 0);
+    std::memcpy(info.extradata.data(), "OpusHead", 8);
+    info.extradata[8] = 1;
+    info.extradata[9] = 1;
+    info.extradata[10] = 0x38;
+    info.extradata[11] = 0x01;
+    info.extradata[14] = 0x80;
+    info.extradata[15] = 0xBB;
+    return info;
+}
+
+class LifecycleMicrophone final : public chast::IMicrophoneCapture {
+public:
+    explicit LifecycleMicrophone(std::shared_ptr<MediaLifecycleGate> gate)
+        : gate_(std::move(gate)), id_(gate_->create()) {}
+    ~LifecycleMicrophone() override { gate_->destroy(id_); }
+    void start() override { gate_->start(id_); if (!active_) { active_ = true; ++gate_->active; } }
+    void stop() override { if (active_) { active_ = false; --gate_->active; } }
+    bool take_packet(chast::EncodedAudio&) override { return false; }
+    bool failed() const override { return false; }
+    std::string error() const override { return {}; }
+    chast::AudioInfo info() const override { return lifecycle_audio_info(); }
+    chast::AudioCaptureStats stats() const override { return {}; }
+private:
+    std::shared_ptr<MediaLifecycleGate> gate_;
+    unsigned id_;
+    bool active_ = false;
+};
+
+class LifecyclePlayer final : public chast::IAudioPlayer {
+public:
+    explicit LifecyclePlayer(std::shared_ptr<MediaLifecycleGate> gate)
+        : gate_(std::move(gate)), id_(gate_->create()) {}
+    ~LifecyclePlayer() override { gate_->destroy(id_); }
+    chast::Error start() override {
+        gate_->start(id_);
+        if (!active_) { active_ = true; ++gate_->active; }
+        return chast::Error::success();
+    }
+    void stop() override { if (active_) { active_ = false; --gate_->active; } }
+    chast::Error push(const chast::DecodedAudio&) override { return chast::Error::success(); }
+    void set_clock_offset(int64_t) override {}
+    void set_lead_ms(uint32_t) override {}
+    void set_mute(bool mute) override { muted_ = mute; }
+    bool muted() const override { return muted_; }
+    chast::AudioPlayerStats stats() const override { return {}; }
+    std::string error() const override { return {}; }
+private:
+    std::shared_ptr<MediaLifecycleGate> gate_;
+    unsigned id_;
+    bool muted_ = false;
+    bool active_ = false;
+};
+
+int media_lifecycle_probe(bool device_updates = false) {
+    const auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(com) && com != RPC_E_CHANGED_MODE) return 1;
+    unsigned failures = 0;
+    for (const bool voice : {false, true}) {
+        if (device_updates && voice) continue;
+        const std::vector<std::string> actions = device_updates
+            ? std::vector<std::string>{"device", "processing", "device-failure", "processing-failure"}
+            : std::vector<std::string>{"cancel", "replace", "stop", "peer-close", "revoke", "revoke-restore"};
+        for (const std::string& action : actions) {
+            const std::string name = std::string(voice ? "voice-" : "microphone-") + action;
+            const auto gate = std::make_shared<MediaLifecycleGate>();
+            const auto other_gate = std::make_shared<MediaLifecycleGate>();
+            other_gate->release();
+            ProbeSink sink;
+            std::unique_ptr<chast::HostServer> host;
+            std::unique_ptr<chast_viewer::ViewerEngine> viewer;
+            std::thread stopper;
+            const auto before = failures;
+            const auto check = [&](bool pass, const std::string& message) {
+                if (!pass) ++failures;
+                std::printf("media-lifecycle: %s %s: %s\n", name.c_str(),
+                            pass ? "PASS" : "FAIL", message.c_str());
+            };
+            const auto wait = [](const auto& condition, std::chrono::milliseconds timeout = 3s) {
+                const auto until = std::chrono::steady_clock::now() + timeout;
+                while (std::chrono::steady_clock::now() < until) {
+                    if (condition()) return true;
+                    std::this_thread::sleep_for(10ms);
+                }
+                return condition();
+            };
+            try {
+                const auto require = [](bool pass, const std::string& message) {
+                    if (!pass) throw std::runtime_error(message);
+                };
+                std::string error;
+                require(sink.create(&error), error);
+                const auto port = pick_free_port();
+                require(port != 0, "no loopback port");
+                host = start_host(utf8(probe_scratch_root()), port, &error, false,
+                    {}, {}, {}, chast::ClipboardDirection::Disabled, {}, {},
+                    [other_gate](chast::HostServerConfig& config) {
+                        config.serve_once = false;
+                        // Peer-close must complete while the factory is held,
+                        // without waiting for this viewer's final statistics.
+                        config.finish_timeout_ms = 200;
+                        config.settings.allow_microphone = true;
+                        config.settings.allow_audio = false;
+                        config.settings.allow_input = false;
+                        config.settings.allow_clipboard = false;
+                        config.settings.allow_terminal = false;
+                        config.settings.allow_record = false;
+                        config.settings.framerate = 5;
+                        config.adaptive_fps = false;
+                        config.voice_capture = [other_gate](const auto&, auto*) {
+                            return std::make_unique<LifecycleMicrophone>(other_gate);
+                        };
+                        config.microphone_player = [other_gate](const auto&, auto*) {
+                            return std::make_unique<LifecyclePlayer>(other_gate);
+                        };
+                    });
+                require(host != nullptr, error);
+                viewer = std::make_unique<chast_viewer::ViewerEngine>(
+                    &sink, nullptr, chast::create_decoder,
+                    [g = voice ? gate : other_gate](const auto&, auto*) {
+                        return std::make_unique<LifecyclePlayer>(g);
+                    },
+                    [g = voice ? other_gate : gate, action](const auto& config, std::string* failure)
+                        -> std::unique_ptr<chast::IMicrophoneCapture> {
+                        {
+                            std::lock_guard lock(g->mutex);
+                            g->microphone_configs.push_back(config);
+                        }
+                        auto microphone = std::make_unique<LifecycleMicrophone>(g);
+                        if (action.ends_with("-failure") && g->created == 1) {
+                            if (failure) *failure = "obsolete device initialization failed";
+                            return nullptr;
+                        }
+                        return microphone;
+                    });
+                check(!viewer->SetMicrophone(true) && !viewer->SetVoiceCall(true),
+                      "idle engine rejects enable");
+                viewer->SetClipboardSync(false);
+                require(viewer->Start("127.0.0.1", port, chast::kDisplayAuto,
+                                     {}, true, {}, kPassword), "start viewer");
+                require(wait_streaming(*viewer, 20s, &error), error);
+                require(wait_permission(*viewer, chast::kPermissionMicrophone, 5s),
+                        "microphone consent");
+                const auto set = [&](bool enabled) {
+                    return voice ? viewer->SetVoiceCall(enabled) : viewer->SetMicrophone(enabled);
+                };
+                if (device_updates) require(viewer->SelectMicrophone("old-microphone"), "select initial microphone");
+                require(set(true) && gate->wait_entered(), "first device factory entered");
+                if (device_updates) {
+                    require(action.starts_with("device")
+                                ? viewer->SelectMicrophone("new-microphone")
+                                : viewer->SetAudioProcessing(false, std::nullopt),
+                            "apply updated microphone configuration while opening");
+                } else if (action == "stop") {
+                    stopper = std::thread([&] { viewer->Stop(); });
+                    check(wait([&] { return !viewer->Snapshot().microphone_authorized; }, 1s),
+                          "Stop revokes consent before waiting for a slow device");
+                    check(!viewer->SetMicrophone(true) && !viewer->SetVoiceCall(true),
+                          "stopping engine rejects enable");
+                    check(!viewer->SelectMicrophone("late-microphone") &&
+                              !viewer->SelectAudioOutput("late-output") &&
+                              !viewer->SetAudioProcessing(false, false),
+                          "stopping engine rejects device and processing changes");
+                } else if (action == "peer-close") {
+                    host->stop();
+                } else if (action == "revoke" || action == "revoke-restore") {
+                    const auto connected = host->viewers();
+                    require(connected.size() == 1, "one host connection");
+                    require(host->set_permissions(connected.front().id,
+                        connected.front().permissions & ~chast::kPermissionMicrophone),
+                        "host revokes microphone consent");
+                    // Transport callbacks run while the session loop is held.
+                    std::this_thread::sleep_for(200ms);
+                    if (action == "revoke-restore") {
+                        require(host->set_permissions(connected.front().id,
+                            connected.front().permissions), "restore consent before factory returns");
+                        std::this_thread::sleep_for(200ms);
+                    }
+                } else {
+                    require(set(false), "cancel first request");
+                    if (action == "replace") require(set(true), "queue replacement request");
+                }
+                gate->release();
+                if (stopper.joinable()) stopper.join();
+                check(wait([&] { return gate->first_destroyed.load() != 0; }),
+                      "obsolete device is destroyed");
+                check(gate->first_started == 0, "obsolete device never starts");
+                if (device_updates) {
+                    check(wait([&] { return gate->later_started != 0 && viewer->Snapshot().microphone_enabled; }),
+                          "latest microphone configuration starts without another enable");
+                    {
+                        std::lock_guard lock(gate->mutex);
+                        const auto& latest = gate->microphone_configs.back();
+                        check(action.starts_with("device") ? latest.device_id == "new-microphone"
+                                                          : !latest.echo_cancellation && latest.noise_suppression,
+                              "new factory receives the selected device/processing combination");
+                    }
+                    check(viewer->Snapshot().microphone_error.empty(), "obsolete initialization failure is discarded");
+                } else if (action == "replace" || action == "cancel") {
+                    if (action == "cancel") require(set(true), "fresh enable after cancellation");
+                    check(wait([&] {
+                        const auto s = viewer->Snapshot();
+                        return gate->later_started != 0 && (voice ? s.voice_enabled : s.microphone_enabled);
+                    }), "a new explicit enable starts a fresh device");
+                } else if (action == "revoke" || action == "revoke-restore") {
+                    if (action == "revoke") {
+                        check(wait([&] { return !viewer->Snapshot().microphone_authorized; }),
+                              "revocation reaches status");
+                        check(!set(true), "revoked engine rejects enable");
+                        const auto connected = host->viewers();
+                        require(connected.size() == 1 && host->set_permissions(connected.front().id,
+                            connected.front().permissions | chast::kPermissionMicrophone), "restore consent");
+                    }
+                    require(wait_permission(*viewer, chast::kPermissionMicrophone, 5s), "consent restored");
+                    const auto received = viewer->Snapshot().received;
+                    require(wait([&] { return viewer->Snapshot().received > received; }), "video continues");
+                    check(gate->created == 1, "restoring consent does not restart cancelled media");
+                    require(set(true), "fresh enable after restoration");
+                    check(wait([&] { return gate->later_started != 0; }), "explicit enable after restoration works");
+                }
+                viewer->Stop();
+                require(set(false) && set(false), "disable is safe and idempotent after Stop");
+                check(!viewer->SetMicrophone(true) && !viewer->SetVoiceCall(true),
+                      "stopped engine rejects enable");
+                const auto stopped = viewer->Snapshot();
+                check(!stopped.microphone_authorized && !stopped.voice_authorized &&
+                          !stopped.microphone_enabled && !stopped.voice_enabled && !stopped.voice_pending,
+                      "stopped status has no media authorization or activity");
+                check(gate->active == 0, "Stop releases every started endpoint");
+                if (action == "replace") {
+                    const auto created = gate->created.load();
+                    require(viewer->Start("127.0.0.1", port, chast::kDisplayAuto,
+                                         {}, true, {}, kPassword), "reconnect same engine");
+                    require(wait_streaming(*viewer, 20s, &error), error);
+                    const auto received = viewer->Snapshot().received;
+                    require(wait([&] { return viewer->Snapshot().received > received; }), "reconnected video");
+                    const auto reconnected = viewer->Snapshot();
+                    check(gate->created == created && !reconnected.microphone_enabled &&
+                              !reconnected.voice_enabled && !reconnected.voice_pending,
+                          "reconnect does not inherit an old media request");
+                    viewer->Stop();
+                }
+            } catch (const std::exception& error) {
+                check(false, std::string("setup/operation: ") + error.what());
+            }
+            gate->release();
+            if (stopper.joinable()) stopper.join();
+            if (viewer) viewer->Stop();
+            if (host) host->stop();
+            check(!gate->timed_out, "factory barrier released without timeout");
+            std::printf("media-lifecycle: %s %s\n", name.c_str(), failures == before ? "PASS" : "FAIL");
+        }
+    }
+    if (SUCCEEDED(com)) CoUninitialize();
+    std::printf("media-lifecycle: %u failed checks; memory-only audio endpoints\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
+class SyntheticVoiceCapture final : public chast::IMicrophoneCapture {
+public:
+    explicit SyntheticVoiceCapture(std::shared_ptr<SyntheticAudioMetrics> metrics)
+        : source_(std::move(metrics), 1) {}
+    void start() override { source_.start(); }
+    void stop() override { source_.stop(); }
+    bool take_packet(chast::EncodedAudio& packet) override { return source_.take_packet(packet); }
+    bool failed() const override { return source_.failed(); }
+    std::string error() const override { return source_.error(); }
+    chast::AudioInfo info() const override { return source_.info(); }
+    chast::AudioCaptureStats stats() const override { return source_.stats(); }
+private:
+    SyntheticSilentLoopback source_;
+};
+
+struct ReferenceProbeOutput {
+    std::function<void(const int16_t*, size_t, uint16_t, int64_t)> render;
+    std::atomic<bool> running{false};
+    std::atomic<bool> muted{false};
+    std::atomic<bool> failed{false};
+    std::atomic<uint64_t> queued{0};
+    bool fail_start = false;
+};
+
+// Queueing and rendering are deliberately separate: only an explicit pulse
+// below models accepted endpoint PCM. No real audio device is opened.
+class ReferenceProbePlayer final : public chast::IAudioPlayer {
+public:
+    explicit ReferenceProbePlayer(std::shared_ptr<ReferenceProbeOutput> output)
+        : output_(std::move(output)) {}
+    chast::Error start() override {
+        if (output_->fail_start) return chast::Error(chast::Status::Unavailable, "injected start failure");
+        output_->running = true;
+        return chast::Error::success();
+    }
+    void stop() override { output_->running = false; }
+    chast::Error push(const chast::DecodedAudio&) override {
+        ++output_->queued;
+        return chast::Error::success();
+    }
+    void set_clock_offset(int64_t) override {}
+    void set_lead_ms(uint32_t) override {}
+    void set_mute(bool mute) override { output_->muted = mute; }
+    bool muted() const override { return output_->muted; }
+    chast::AudioPlayerStats stats() const override { return {}; }
+    std::string error() const override { return output_->failed ? "injected render failure" : ""; }
+private:
+    std::shared_ptr<ReferenceProbeOutput> output_;
+};
+
+int playback_reference_probe() {
+    const auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(com) && com != RPC_E_CHANGED_MODE) return 1;
+    unsigned failures = 0;
+    for (const std::string action : {"system", "voice", "combined", "open-failure", "start-failure"}) {
+        ProbeSink sink;
+        std::unique_ptr<chast::HostServer> host;
+        std::unique_ptr<chast_viewer::ViewerEngine> viewer;
+        const bool system = action == "system" || action == "combined";
+        const bool voice = action != "system";
+        std::atomic<bool> fail_voice{action == "open-failure" || action == "start-failure"};
+        auto source = std::make_shared<SyntheticAudioMetrics>();
+        auto uplink = std::make_shared<MicrophoneMetrics>();
+        std::mutex fixture_mutex;
+        std::shared_ptr<chast::AudioReference> reference;
+        std::vector<std::shared_ptr<ReferenceProbeOutput>> system_outputs, voice_outputs;
+        const auto check = [&](bool pass, const std::string& what) {
+            if (!pass) ++failures;
+            std::printf("playback-reference: %s %s: %s\n", action.c_str(), pass ? "PASS" : "FAIL", what.c_str());
+        };
+        const auto wait = [](const auto& ready) {
+            const auto until = std::chrono::steady_clock::now() + 4s;
+            while (std::chrono::steady_clock::now() < until) {
+                if (ready()) return true;
+                std::this_thread::sleep_for(10ms);
+            }
+            return ready();
+        };
+        const auto latest = [&](bool is_voice) -> std::shared_ptr<ReferenceProbeOutput> {
+            std::lock_guard lock(fixture_mutex);
+            const auto& outputs = is_voice ? voice_outputs : system_outputs;
+            return outputs.empty() ? nullptr : outputs.back();
+        };
+        // Leave the previous 100 ms pulse behind the read head, then model
+        // simultaneous mono renders at one timestamp. This exercises actual
+        // AudioReference mixing, without relying on network packet timing.
+        const auto pulse = [&](const std::vector<std::pair<std::shared_ptr<ReferenceProbeOutput>, int16_t>>& outputs,
+                               int16_t expected) {
+            std::this_thread::sleep_for(120ms);
+            const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            for (const auto& [output, value] : outputs) {
+                if (output && output->render) {
+                    const std::vector<int16_t> pcm(4800, value);
+                    output->render(pcm.data(), pcm.size(), 1, now - 20);
+                }
+            }
+            // The first timed render establishes a millisecond-resolution
+            // origin; advance past it before asking for the preceding frame.
+            std::this_thread::sleep_for(2ms);
+            int16_t pcm[2] = {};
+            return reference->read_delayed(1, 0, pcm) && pcm[0] == expected && pcm[1] == expected;
+        };
+        try {
+            const auto require = [](bool pass, const std::string& what) {
+                if (!pass) throw std::runtime_error(what);
+            };
+            std::string error;
+            require(sink.create(&error), error);
+            const auto port = pick_free_port();
+            require(port != 0, "loopback port available");
+            host = start_host(utf8(probe_scratch_root()), port, &error, false,
+                {}, {}, {}, chast::ClipboardDirection::Disabled, {}, {},
+                [&](chast::HostServerConfig& config) {
+                    config.serve_once = false;
+                    config.finish_timeout_ms = 200;
+                    config.settings.allow_microphone = true;
+                    config.settings.allow_audio = system;
+                    config.settings.allow_input = false;
+                    config.settings.allow_clipboard = false;
+                    config.settings.allow_terminal = false;
+                    config.settings.allow_record = false;
+                    config.settings.framerate = 5;
+                    config.adaptive_fps = false;
+                    config.voice_capture = [source](const auto&, auto*) {
+                        return std::make_unique<SyntheticVoiceCapture>(source);
+                    };
+                    config.audio_capture = [source](auto*) {
+                        return std::make_unique<SyntheticSilentLoopback>(source);
+                    };
+                    config.microphone_player = [uplink](const auto&, auto*) {
+                        return std::make_unique<MicrophoneMetricsPlayer>(uplink);
+                    };
+                });
+            require(host != nullptr, error);
+            viewer = std::make_unique<chast_viewer::ViewerEngine>(
+                &sink, nullptr, chast::create_decoder,
+                [&](const chast::AudioPlayerConfig& config, std::string* error)
+                    -> std::unique_ptr<chast::IAudioPlayer> {
+                    const bool is_voice = !config.adaptive_jitter;
+                    auto output = std::make_shared<ReferenceProbeOutput>();
+                    output->render = config.render_sink;
+                    output->fail_start = is_voice && fail_voice && action == "start-failure";
+                    {
+                        std::lock_guard lock(fixture_mutex);
+                        (is_voice ? voice_outputs : system_outputs).push_back(output);
+                    }
+                    if (is_voice && fail_voice && action == "open-failure") {
+                        *error = "injected open failure";
+                        return nullptr;
+                    }
+                    return std::make_unique<ReferenceProbePlayer>(output);
+                },
+                [&](const chast::MicrophoneCaptureConfig& config, auto*) {
+                    std::lock_guard lock(fixture_mutex);
+                    reference = config.reference;
+                    return std::make_unique<SyntheticVoiceCapture>(source);
+                });
+            viewer->SetClipboardSync(false);
+            require(viewer->Start("127.0.0.1", port, chast::kDisplayAuto, {}, true, {}, kPassword), "start viewer");
+            require(wait_streaming(*viewer, 20s, &error), error);
+            require(viewer->SetAudioProcessing(true, false), "enable microphone AEC");
+            require(viewer->SetMicrophone(true), "start synthetic microphone");
+            require(wait([&] { return viewer->Snapshot().microphone_enabled; }), "microphone is running");
+            { std::lock_guard lock(fixture_mutex); require(reference != nullptr, "capture receives its AEC reference"); }
+            if (voice) require(viewer->SetVoiceCall(true), "start synthetic voice");
+            if (fail_voice) {
+                require(wait([&] { return !viewer->Snapshot().voice_error.empty(); }), "voice output failure is visible");
+                auto failed = latest(true);
+                check(!reference->active(), "failed output owns no playback reference");
+                pulse({{failed, 30000}}, 0);
+                check(!reference->active(), "failed factory or start callback cannot activate a reference");
+                fail_voice = false;
+                require(viewer->SelectAudioOutput(""), "retry failed voice output");
+            }
+            require(wait([&] {
+                const auto a = latest(false), v = latest(true);
+                return (!system || (a && a->running && a->queued > 2)) &&
+                       (!voice || (v && v->running && v->queued > 2));
+            }), "players have queued decoded PCM");
+            auto a = latest(false), v = latest(true);
+            check((!system || static_cast<bool>(a->render)) && (!voice || static_cast<bool>(v->render)),
+                  "each playback path supplies an endpoint render sink");
+            int16_t unheard[2] = {};
+            check(!reference->read_delayed(1, 0, unheard), "queued but unrendered PCM does not enter AEC");
+            check(pulse({{a, 1000}, {v, 2000}}, system ? (voice ? 3000 : 1000) : 2000),
+                  "AEC receives actual rendered PCM, mixing concurrent streams");
+            if (system) {
+                require(viewer->SetAudioMuted(true), "mute system sound");
+                require(wait([&] { return a->muted.load(); }), "system mute applied");
+                const bool mixed = pulse({{a, 1000}, {v, 2000}}, voice ? 2000 : 0);
+                check(voice ? mixed : !reference->active(), "muting system sound preserves only the audible voice reference");
+                require(viewer->SetAudioMuted(false), "unmute system sound");
+                require(wait([&] { return !a->muted; }), "system unmute applied");
+                check(pulse({{a, 1000}, {v, 2000}}, voice ? 3000 : 1000), "unmute restores the system render reference");
+            }
+            if (action == "combined") {
+                v->failed = true;
+                require(wait([&] { const auto s = viewer->Snapshot();
+                    return s.voice_enabled && !s.voice_playback_enabled && !s.voice_error.empty();
+                }), "voice playback failure retains the call");
+                check(pulse({{a, 1000}, {v, 2000}}, 1000), "failed voice stops contributing without clearing system reference");
+            }
+            auto old_a = a, old_v = v;
+            require(viewer->SelectAudioOutput("replacement"), "switch output");
+            require(wait([&] {
+                a = latest(false); v = latest(true);
+                return (!system || (a != old_a && a && a->running && a->queued > 2)) &&
+                       (!voice || (v != old_v && v && v->running && v->queued > 2));
+            }), "new players are running");
+            check(pulse({{a, 1000}, {v, 2000}, {old_a, 15000}, {old_v, 15000}},
+                        system ? (voice ? 3000 : 1000) : 2000),
+                  "replaced player callbacks cannot contaminate the new reference");
+            if (voice) {
+                require(viewer->SetVoiceCall(false), "end voice call");
+                require(wait([&] { return !viewer->Snapshot().voice_enabled; }), "voice stopped");
+                const bool remaining = pulse({{a, 1000}, {v, 2000}}, system ? 1000 : 0);
+                check(system ? remaining : !reference->active(), "ending voice preserves only the remaining system reference");
+            }
+            viewer->Stop();
+            check(!reference->active(), "session stop releases every reference producer");
+            pulse({{a, 15000}, {v, 15000}}, 0);
+            check(!reference->active(), "late callbacks after stop cannot seed the next session");
+        } catch (const std::exception& error) { check(false, error.what()); }
+        if (viewer) viewer->Stop();
+        if (host) host->stop();
+    }
+    if (SUCCEEDED(com)) CoUninitialize();
+    std::printf("playback-reference: %u failed checks; synthetic PCM and in-memory endpoints only\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
+int voice_output_probe() {
+    const auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(com) && com != RPC_E_CHANGED_MODE) return 1;
+    unsigned failures = 0;
+    for (const std::string action : {"preselect", "switch", "combined", "slow", "initial-failure", "render-failure", "fallback", "failure-stop", "failure-revoke"}) {
+        ProbeSink sink;
+        std::unique_ptr<chast::HostServer> host;
+        std::unique_ptr<chast_viewer::ViewerEngine> viewer;
+        auto gate = std::make_shared<MediaLifecycleGate>();
+        auto voice_source = std::make_shared<SyntheticAudioMetrics>();
+        auto system_source = std::make_shared<SyntheticAudioMetrics>();
+        auto voice_playback = std::make_shared<ViewerPlaybackMetrics>();
+        auto system_playback = std::make_shared<ViewerPlaybackMetrics>();
+        const bool initial_failure = action == "initial-failure" || action.starts_with("failure-");
+        auto fail_open = std::make_shared<std::atomic<bool>>(initial_failure);
+        auto fail_render = std::make_shared<std::atomic<bool>>(false);
+        std::mutex started_mutex;
+        std::vector<std::string> voice_started, system_started;
+        const auto check = [&](bool pass, const std::string& what) {
+            if (!pass) ++failures;
+            std::printf("voice-output: %s %s: %s\n", action.c_str(), pass ? "PASS" : "FAIL", what.c_str());
+        };
+        const auto wait = [](const auto& ready) {
+            const auto until = std::chrono::steady_clock::now() + 4s;
+            while (std::chrono::steady_clock::now() < until) {
+                if (ready()) return true;
+                std::this_thread::sleep_for(10ms);
+            }
+            return ready();
+        };
+        const auto started = [&](bool voice, const std::string& id) {
+            std::lock_guard lock(started_mutex);
+            const auto& values = voice ? voice_started : system_started;
+            return std::find(values.begin(), values.end(), id) != values.end();
+        };
+        try {
+            const auto require = [](bool pass, const std::string& what) {
+                if (!pass) throw std::runtime_error(what);
+            };
+            std::string error;
+            require(sink.create(&error), error);
+            const auto port = pick_free_port();
+            require(port != 0, "loopback port available");
+            host = start_host(utf8(probe_scratch_root()), port, &error, false,
+                {}, {}, {}, chast::ClipboardDirection::Disabled, {}, {},
+                [&, voice_source, system_source](chast::HostServerConfig& config) {
+                    config.serve_once = false;
+                    config.finish_timeout_ms = 200;
+                    config.settings.allow_microphone = true;
+                    config.settings.allow_audio = action == "combined";
+                    config.settings.allow_input = false;
+                    config.settings.allow_clipboard = false;
+                    config.settings.allow_terminal = false;
+                    config.settings.allow_record = false;
+                    config.settings.framerate = 5;
+                    config.adaptive_fps = false;
+                    config.voice_capture = [voice_source](const auto&, auto*) {
+                        return std::make_unique<SyntheticVoiceCapture>(voice_source);
+                    };
+                    config.audio_capture = [system_source](auto*) {
+                        return std::make_unique<SyntheticSilentLoopback>(system_source);
+                    };
+                });
+            require(host != nullptr, error);
+            viewer = std::make_unique<chast_viewer::ViewerEngine>(
+                &sink, nullptr, chast::create_decoder,
+                [&](const chast::AudioPlayerConfig& config, std::string* failure)
+                    -> std::unique_ptr<chast::IAudioPlayer> {
+                    const bool voice = !config.adaptive_jitter;
+                    if (voice && action == "slow") gate->create();
+                    if (voice && (fail_open->load() || config.device_id == "missing-output")) {
+                        if (failure) *failure = "injected voice output unavailable";
+                        return nullptr;
+                    }
+                    return std::make_unique<ViewerMetricsPlayer>(voice ? voice_playback : system_playback,
+                        voice ? fail_render : nullptr, [&, voice, id = config.device_id] {
+                            std::lock_guard lock(started_mutex);
+                            (voice ? voice_started : system_started).push_back(id);
+                        });
+                });
+            viewer->SetClipboardSync(false);
+            require(viewer->Start("127.0.0.1", port, chast::kDisplayAuto, {}, true, {}, kPassword), "start viewer");
+            require(wait_streaming(*viewer, 20s, &error), error);
+            require(viewer->SelectAudioOutput("first-output"), "select output before voice");
+            require(viewer->SetVoiceCall(true), "request voice");
+            if (action == "slow") {
+                require(gate->wait_entered(), "voice player initialization held");
+                require(viewer->SelectAudioOutput("second-output"), "replace slow output selection");
+                gate->release();
+                check(wait([&] { return started(true, "second-output") && viewer->Snapshot().voice_packets > 2; }),
+                      "latest selection plays voice after slow initialization");
+                std::lock_guard lock(started_mutex);
+                check(voice_started.size() == 1 && voice_started.front() == "second-output",
+                      "superseded voice output never starts");
+            } else if (initial_failure) {
+                check(wait([&] { return !viewer->Snapshot().voice_error.empty(); }), "initial playback failure is visible");
+                check(viewer->Snapshot().voice_enabled && !viewer->Snapshot().voice_playback_enabled,
+                      "status distinguishes established call from unavailable playback");
+                if (action == "failure-revoke") {
+                    const auto peers = host->viewers();
+                    require(peers.size() == 1 && host->set_permissions(peers.front().id,
+                        peers.front().permissions & ~chast::kPermissionMicrophone), "revoke failed-playback call");
+                    check(wait([&] { const auto s = viewer->Snapshot();
+                        return !s.voice_enabled && !s.voice_playback_enabled && !s.voice_authorized &&
+                               !host->status().stats.voice_call_active;
+                    }), "revocation ends the silent established call on both sides");
+                } else if (action != "failure-stop") {
+                    fail_open->store(false);
+                    require(viewer->SelectAudioOutput("first-output"), "retry same voice output");
+                    check(wait([&] { const auto s = viewer->Snapshot();
+                        return started(true, "first-output") && s.voice_packets > 2 &&
+                               s.voice_playback_enabled && s.voice_device == "first-output" && s.voice_error.empty();
+                    }), "same output retry resumes voice without another call");
+                }
+            } else {
+                require(wait([&] { return viewer->Snapshot().voice_packets > 2; }), "synthetic voice is decoded");
+                check(started(true, "first-output"), "voice starts on the selected output without system audio");
+                if (action == "combined") {
+                    require(wait([&] { const auto s = viewer->Snapshot();
+                        return started(false, "first-output") && s.audio_enabled && s.audio_device == "first-output";
+                    }), "system audio starts on the first output before switching");
+                }
+                if (action != "preselect") {
+                    const auto packets = viewer->Snapshot().voice_packets;
+                    if (action == "render-failure") {
+                        fail_render->store(true);
+                        check(wait([&] { return !viewer->Snapshot().voice_error.empty(); }), "running voice output failure is reported");
+                        fail_render->store(false);
+                    }
+                    require(viewer->SelectAudioOutput(action == "fallback" ? "missing-output" : "second-output"),
+                            "select replacement voice output");
+                    check(wait([&] { return started(true, action == "fallback" ? "" : "second-output") &&
+                        viewer->Snapshot().voice_packets > packets; }), "voice follows output selection in the same call");
+                    if (action == "combined") {
+                        // Voice is drained twice per loop while system playout
+                        // is drained once; each must settle on the new output.
+                        check(wait([&] { const auto s = viewer->Snapshot();
+                            return started(false, "second-output") && s.audio_enabled && s.audio_device == "second-output";
+                        }), "system audio follows the same selection");
+                        require(viewer->SetAudioMuted(true), "mute system audio");
+                        const auto blocks = voice_playback->unmuted_blocks.load();
+                        check(wait([&] { return system_playback->muted && voice_playback->unmuted_blocks > blocks; }),
+                              "system mute preserves independent voice playback");
+                    }
+                    check(wait([&] { const auto s = viewer->Snapshot();
+                        return s.voice_playback_enabled &&
+                               s.voice_device == (action == "fallback" ? "" : "second-output");
+                    }),
+                          "status reports the actual voice output after switch or fallback");
+                    if (action == "fallback") check(!viewer->Snapshot().voice_error.empty(), "fallback explains the unavailable selection");
+                }
+            }
+            check(voice_source->capture_instances == 1, "output changes do not restart host microphone capture");
+            require(viewer->SetVoiceCall(false), "end the call");
+            check(wait([&] { return !viewer->Snapshot().voice_enabled && !host->status().stats.voice_call_active; }),
+                  "explicit stop ends local and host voice activity");
+            viewer->Stop();
+        } catch (const std::exception& error) { check(false, error.what()); }
+        gate->release();
+        if (viewer) viewer->Stop();
+        if (host) host->stop();
+        check(!gate->timed_out, "factory gate did not time out");
+    }
+    if (SUCCEEDED(com)) CoUninitialize();
+    std::printf("voice-output: %u failed checks; synthetic voice and in-memory playback only\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
+int audio_output_recovery_probe() {
+    const auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(com) && com != RPC_E_CHANGED_MODE) return 1;
+    unsigned failures = 0;
+    for (const std::string action : {"initial", "switch", "render", "same-output", "slow-switch"}) {
+        ProbeSink sink;
+        std::unique_ptr<chast::HostServer> host;
+        std::unique_ptr<chast_viewer::ViewerEngine> viewer;
+        const auto gate = std::make_shared<MediaLifecycleGate>();
+        auto capture_metrics = std::make_shared<SyntheticAudioMetrics>();
+        auto playback = std::make_shared<ViewerPlaybackMetrics>();
+        auto fail_open = std::make_shared<std::atomic<bool>>(action == "initial");
+        auto fail_render = std::make_shared<std::atomic<bool>>(false);
+        std::mutex starts_mutex;
+        std::vector<std::string> starts;
+        const auto check = [&](bool pass, const std::string& text) {
+            if (!pass) ++failures;
+            std::printf("audio-output-recovery: %s %s: %s\n", action.c_str(),
+                        pass ? "PASS" : "FAIL", text.c_str());
+        };
+        const auto wait = [](const auto& ready) {
+            const auto until = std::chrono::steady_clock::now() + 5s;
+            while (std::chrono::steady_clock::now() < until) {
+                if (ready()) return true;
+                std::this_thread::sleep_for(10ms);
+            }
+            return ready();
+        };
+        try {
+            const auto require = [](bool pass, const std::string& text) {
+                if (!pass) throw std::runtime_error(text);
+            };
+            std::string error;
+            require(sink.create(&error), error);
+            const auto port = pick_free_port();
+            require(port != 0, "no loopback port");
+            host = start_host(utf8(probe_scratch_root()), port, &error, false,
+                {}, {}, {}, chast::ClipboardDirection::Disabled, {}, {},
+                [capture_metrics](chast::HostServerConfig& config) {
+                    config.serve_once = false;
+                    config.finish_timeout_ms = 200;
+                    config.settings.allow_audio = true;
+                    config.settings.allow_input = false;
+                    config.settings.allow_clipboard = false;
+                    config.settings.allow_terminal = false;
+                    config.settings.allow_record = false;
+                    config.settings.allow_microphone = false;
+                    config.settings.framerate = 5;
+                    config.adaptive_fps = false;
+                    config.audio_capture = [capture_metrics](std::string*) {
+                        return std::make_unique<SyntheticSilentLoopback>(capture_metrics);
+                    };
+                });
+            require(host != nullptr, error);
+            viewer = std::make_unique<chast_viewer::ViewerEngine>(
+                &sink, nullptr, chast::create_decoder,
+                [&, gate, playback, fail_open, fail_render](const chast::AudioPlayerConfig& config,
+                                                            std::string* failure)
+                    -> std::unique_ptr<chast::IAudioPlayer> {
+                    if (config.device_id == "slow-output") gate->create();
+                    if (fail_open->load()) {
+                        if (failure) *failure = "injected output unavailable";
+                        return nullptr;
+                    }
+                    return std::make_unique<ViewerMetricsPlayer>(playback, fail_render,
+                        [&, id = config.device_id] {
+                            std::lock_guard lock(starts_mutex);
+                            starts.push_back(id);
+                        });
+                });
+            viewer->SetClipboardSync(false);
+            require(viewer->Start("127.0.0.1", port, chast::kDisplayAuto, {}, true, {}, kPassword),
+                    "start output recovery viewer");
+            require(wait_streaming(*viewer, 20s, &error), error);
+            if (action != "initial") {
+                require(wait([&] { return viewer->Snapshot().audio_decoded >= 3; }), "initial audio decodes");
+                if (action == "slow-switch") {
+                    require(viewer->SelectAudioOutput("slow-output") && gate->wait_entered(),
+                            "hold old output initialization");
+                } else if (action == "render") {
+                    fail_render->store(true);
+                } else {
+                    fail_open->store(true);
+                    require(viewer->SelectAudioOutput("missing-output"), "request unavailable output");
+                }
+            }
+            if (action != "slow-switch") {
+                require(wait([&] {
+                    const auto s = viewer->Snapshot();
+                    return !s.audio_enabled && s.audio_announced && !s.audio_error.empty();
+                }), "endpoint failure is visible while host audio remains announced");
+            }
+            const auto before = viewer->Snapshot();
+            check(viewer->SetAudioMuted(true), "mute preference remains writable while output is unavailable");
+            fail_open->store(false);
+            fail_render->store(false);
+            const std::string recovered = action == "same-output" ? "missing-output" : "restored-output";
+            require(viewer->SelectAudioOutput(recovered), "select usable output after failure");
+            gate->release();
+            check(wait([&] {
+                const auto s = viewer->Snapshot();
+                return s.audio_enabled && s.audio_device == recovered &&
+                    s.audio_decoded > before.audio_decoded && s.audio_error.empty();
+            }), "chosen output resumes decoded audio without reconnecting");
+            {
+                std::lock_guard lock(starts_mutex);
+                check(std::find(starts.begin(), starts.end(), "slow-output") == starts.end(),
+                      "superseded output never starts");
+                check(std::find(starts.begin(), starts.end(), recovered) != starts.end(),
+                      "new output was started");
+            }
+            check(wait([&] { return viewer->Snapshot().received > before.received; }),
+                  "video remains live throughout output recovery");
+            check(playback->muted && viewer->Snapshot().audio_muted,
+                  "recovered output honors the mute preference");
+            viewer->Stop();
+            check(!viewer->SetAudioMuted(false), "stopped session rejects stale mute changes");
+        } catch (const std::exception& error) {
+            check(false, error.what());
+        }
+        gate->release();
+        if (viewer) viewer->Stop();
+        if (host) host->stop();
+        check(!gate->timed_out, "device factory barrier did not expire");
+    }
+    if (SUCCEEDED(com)) CoUninitialize();
+    std::printf("audio-output-recovery: %u failed checks; synthetic silent audio, memory-only output\n", failures);
+    return failures == 0 ? 0 : 1;
 }
 
 int audio_video_isolation_probe() {
@@ -4779,6 +5702,11 @@ int keyboard_probe() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--voice-output") return voice_output_probe();
+    if (argc == 2 && std::string(argv[1]) == "--playback-reference") return playback_reference_probe();
+    if (argc == 2 && std::string(argv[1]) == "--audio-output-recovery") return audio_output_recovery_probe();
+    if (argc == 2 && std::string(argv[1]) == "--media-device-updates") return media_lifecycle_probe(true);
+    if (argc == 2 && std::string(argv[1]) == "--media-lifecycle") return media_lifecycle_probe();
     if (argc == 3 && std::string(argv[1]) == "--media-window-host")
         return media_window_host(from_utf8(argv[2]));
     if (argc == 3 && std::string(argv[1]) == "--multi-display-window-host")

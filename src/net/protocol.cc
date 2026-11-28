@@ -998,8 +998,8 @@ std::vector<uint8_t> build_server_info(const ServerInfo& info) {
     // 24 fixed bytes, the encoder name, the display count, the displays, the
     // 16-byte audio description and its AudioSpecificConfig, the captured
     // desktop size (the encoded size in the fixed block may be scaled down),
-    // the v49 permission mask, then the v41 session mode.
-    size_t size = 24 + info.encoder.size() + 2 + 16 + extradata_size + 4 + 4 + 1;
+    // the v49 permission mask, v41 session mode and v82 topology revision.
+    size_t size = 24 + info.encoder.size() + 2 + 16 + extradata_size + 4 + 4 + 1 + 8;
     for (size_t i = 0; i < display_count; ++i) {
         size += kDisplayFixedSize + info.displays[i].name.size();
     }
@@ -1109,6 +1109,7 @@ std::vector<uint8_t> build_server_info(const ServerInfo& info) {
     }
     put_u32(cursor, permissions);
     put_u8(cursor, static_cast<uint8_t>(info.mode));
+    put_u64(cursor, info.display_topology_revision);
     return payload;
 }
 
@@ -1420,8 +1421,8 @@ bool parse_hello_ack(const std::vector<uint8_t>& payload, ServerInfo& info, std:
         set_error(error, "HelloAck announces terminal persistence without terminals");
         return false;
     }
-    if (!reader.at_end()) {
-        set_error(error, "HelloAck carries trailing bytes");
+    if (!reader.u64(info.display_topology_revision) || !reader.at_end()) {
+        set_error(error, "HelloAck has a missing topology revision or trailing bytes");
         return false;
     }
     return true;
@@ -1430,13 +1431,14 @@ bool parse_hello_ack(const std::vector<uint8_t>& payload, ServerInfo& info, std:
 std::vector<uint8_t> make_capture_displays(const CaptureDisplaysRequest& request) {
     if (request.add.size() > kMaxDisplayCount || request.sub.size() > kMaxDisplayCount ||
         request.set.size() > kMaxDisplayCount) return {};
-    std::vector<uint8_t> payload(10 + 2 * (request.add.size() + request.sub.size() + request.set.size()));
+    std::vector<uint8_t> payload(18 + 2 * (request.add.size() + request.sub.size() + request.set.size()));
     auto cursor = payload.data();
     put_u32(cursor, request.request_id);
     for (const auto* indices : {&request.add, &request.sub, &request.set}) {
         put_u16(cursor, static_cast<uint16_t>(indices->size()));
         for (auto index : *indices) put_u16(cursor, index);
     }
+    put_u64(cursor, request.topology_revision);
     return make_control(ControlType::CaptureDisplays, payload);
 }
 
@@ -1456,7 +1458,7 @@ bool parse_capture_displays(const std::vector<uint8_t>& payload,
             indices->push_back(index); // unavailable indices are ignored by the host, like RustDesk
         }
     }
-    if (!reader.at_end()) { set_error(error, "display request carries trailing bytes"); return false; }
+    if (!reader.u64(parsed.topology_revision) || !reader.at_end()) { set_error(error, "display request has a missing topology revision or trailing bytes"); return false; }
     request = std::move(parsed);
     return true;
 }
@@ -3989,27 +3991,32 @@ bool parse_permission_update(const std::vector<uint8_t>& payload,
     return true;
 }
 
-std::vector<uint8_t> make_switch_display(uint16_t display_index) {
-    std::vector<uint8_t> payload(2);
+std::vector<uint8_t> make_switch_display(uint16_t display_index, uint64_t request_id, uint64_t topology_revision) {
+    std::vector<uint8_t> payload(18);
     uint8_t* cursor = payload.data();
     put_u16(cursor, display_index);
+    put_u64(cursor, request_id);
+    put_u64(cursor, topology_revision);
     return make_control(ControlType::SwitchDisplay, payload);
 }
 
 bool parse_switch_display(const std::vector<uint8_t>& payload, uint16_t& display_index,
-                          std::string* error) {
+                          std::string* error, uint64_t* request_id, uint64_t* topology_revision) {
     Reader reader(payload.data(), payload.size());
-    if (!reader.u16(display_index) || !reader.at_end()) {
+    uint64_t id = 0, revision = 0;
+    if (!reader.u16(display_index) || !reader.u64(id) || !reader.u64(revision) || !reader.at_end()) {
         set_error(error, "malformed SwitchDisplay");
         return false;
     }
     // The host checks the index against its display list at the moment it
     // handles the request: the list can change while the session runs.
+    if (request_id) *request_id = id;
+    if (topology_revision) *topology_revision = revision;
     return true;
 }
 
 std::vector<uint8_t> make_display_switch_result(uint16_t display_index, DisplaySwitchCode code,
-                                                const std::string& reason) {
+                                                const std::string& reason, uint64_t request_id) {
     std::string text = reason;
     if (text.size() > kMaxDisplaySwitchReason) {
         size_t cut = kMaxDisplaySwitchReason;
@@ -4021,7 +4028,7 @@ std::vector<uint8_t> make_display_switch_result(uint16_t display_index, DisplayS
     if (!valid_utf8(text)) {
         text.clear();
     }
-    std::vector<uint8_t> payload(5 + text.size());
+    std::vector<uint8_t> payload(13 + text.size());
     uint8_t* cursor = payload.data();
     put_u16(cursor, display_index);
     put_u8(cursor, static_cast<uint8_t>(code));
@@ -4029,17 +4036,20 @@ std::vector<uint8_t> make_display_switch_result(uint16_t display_index, DisplayS
     if (!text.empty()) {
         std::memcpy(cursor, text.data(), text.size());
     }
+    cursor += text.size();
+    put_u64(cursor, request_id);
     return make_control(ControlType::DisplaySwitchResult, payload);
 }
 
 bool parse_display_switch_result(const std::vector<uint8_t>& payload, uint16_t& display_index,
                                  DisplaySwitchCode& code, std::string& reason,
-                                 std::string* error) {
+                                 std::string* error, uint64_t* request_id) {
     Reader reader(payload.data(), payload.size());
     uint8_t raw_code = 0;
     uint16_t reason_size = 0;
+    uint64_t id = 0;
     if (!reader.u16(display_index) || !reader.u8(raw_code) || !reader.u16(reason_size) ||
-        !reader.string(reason, reason_size) || !reader.at_end()) {
+        !reader.string(reason, reason_size) || !reader.u64(id) || !reader.at_end()) {
         set_error(error, "malformed DisplaySwitchResult");
         return false;
     }
@@ -4056,6 +4066,7 @@ bool parse_display_switch_result(const std::vector<uint8_t>& payload, uint16_t& 
         return false;
     }
     code = static_cast<DisplaySwitchCode>(raw_code);
+    if (request_id) *request_id = id;
     return true;
 }
 
@@ -4087,20 +4098,22 @@ bool parse_mode_code(uint8_t raw_code, DisplayModeCode& code, std::string* error
 
 }  // namespace
 
-std::vector<uint8_t> make_set_display_follow(uint8_t flags) {
+std::vector<uint8_t> make_set_display_follow(uint8_t flags, uint64_t request_id) {
     if ((flags & ~kDisplayFollowAll) != 0) {
         return {};
     }
-    std::vector<uint8_t> payload(1);
+    std::vector<uint8_t> payload(9);
     uint8_t* cursor = payload.data();
     put_u8(cursor, flags);
+    put_u64(cursor, request_id);
     return make_control(ControlType::SetDisplayFollow, payload);
 }
 
 bool parse_set_display_follow(const std::vector<uint8_t>& payload, uint8_t& flags,
-                              std::string* error) {
+                              std::string* error, uint64_t* request_id) {
     Reader reader(payload.data(), payload.size());
-    if (!reader.u8(flags) || !reader.at_end()) {
+    uint64_t id = 0;
+    if (!reader.u8(flags) || !reader.u64(id) || !reader.at_end()) {
         set_error(error, "malformed SetDisplayFollow");
         return false;
     }
@@ -4108,6 +4121,7 @@ bool parse_set_display_follow(const std::vector<uint8_t>& payload, uint8_t& flag
         set_error(error, "SetDisplayFollow carries unknown flags");
         return false;
     }
+    if (request_id) *request_id = id;
     return true;
 }
 
@@ -4118,7 +4132,7 @@ std::vector<uint8_t> make_display_follow_state(const DisplayFollowState& state) 
         return {};
     }
     const std::string text = truncate_utf8_reason(state.reason, kMaxDisplayFollowReason);
-    std::vector<uint8_t> payload(4 + text.size());
+    std::vector<uint8_t> payload(12 + text.size());
     uint8_t* cursor = payload.data();
     put_u8(cursor, flags);
     put_u8(cursor, static_cast<uint8_t>(state.code));
@@ -4126,7 +4140,51 @@ std::vector<uint8_t> make_display_follow_state(const DisplayFollowState& state) 
     if (!text.empty()) {
         std::memcpy(cursor, text.data(), text.size());
     }
+    cursor += text.size();
+    put_u64(cursor, state.request_id);
     return make_control(ControlType::DisplayFollowState, payload);
+}
+
+std::vector<uint8_t> make_display_recovery_state(const DisplayRecoveryState& state) {
+    if ((!state.reason.empty() && !valid_utf8(state.reason)) ||
+        (!state.topology_reason.empty() && !valid_utf8(state.topology_reason))) return {};
+    const auto reason = truncate_utf8_reason(state.reason, kMaxDisplayRecoveryReason);
+    const auto topology_reason = truncate_utf8_reason(state.topology_reason, kMaxDisplayRecoveryReason);
+    std::vector<uint8_t> payload(48 + reason.size() + topology_reason.size());
+    auto* cursor = payload.data();
+    put_u32(cursor, state.pending);
+    put_u64(cursor, state.restored); put_u64(cursor, state.skipped);
+    put_u32(cursor, state.topology_pending);
+    put_u64(cursor, state.topology_restored); put_u64(cursor, state.topology_skipped);
+    put_u8(cursor, state.modes_busy); put_u8(cursor, state.topology_busy);
+    put_u8(cursor, state.occupancy_known); put_u8(cursor, 0);
+    put_u16(cursor, static_cast<uint16_t>(reason.size()));
+    put_u16(cursor, static_cast<uint16_t>(topology_reason.size()));
+    if (!reason.empty()) std::memcpy(cursor, reason.data(), reason.size());
+    cursor += reason.size();
+    if (!topology_reason.empty()) std::memcpy(cursor, topology_reason.data(), topology_reason.size());
+    return make_control(ControlType::DisplayRecoveryState, payload);
+}
+bool parse_display_recovery_state(const std::vector<uint8_t>& payload,
+                                 DisplayRecoveryState& state, std::string* error) {
+    Reader reader(payload.data(), payload.size());
+    DisplayRecoveryState next;
+    uint8_t modes = 0, topology = 0, known = 0, reserved = 0;
+    uint16_t length = 0, topology_length = 0;
+    if (!reader.u32(next.pending) || !reader.u64(next.restored) || !reader.u64(next.skipped) ||
+        !reader.u32(next.topology_pending) || !reader.u64(next.topology_restored) || !reader.u64(next.topology_skipped) ||
+        !reader.u8(modes) || !reader.u8(topology) ||
+        !reader.u8(known) || !reader.u8(reserved) || !reader.u16(length) || !reader.u16(topology_length) ||
+        length > kMaxDisplayRecoveryReason || topology_length > kMaxDisplayRecoveryReason ||
+        !reader.string(next.reason, length) || !reader.string(next.topology_reason, topology_length) ||
+        !reader.at_end() || modes > 1 || topology > 1 || known > 1 || reserved ||
+        (!next.reason.empty() && !valid_utf8(next.reason)) ||
+        (!next.topology_reason.empty() && !valid_utf8(next.topology_reason))) {
+        set_error(error, "malformed DisplayRecoveryState"); return false;
+    }
+    next.modes_busy = modes; next.topology_busy = topology; next.occupancy_known = known;
+    state = std::move(next);
+    return true;
 }
 
 bool parse_display_follow_state(const std::vector<uint8_t>& payload,
@@ -4137,7 +4195,7 @@ bool parse_display_follow_state(const std::vector<uint8_t>& payload,
     uint16_t reason_size = 0;
     std::string reason;
     if (!reader.u8(flags) || !reader.u8(raw_code) || !reader.u16(reason_size) ||
-        !reader.string(reason, reason_size) || !reader.at_end()) {
+        !reader.string(reason, reason_size) || !reader.u64(state.request_id) || !reader.at_end()) {
         set_error(error, "malformed DisplayFollowState");
         return false;
     }
@@ -4337,20 +4395,25 @@ bool parse_display_control_state(const std::vector<uint8_t>& payload, DisplayCon
     return true;
 }
 
-std::vector<uint8_t> make_list_display_modes(uint16_t display_index) {
-    std::vector<uint8_t> payload(2);
+std::vector<uint8_t> make_list_display_modes(uint16_t display_index, uint64_t request_id, uint64_t topology_revision) {
+    std::vector<uint8_t> payload(18);
     uint8_t* cursor = payload.data();
     put_u16(cursor, display_index);
+    put_u64(cursor, request_id);
+    put_u64(cursor, topology_revision);
     return make_control(ControlType::ListDisplayModes, payload);
 }
 
 bool parse_list_display_modes(const std::vector<uint8_t>& payload, uint16_t& display_index,
-                              std::string* error) {
+                              std::string* error, uint64_t* request_id, uint64_t* topology_revision) {
     Reader reader(payload.data(), payload.size());
-    if (!reader.u16(display_index) || !reader.at_end()) {
+    uint64_t id = 0, revision = 0;
+    if (!reader.u16(display_index) || !reader.u64(id) || !reader.u64(revision) || !reader.at_end()) {
         set_error(error, "malformed ListDisplayModes");
         return false;
     }
+    if (request_id) *request_id = id;
+    if (topology_revision) *topology_revision = revision;
     return true;
 }
 
@@ -4359,7 +4422,7 @@ std::vector<uint8_t> make_display_modes(const DisplayModeList& list) {
     const size_t count = list.code == DisplayModeCode::Ok
                              ? std::min<size_t>(list.modes.size(), kMaxDisplayModes)
                              : 0;
-    std::vector<uint8_t> payload(5 + text.size() + 2 + count * 8);
+    std::vector<uint8_t> payload(13 + text.size() + 2 + count * 8);
     uint8_t* cursor = payload.data();
     put_u16(cursor, list.display);
     put_u8(cursor, static_cast<uint8_t>(list.code));
@@ -4376,6 +4439,7 @@ std::vector<uint8_t> make_display_modes(const DisplayModeList& list) {
         put_u16(cursor, mode.refresh_hz);
         put_u16(cursor, mode.current ? 1 : 0);
     }
+    put_u64(cursor, list.request_id);
     return make_control(ControlType::DisplayModes, payload);
 }
 
@@ -4448,30 +4512,33 @@ bool parse_display_modes(const std::vector<uint8_t>& payload, DisplayModeList& l
         }
         list.modes.push_back(mode);
     }
-    if (!reader.at_end()) {
-        set_error(error, "DisplayModes has trailing bytes");
+    if (!reader.u64(list.request_id) || !reader.at_end()) {
+        set_error(error, "DisplayModes has a missing request id or trailing bytes");
         return false;
     }
     return true;
 }
 
 std::vector<uint8_t> make_set_display_mode(uint16_t display_index, uint16_t width,
-                                           uint16_t height, uint16_t refresh_hz) {
-    std::vector<uint8_t> payload(8);
+                                           uint16_t height, uint16_t refresh_hz, uint64_t request_id, uint64_t topology_revision) {
+    std::vector<uint8_t> payload(24);
     uint8_t* cursor = payload.data();
     put_u16(cursor, display_index);
     put_u16(cursor, width);
     put_u16(cursor, height);
     put_u16(cursor, refresh_hz);
+    put_u64(cursor, request_id);
+    put_u64(cursor, topology_revision);
     return make_control(ControlType::SetDisplayMode, payload);
 }
 
 bool parse_set_display_mode(const std::vector<uint8_t>& payload, uint16_t& display_index,
                             uint16_t& width, uint16_t& height, uint16_t& refresh_hz,
-                            std::string* error) {
+                            std::string* error, uint64_t* request_id, uint64_t* topology_revision) {
     Reader reader(payload.data(), payload.size());
+    uint64_t id = 0, revision = 0;
     if (!reader.u16(display_index) || !reader.u16(width) || !reader.u16(height) ||
-        !reader.u16(refresh_hz) || !reader.at_end()) {
+        !reader.u16(refresh_hz) || !reader.u64(id) || !reader.u64(revision) || !reader.at_end()) {
         set_error(error, "malformed SetDisplayMode");
         return false;
     }
@@ -4479,14 +4546,16 @@ bool parse_set_display_mode(const std::vector<uint8_t>& payload, uint16_t& displ
         set_error(error, "SetDisplayMode names an empty picture");
         return false;
     }
+    if (request_id) *request_id = id;
+    if (topology_revision) *topology_revision = revision;
     return true;
 }
 
 std::vector<uint8_t> make_display_mode_result(uint16_t display_index, uint16_t width,
                                               uint16_t height, uint16_t refresh_hz,
-                                              DisplayModeCode code, const std::string& reason) {
+                                              DisplayModeCode code, const std::string& reason, uint64_t request_id) {
     const std::string text = truncate_utf8_reason(reason, kMaxDisplayModeReason);
-    std::vector<uint8_t> payload(11 + text.size());
+    std::vector<uint8_t> payload(19 + text.size());
     uint8_t* cursor = payload.data();
     put_u16(cursor, display_index);
     put_u16(cursor, width);
@@ -4497,18 +4566,22 @@ std::vector<uint8_t> make_display_mode_result(uint16_t display_index, uint16_t w
     if (!text.empty()) {
         std::memcpy(cursor, text.data(), text.size());
     }
+    cursor += text.size();
+    put_u64(cursor, request_id);
     return make_control(ControlType::DisplayModeResult, payload);
 }
 
 bool parse_display_mode_result(const std::vector<uint8_t>& payload, uint16_t& display_index,
                                uint16_t& width, uint16_t& height, uint16_t& refresh_hz,
-                               DisplayModeCode& code, std::string& reason, std::string* error) {
+                               DisplayModeCode& code, std::string& reason, std::string* error,
+                               uint64_t* request_id) {
     Reader reader(payload.data(), payload.size());
     uint8_t raw_code = 0;
     uint16_t reason_size = 0;
+    uint64_t id = 0;
     if (!reader.u16(display_index) || !reader.u16(width) || !reader.u16(height) ||
         !reader.u16(refresh_hz) || !reader.u8(raw_code) || !reader.u16(reason_size) ||
-        !reader.string(reason, reason_size) || !reader.at_end()) {
+        !reader.string(reason, reason_size) || !reader.u64(id) || !reader.at_end()) {
         set_error(error, "malformed DisplayModeResult");
         return false;
     }
@@ -4523,6 +4596,7 @@ bool parse_display_mode_result(const std::vector<uint8_t>& payload, uint16_t& di
         set_error(error, "DisplayModeResult carries a malformed reason");
         return false;
     }
+    if (request_id) *request_id = id;
     return true;
 }
 

@@ -11,6 +11,7 @@ import 'pages/session_page.dart';
 import 'pages/display_window_page.dart';
 import 'session_window.dart';
 import 'theme.dart';
+import 'widgets/native_session_focus_traversal.dart';
 
 void main(List<String> args) {
   WidgetsFlutterBinding.ensureInitialized();
@@ -122,15 +123,17 @@ class ChastApp extends StatelessWidget {
                   recordingUploadContext: displayWindow!.uploadContext,
                 )
               : sessionWindow != null
-              ? SessionPage(
-                  target: sessionWindow!.target,
-                  account: sessionWindow!.account,
-                  settings: sessionWindow!.settings,
-                  fileTransferOnly: sessionWindow!.filesOnly,
-                  sessionMode: sessionWindow!.sessionMode,
-                  rdpPort: sessionWindow!.rdpPort,
-                  windowSession: true,
-                  initialDisplay: sessionWindow!.display,
+              ? NativeSessionFocusTraversal(
+                  child: SessionPage(
+                    target: sessionWindow!.target,
+                    account: sessionWindow!.account,
+                    settings: sessionWindow!.settings,
+                    fileTransferOnly: sessionWindow!.filesOnly,
+                    sessionMode: sessionWindow!.sessionMode,
+                    rdpPort: sessionWindow!.rdpPort,
+                    windowSession: true,
+                    initialDisplay: sessionWindow!.display,
+                  ),
                 )
               : HomePage(
                   initialTarget: initialConnection?.target,

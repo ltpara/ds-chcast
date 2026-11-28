@@ -54,6 +54,7 @@ class RemoteToolbar extends StatelessWidget {
     required this.audioAvailable,
     required this.audioMuted,
     required this.audioDevice,
+    this.audioPlaybackFailed = false,
     required this.onLoadAudioOutputs,
     required this.onSelectAudioOutput,
     required this.microphoneAvailable,
@@ -61,6 +62,8 @@ class RemoteToolbar extends StatelessWidget {
     required this.microphoneDevice,
     required this.voiceAvailable,
     required this.voiceEnabled,
+    this.voiceDevice = '',
+    this.voicePlaybackFailed = false,
     required this.voicePending,
     required this.onToggleVoiceCall,
     required this.audioAec,
@@ -106,6 +109,7 @@ class RemoteToolbar extends StatelessWidget {
     required this.modes,
     required this.modeChangeAvailable,
     required this.onSelectMode,
+    this.modesDisplay,
     required this.streamOptionsAvailable,
     required this.streamCodec,
     this.streamFullColor = false,
@@ -221,6 +225,7 @@ class RemoteToolbar extends StatelessWidget {
   /// The pinned playback endpoint id; empty follows the system default (the
   /// menu marks that entry).
   final String audioDevice;
+  final bool audioPlaybackFailed;
   final Future<List<ViewerAudioOutput>> Function() onLoadAudioOutputs;
   final Future<void> Function(String deviceId) onSelectAudioOutput;
   final bool microphoneAvailable;
@@ -231,13 +236,15 @@ class RemoteToolbar extends StatelessWidget {
   final String microphoneDevice;
   final bool voiceAvailable;
   final bool voiceEnabled;
+  final String voiceDevice;
+  final bool voicePlaybackFailed;
   final bool voicePending;
   final VoidCallback onToggleVoiceCall;
   final bool audioAec;
   final bool audioNoiseSuppression;
   final Future<List<ViewerMicrophoneDevice>> Function() onLoadMicrophones;
   final Future<void> Function(String deviceId) onSelectMicrophone;
-  final Future<void> Function(bool aec, bool noiseSuppression)
+  final Future<void> Function(bool? aec, bool? noiseSuppression)
   onSetAudioProcessing;
   final bool privacyAvailable;
   final bool privacyEnabled;
@@ -302,6 +309,8 @@ class RemoteToolbar extends StatelessWidget {
   final List<ViewerDisplayMode> modes;
   final bool modeChangeAvailable;
   final ValueChanged<ViewerDisplayMode> onSelectMode;
+  // Retire an open resolution popup when its streamed output changes.
+  final int? modesDisplay;
   final bool streamOptionsAvailable;
   final ViewerStreamCodec streamCodec;
   final bool streamFullColor;
@@ -395,9 +404,17 @@ class RemoteToolbar extends StatelessWidget {
 
   /// Lists the playback endpoints at the moment of the long press, so a
   /// device plugged in after the session started is offered too.
-  Future<void> _openAudioOutputMenu(BuildContext context) async {
+  Future<void> _openAudioOutputMenu(
+    BuildContext context, {
+    bool voice = false,
+  }) async {
     final List<ViewerAudioOutput> devices = await onLoadAudioOutputs();
     if (!context.mounted) {
+      return;
+    }
+    final owner = context.findAncestorWidgetOfExactType<RemoteToolbar>();
+    if (owner == null ||
+        !(voice ? owner.voiceAvailable : owner.audioAvailable)) {
       return;
     }
     final RenderBox? box = context.findRenderObject() as RenderBox?;
@@ -416,16 +433,25 @@ class RemoteToolbar extends StatelessWidget {
       color: const Color(0xFF24252B),
       elevation: 8,
       items: <PopupMenuEntry<String>>[
-        _audioOutputItem('', tr('系统默认输出'), tr('跟随 Windows 默认设备')),
+        _audioOutputItem('', tr('系统默认输出'), tr('跟随 Windows 默认设备'), voice: voice),
         for (final ViewerAudioOutput device in devices)
           _audioOutputItem(
             device.id,
             device.label,
             device.isDefault ? tr('系统默认设备') : tr('输出设备'),
+            voice: voice,
           ),
       ],
     );
-    if (selected != null && selected != audioDevice) {
+    if (!context.mounted) return;
+    final current = context.findAncestorWidgetOfExactType<RemoteToolbar>();
+    if (current != null &&
+        (voice ? current.voiceAvailable : current.audioAvailable) &&
+        selected != null &&
+        (selected != (voice ? current.voiceDevice : current.audioDevice) ||
+            (voice
+                ? current.voicePlaybackFailed
+                : current.audioPlaybackFailed))) {
       await onSelectAudioOutput(selected);
     }
   }
@@ -433,9 +459,10 @@ class RemoteToolbar extends StatelessWidget {
   PopupMenuItem<String> _audioOutputItem(
     String id,
     String title,
-    String detail,
-  ) {
-    final bool selected = id == audioDevice;
+    String detail, {
+    bool voice = false,
+  }) {
+    final bool selected = id == (voice ? voiceDevice : audioDevice);
     return PopupMenuItem<String>(
       value: id,
       height: 46,
@@ -485,6 +512,12 @@ class RemoteToolbar extends StatelessWidget {
     if (!context.mounted) {
       return;
     }
+    if (context
+            .findAncestorWidgetOfExactType<RemoteToolbar>()
+            ?.microphoneAvailable !=
+        true) {
+      return;
+    }
     final RenderBox? box = context.findRenderObject() as RenderBox?;
     if (box == null) {
       return;
@@ -523,14 +556,19 @@ class RemoteToolbar extends StatelessWidget {
           ),
       ],
     );
+    if (!context.mounted) return;
+    final current = context.findAncestorWidgetOfExactType<RemoteToolbar>();
+    if (current == null || !current.microphoneAvailable) return;
     if (selected is _MicSetting) {
+      // Send only the chosen setting. Another window's latest change may not
+      // have reached this view's status poll yet; native code preserves it.
       await onSetAudioProcessing(
-        selected == _MicSetting.aec ? !audioAec : audioAec,
+        selected == _MicSetting.aec ? !audioAec : null,
         selected == _MicSetting.noiseSuppression
             ? !audioNoiseSuppression
-            : audioNoiseSuppression,
+            : null,
       );
-    } else if (selected is String && selected != microphoneDevice) {
+    } else if (selected is String && selected != current.microphoneDevice) {
       await onSelectMicrophone(selected);
     }
   }
@@ -827,6 +865,7 @@ class RemoteToolbar extends StatelessWidget {
               ),
               if (activeDisplay != kViewerDisplayAll)
                 _ResolutionButton(
+                  key: ValueKey(modesDisplay),
                   modes: modes,
                   available: modeChangeAvailable,
                   onSelected: onSelectMode,
@@ -992,7 +1031,7 @@ class RemoteToolbar extends StatelessWidget {
                     ? tr('取消静音（长按选择输出设备）')
                     : tr('静音（长按选择输出设备）'),
                 disabled: !audioAvailable,
-                active: audioAvailable && !audioMuted,
+                active: audioAvailable && !audioPlaybackFailed && !audioMuted,
                 onTap: onToggleAudio,
                 onLongPress: (BuildContext context) =>
                     unawaited(_openAudioOutputMenu(context)),
@@ -1013,19 +1052,25 @@ class RemoteToolbar extends StatelessWidget {
                     unawaited(_openMicrophoneMenu(context)),
               ),
               _BarButton(
-                icon: voiceEnabled
+                icon: voicePlaybackFailed
+                    ? Icons.phone_disabled_rounded
+                    : voiceEnabled
                     ? Icons.phone_in_talk_rounded
                     : Icons.phone_outlined,
                 tooltip: !voiceAvailable
                     ? tr('服务端未开放语音通话')
                     : voicePending
                     ? tr('正在接通主机麦克风…')
+                    : voicePlaybackFailed
+                    ? tr('语音输出不可用（点击结束，长按选择设备）')
                     : voiceEnabled
-                    ? tr('结束语音通话')
-                    : tr('收听主机麦克风'),
+                    ? tr('结束语音通话（长按选择输出设备）')
+                    : tr('收听主机麦克风（长按选择输出设备）'),
                 disabled: !voiceAvailable || voicePending,
-                active: voiceEnabled,
+                active: voiceEnabled && !voicePlaybackFailed,
                 onTap: onToggleVoiceCall,
+                onLongPress: (context) =>
+                    unawaited(_openAudioOutputMenu(context, voice: true)),
               ),
               PopupMenuButton<int>(
                 tooltip: tr('虚拟显示器与隐私设置'),
@@ -1392,6 +1437,7 @@ class _SpecialKeysButton extends StatelessWidget {
         ],
       ],
     );
+    if (!context.mounted) return;
     if (selected != null && selected == 5) {
       onEditShortcuts?.call();
     } else if (selected != null &&
@@ -1911,6 +1957,7 @@ class _DisplayButton extends StatelessWidget {
 
 class _ResolutionButton extends StatelessWidget {
   const _ResolutionButton({
+    super.key,
     required this.modes,
     required this.available,
     required this.onSelected,

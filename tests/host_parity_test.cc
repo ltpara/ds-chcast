@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <future>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -206,9 +207,15 @@ struct FakeHelperCaptureTask final : IElevationTask {
     std::atomic<bool> cancelled{false};
     std::atomic<uint64_t> frames{0};
     std::atomic<unsigned> capture_started{0};
+    std::atomic<unsigned> capture_finished{0};
     std::atomic<unsigned> delay_ms{0};
+    std::atomic<bool> fail_next_capture{false};
 
-    ElevationState poll() override { return {0, code.load(), {}}; }
+    ElevationState poll() override {
+        const ElevationCode current = code.load();
+        return {0, current, current == ElevationCode::Failed
+            ? "simulated helper Capture RPC failure" : std::string{}};
+    }
     void commit() override {}
     void cancel() override {
         cancelled = true;
@@ -226,6 +233,12 @@ struct FakeHelperCaptureTask final : IElevationTask {
         ++capture_started;
         const unsigned delay = delay_ms.load();
         if (delay) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        ++capture_finished;
+        if (fail_next_capture.exchange(false)) {
+            code = ElevationCode::Failed;
+            if (error) *error = "simulated helper Capture RPC failure";
+            return false;
+        }
         constexpr uint32_t width = 640, height = 480;
         frame->width = width;
         frame->height = height;
@@ -233,6 +246,49 @@ struct FakeHelperCaptureTask final : IElevationTask {
         frame->bgra.assign(static_cast<size_t>(width) * height * 4u, 0x7f);
         return true;
     }
+};
+
+class ManagerBackedCaptureTask final : public IElevationTask {
+public:
+    explicit ManagerBackedCaptureTask(
+        std::shared_ptr<chast::host::PortableHelperElevatedManagerTask> manager)
+        : manager_(std::move(manager)) {}
+
+    ElevationState poll() override { return manager_->poll(); }
+    void commit() override { manager_->commit(); }
+    void cancel() override { manager_->cancel(); }
+    bool capture_ready() const override { return manager_->ready(); }
+
+    bool capture_frame(ElevationCaptureFrame* frame,
+                       std::string* error) override {
+        if (error != nullptr) error->clear();
+        if (frame == nullptr) {
+            if (error != nullptr) *error = "missing manager-backed frame output";
+            return false;
+        }
+        chast::host::PortableHelperCapturedFrame captured;
+        if (!manager_->CaptureFrame(&captured, error)) return false;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        std::vector<uint8_t> bgra;
+        if (!chast::decode_png_bgra(captured.png.data(), captured.png.size(),
+                                    width, height, bgra, error) ||
+            width != captured.width || height != captured.height ||
+            captured.frame_number == 0 ||
+            bgra.size() != static_cast<uint64_t>(width) * height * 4u) {
+            if (error != nullptr && error->empty())
+                *error = "manager-backed capture returned invalid frame metadata";
+            return false;
+        }
+        frame->width = width;
+        frame->height = height;
+        frame->frame_number = captured.frame_number;
+        frame->bgra = std::move(bgra);
+        return true;
+    }
+
+private:
+    std::shared_ptr<chast::host::PortableHelperElevatedManagerTask> manager_;
 };
 
 ElevationState elevation_answer(QuicSession& viewer, uint32_t id, ElevationCode code) {
@@ -342,6 +398,29 @@ void helper_ready_state_tracks_the_viewer_lifetime() {
     viewer.reset();
     require(until([&] { return task->cancelled.load(); }),
             "viewer disconnect cancels its helper lifecycle task");
+
+    Fixture shutdown_fixture;
+    auto shutdown_task = std::make_shared<FakeElevation>();
+    shutdown_fixture.config.elevation_state = [] {
+        return ElevationState{0, ElevationCode::Available, {}};
+    };
+    shutdown_fixture.config.request_elevation =
+        [shutdown_task](const ElevationRequestContext&) { return shutdown_task; };
+    shutdown_fixture.start();
+    auto shutdown_viewer = shutdown_fixture.connect();
+    elevation_answer(*shutdown_viewer, 0, ElevationCode::Available);
+    require(shutdown_viewer->request_elevation(33).ok(),
+            "active helper viewer requests approval before host shutdown");
+    elevation_answer(*shutdown_viewer, 33, ElevationCode::Pending);
+    shutdown_task->code = ElevationCode::HelperReady;
+    elevation_answer(*shutdown_viewer, 33, ElevationCode::HelperReady);
+    require(!shutdown_task->cancelled.load(),
+            "host shutdown scenario holds an active helper task");
+
+    shutdown_fixture.host->stop();
+    require(shutdown_task->cancelled.load(),
+            "HostServer shutdown cancels the active per-viewer helper task");
+    shutdown_viewer.reset();
 }
 
 void portable_helper_capture_uses_an_isolated_per_viewer_vp9_source() {
@@ -427,6 +506,298 @@ void portable_helper_capture_uses_an_isolated_per_viewer_vp9_source() {
     }, 5s), "revoking the helper restores the viewer's normal display stream");
 
     sibling.reset();
+    viewer.reset();
+    fixture.host->stop();
+}
+
+void portable_helper_host_shutdown_drains_inflight_capture() {
+    Fixture fixture;
+    auto task = std::make_shared<FakeHelperCaptureTask>();
+    task->delay_ms = 1500;
+    fixture.config.portable_helper_mode = true;
+    fixture.config.elevation_state = [] {
+        return ElevationState{0, ElevationCode::Available, {}};
+    };
+    fixture.config.request_elevation = [task](const ElevationRequestContext&) {
+        return task;
+    };
+    fixture.media->moving = true;
+    fixture.start();
+    auto viewer = fixture.connect();
+    elevation_answer(*viewer, 0, ElevationCode::Available);
+    require(viewer->request_elevation(34).ok(),
+            "viewer requests helper before shutdown during capture");
+    elevation_answer(*viewer, 34, ElevationCode::Pending);
+    task->code = ElevationCode::HelperReady;
+    elevation_answer(*viewer, 34, ElevationCode::HelperReady);
+    require(until([&] { return task->capture_started.load() != 0; }, 4s),
+            "an in-flight helper capture is established before HostServer shutdown");
+
+    fixture.host->stop();
+    require(task->cancelled.load(),
+            "HostServer shutdown revokes the helper while capture is in flight");
+    require(task->capture_finished.load() != 0,
+            "HostServer shutdown joins the in-flight helper capture before returning");
+    viewer.reset();
+}
+
+bool keyframe(QuicSession& viewer,
+              std::chrono::milliseconds timeout = 3s);
+bool codec_update(QuicSession& viewer, VideoCodec codec);
+
+void portable_helper_capture_failure_restores_the_shared_source() {
+    Fixture fixture;
+    auto task = std::make_shared<FakeHelperCaptureTask>();
+    fixture.config.portable_helper_mode = true;
+    fixture.config.elevation_state = [] {
+        return ElevationState{0, ElevationCode::Available, {}};
+    };
+    fixture.config.request_elevation = [task](const ElevationRequestContext&) {
+        return task;
+    };
+    fixture.media->moving = true;
+    fixture.start();
+    auto viewer = fixture.connect();
+    elevation_answer(*viewer, 0, ElevationCode::Available);
+
+    FrameHeader normal_frame;
+    std::vector<uint8_t> normal_bytes;
+    require(until([&] {
+        const auto result = viewer->receive_frame(normal_frame, normal_bytes, 40ms);
+        return result.ok() && normal_frame.codec == VideoCodec::H264;
+    }), "controller starts on the shared H264 source before helper approval");
+
+    require(viewer->request_elevation(61).ok(),
+            "controller requests the per-viewer helper");
+    elevation_answer(*viewer, 61, ElevationCode::Pending);
+    task->code = ElevationCode::HelperReady;
+    elevation_answer(*viewer, 61, ElevationCode::HelperReady);
+
+    FrameHeader helper_frame;
+    std::vector<uint8_t> helper_bytes;
+    require(until([&] {
+        const auto result = viewer->receive_frame(helper_frame, helper_bytes, 40ms);
+        return result.ok() && helper_frame.codec == VideoCodec::Vp9 && helper_frame.idr;
+    }, 6s), "approved helper frame becomes the per-viewer VP9 source");
+
+    task->fail_next_capture = true;
+    ElevationState failed = elevation_answer(*viewer, 61, ElevationCode::Failed);
+    require(failed.reason.find("simulated helper Capture RPC failure") !=
+                std::string::npos,
+            "helper capture RPC failure is reported with its reason");
+    require(until([&] { return task->cancelled.load(); }),
+            "a failed helper capture retires its authorization task");
+
+    require(codec_update(*viewer, VideoCodec::H264),
+            "helper capture failure re-announces the original shared codec");
+    require(viewer->request_keyframe().ok(),
+            "viewer can request an IDR from the restored shared source");
+    require(keyframe(*viewer, 8s),
+            "the original capture source resumes after helper failure");
+    viewer.reset();
+    fixture.host->stop();
+}
+
+void portable_helper_manager_capture_failure_propagates_through_host_server() {
+    using namespace chast::host;
+    struct ManagerFailureState {
+        std::mutex mutex;
+        HANDLE process = nullptr;
+        HANDLE capture_failed_event = nullptr;
+        std::shared_ptr<PortableHelperElevatedManagerTask> task;
+        bool canonical_arguments = false;
+        std::string start_error;
+        ~ManagerFailureState() {
+            std::lock_guard lock(mutex);
+            if (process != nullptr) {
+                if (WaitForSingleObject(process, 5000) != WAIT_OBJECT_0) {
+                    TerminateProcess(process, ERROR_CANCELLED);
+                    (void)WaitForSingleObject(process, 5000);
+                }
+                CloseHandle(process);
+            }
+            if (capture_failed_event != nullptr) CloseHandle(capture_failed_event);
+        }
+    } manager_state;
+    Fixture fixture;
+
+    PortableHelperProcessIdentity parent;
+    std::string error;
+    require(current_portable_helper_process_identity(&parent, &error) &&
+                parent.session_id != 0,
+            "manager-to-HostServer capture test captures the interactive parent identity");
+    const auto executable = executable_path();
+    fixture.config.portable_helper_mode = true;
+    fixture.config.elevation_state = [] {
+        return ElevationState{0, ElevationCode::Available, {}};
+    };
+    fixture.config.request_elevation = [&manager_state, &parent, &executable](
+        const ElevationRequestContext& context) -> std::shared_ptr<IElevationTask> {
+        PortableHelperInstanceId instance{};
+        PortableHelperConnectionId connection{};
+        PortableHelperLocalApprovalGate gate;
+        PortableHelperPendingApproval pending;
+        PortableHelperLocalApprovalReceipt receipt;
+        constexpr uint32_t operations = static_cast<uint32_t>(
+            PortableHelperOperation::CaptureFrames);
+        std::string start_error;
+        if (context.connection_id == 0 ||
+            !secure_random(instance.data(), instance.size()) ||
+            !secure_random(connection.data(), connection.size()) ||
+            !gate.QueueRemoteRequest(instance, connection, parent.session_id,
+                                     operations, &pending, &start_error) ||
+            !gate.Approve(std::move(pending), operations,
+                [](const PortableHelperApprovalRequestView& request,
+                   uint32_t approved, std::string*) {
+                    return request.windows_session_id != 0 &&
+                        request.requested_operations == approved;
+                }, &receipt, &start_error)) {
+            std::lock_guard lock(manager_state.mutex);
+            manager_state.start_error = start_error.empty()
+                ? "cannot prepare the isolated manager approval receipt"
+                : std::move(start_error);
+            return {};
+        }
+
+        const std::wstring capture_failure_event_name =
+            L"Local\\ChastPortableHelperCaptureFailure_" +
+            widen(hex_encode(instance.data(), instance.size()));
+        HANDLE capture_failure_event = CreateEventW(
+            nullptr, TRUE, FALSE, capture_failure_event_name.c_str());
+        if (capture_failure_event == nullptr) {
+            std::lock_guard lock(manager_state.mutex);
+            manager_state.start_error =
+                "cannot create isolated manager capture-failure barrier";
+            return {};
+        }
+        {
+            std::lock_guard lock(manager_state.mutex);
+            manager_state.capture_failed_event = capture_failure_event;
+        }
+
+        auto launcher = PortableHelperElevatedManagerSession::Launcher(
+            [&manager_state, &parent, &executable, instance](
+                const std::wstring& parameters,
+                DWORD& launch_error) -> HANDLE {
+                const std::wstring expected = L"--portable-helper-manager " +
+                    widen(hex_encode(instance.data(), instance.size())) + L" " +
+                    std::to_wstring(parent.process_id) + L" " +
+                    std::to_wstring(parent.creation_time);
+                {
+                    std::lock_guard lock(manager_state.mutex);
+                    manager_state.canonical_arguments = parameters == expected;
+                }
+                if (parameters != expected) {
+                    launch_error = ERROR_INVALID_PARAMETER;
+                    return nullptr;
+                }
+                const std::wstring command = L"\"" + executable +
+                    L"\" --portable-helper-manager-channel-fail-capture-retry-stop-server " +
+                    widen(hex_encode(instance.data(), instance.size())) + L" " +
+                    std::to_wstring(parent.process_id) + L" " +
+                    std::to_wstring(parent.creation_time);
+                std::vector<wchar_t> command_line(command.begin(), command.end());
+                command_line.push_back(L'\0');
+                STARTUPINFOW startup{sizeof(startup)};
+                PROCESS_INFORMATION child{};
+                if (!CreateProcessW(executable.c_str(), command_line.data(),
+                                    nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                                    nullptr, nullptr, &startup, &child)) {
+                    launch_error = GetLastError();
+                    return nullptr;
+                }
+                CloseHandle(child.hThread);
+                HANDLE retained = nullptr;
+                if (!DuplicateHandle(GetCurrentProcess(), child.hProcess,
+                                     GetCurrentProcess(), &retained,
+                                     SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                     FALSE, 0)) {
+                    launch_error = GetLastError();
+                    TerminateProcess(child.hProcess, ERROR_CANCELLED);
+                    CloseHandle(child.hProcess);
+                    return nullptr;
+                }
+                {
+                    std::lock_guard lock(manager_state.mutex);
+                    manager_state.process = retained;
+                }
+                launch_error = ERROR_SUCCESS;
+                return child.hProcess;
+            });
+        auto manager = PortableHelperElevatedManagerTask::Start(
+            std::move(receipt), 5000,
+            [connection_id = context.connection_id](std::string* live_error) {
+                if (connection_id != 0) return true;
+                if (live_error != nullptr)
+                    *live_error = "the requesting viewer is no longer live";
+                return false;
+            }, &start_error, std::move(launcher));
+        if (!manager) {
+            std::lock_guard lock(manager_state.mutex);
+            manager_state.start_error = start_error;
+            return {};
+        }
+        {
+            std::lock_guard lock(manager_state.mutex);
+            manager_state.task = manager;
+        }
+        return std::make_shared<ManagerBackedCaptureTask>(std::move(manager));
+    };
+
+    fixture.start();
+    auto viewer = fixture.connect();
+    FrameHeader normal_frame;
+    std::vector<uint8_t> normal_bytes;
+    require(until([&] {
+        const auto result = viewer->receive_frame(normal_frame, normal_bytes, 40ms);
+        return result.ok() && normal_frame.codec == VideoCodec::H264;
+    }), "viewer begins on the ordinary shared H264 source");
+    require(viewer->request_elevation(62).ok(),
+            "viewer requests a locally approved helper capture source");
+    const auto pending = elevation_answer(*viewer, 62, ElevationCode::Pending);
+    const auto ready = elevation_answer(*viewer, 62, ElevationCode::HelperReady);
+    const auto failed = elevation_answer(*viewer, 62, ElevationCode::Failed);
+    bool canonical_arguments = false;
+    std::shared_ptr<PortableHelperElevatedManagerTask> manager;
+    HANDLE child_process = nullptr;
+    HANDLE capture_failed_event = nullptr;
+    std::string start_error;
+    {
+        std::lock_guard lock(manager_state.mutex);
+        canonical_arguments = manager_state.canonical_arguments;
+        manager = manager_state.task;
+        child_process = manager_state.process;
+        capture_failed_event = manager_state.capture_failed_event;
+        start_error = manager_state.start_error;
+    }
+    require(pending.code == ElevationCode::Pending &&
+                ready.code == ElevationCode::HelperReady,
+            "HostServer exposes readiness only after the real manager IPC WorkerReady exchange");
+    require(canonical_arguments && manager != nullptr && child_process != nullptr,
+            start_error.empty()
+                ? "HostServer launched the isolated manager with canonical scoped arguments"
+                : start_error.c_str());
+    require(capture_failed_event != nullptr &&
+                WaitForSingleObject(capture_failed_event, 5000) == WAIT_OBJECT_0,
+            "the authenticated manager child actually executed the injected failing Capture callback");
+    require(failed.code == ElevationCode::Failed &&
+                failed.reason.find("desktop capture failed") != std::string::npos &&
+                !manager->ready(),
+            "manager Capture RPC failure reaches the viewer without leaking child diagnostics");
+
+    const DWORD child_exit = WaitForSingleObject(child_process, 5000);
+    DWORD child_exit_code = 1;
+    const bool child_exit_read = GetExitCodeProcess(child_process, &child_exit_code) != FALSE;
+    require(child_exit == WAIT_OBJECT_0 && child_exit_read && child_exit_code == 10,
+            "manager child attempts scoped cleanup and exits after the injected capture failure");
+    FrameHeader fallback_frame;
+    std::vector<uint8_t> fallback_bytes;
+    require(until([&] {
+        const auto result = viewer->receive_frame(fallback_frame, fallback_bytes, 40ms);
+        return result.ok() && fallback_frame.codec == VideoCodec::H264;
+    }), "failed helper capture leaves the viewer on its ordinary shared stream");
+
+    manager->cancel();
     viewer.reset();
     fixture.host->stop();
 }
@@ -543,6 +914,14 @@ void portable_helper_protocol() {
                 decode_portable_helper_message(encoded, &decoded, &error) &&
                 decoded.type == PortableHelperMessageType::ManagerInputEventRequest,
             "versioned IPC framing recognizes the manager input RPC");
+    typed_request.type = PortableHelperMessageType::ManagerCaptureFrameResult;
+    typed_request.sequence = 1;
+    typed_request.payload = {1};
+    require(encode_portable_helper_message(typed_request, &encoded, &error) &&
+                decode_portable_helper_message(encoded, &decoded, &error) &&
+                decoded.type == PortableHelperMessageType::ManagerCaptureFrameResult &&
+                decoded.payload == std::vector<uint8_t>{1},
+            "versioned IPC framing recognizes the correlated manager capture result");
 
     PortableHelperSequence sequence(message.instance_id);
     require(sequence.Accept(decoded, &error) && sequence.last_sequence() == 1,
@@ -577,7 +956,7 @@ void portable_helper_protocol() {
     bad[12] = 14;
     bad[13] = bad[14] = bad[15] = 0;
     bad[12] = static_cast<uint8_t>(
-        static_cast<uint32_t>(PortableHelperMessageType::ManagerInputEventRequest) + 1);
+        static_cast<uint32_t>(PortableHelperMessageType::ManagerCaptureFrameResult) + 1);
     rejected(bad, "helper parser rejects message types beyond the manager RPC table");
     bad = encoded;
     bad[52] = 1;
@@ -1614,6 +1993,141 @@ int portable_helper_cleanup_journal_child(int argc, char** argv) {
     return recovered ? 0 : 9;
 }
 
+int portable_helper_cleanup_pipe_child(int argc, char** argv) {
+    using namespace chast::host;
+    if (argc != 12 ||
+        std::string(argv[1]) != "--portable-helper-cleanup-pipe-child")
+      return 2;
+    const std::string mode(argv[2]);
+    if (mode != "ack-loss" && mode != "replay" &&
+        mode != "crash-before-tombstone" && mode != "retry")
+      return 3;
+
+    std::vector<uint8_t> directory_bytes, instance_bytes, connection_bytes;
+    if (!chast::hex_decode(argv[3], directory_bytes) || directory_bytes.empty() ||
+        !chast::hex_decode(argv[4], instance_bytes) ||
+        instance_bytes.size() != kPortableHelperInstanceIdBytes ||
+        !chast::hex_decode(argv[5], connection_bytes) ||
+        connection_bytes.size() != kPortableHelperInstanceIdBytes)
+      return 4;
+    const std::string directory_utf8(directory_bytes.begin(),
+                                     directory_bytes.end());
+    const std::filesystem::path directory(widen(directory_utf8));
+    PortableHelperInputJournalScope scope;
+    std::copy(instance_bytes.begin(), instance_bytes.end(),
+              scope.instance_id.begin());
+    std::copy(connection_bytes.begin(), connection_bytes.end(),
+              scope.connection_id.begin());
+    uint64_t session = 0, generation = 0, broker_pid = 0, broker_created = 0;
+    try {
+      session = std::stoull(argv[6]);
+      generation = std::stoull(argv[7]);
+      broker_pid = std::stoull(argv[8]);
+      broker_created = std::stoull(argv[9]);
+    } catch (...) {
+      return 5;
+    }
+    if (directory.empty() || session == 0 || session > 0xffffffffull ||
+        generation == 0 || broker_pid == 0 || broker_pid > 0xffffffffull ||
+        broker_created == 0)
+      return 6;
+    scope.windows_session_id = static_cast<uint32_t>(session);
+    scope.generation = generation;
+
+    PortableHelperProcessIdentity server_identity;
+    std::string error;
+    if (!query_portable_helper_process_identity(
+            static_cast<uint32_t>(broker_pid), &server_identity, &error) ||
+        server_identity.creation_time != broker_created)
+      return 7;
+    auto channel = PortableHelperPipe::ConnectInputCleanupClient(
+        scope.instance_id, scope.connection_id, scope.generation,
+        server_identity, 10000, &error);
+    if (!channel) return 8;
+    PortableHelperProcessIdentity peer_identity;
+    if (!channel->AuthenticatedPeer(&peer_identity, &error) ||
+        peer_identity.process_id != server_identity.process_id ||
+        peer_identity.creation_time != server_identity.creation_time)
+      return 9;
+
+    const std::wstring reached_name(argv[10], argv[10] + strlen(argv[10]));
+    const std::wstring resume_name(argv[11], argv[11] + strlen(argv[11]));
+    HANDLE reached = OpenEventW(EVENT_MODIFY_STATE, FALSE, reached_name.c_str());
+    HANDLE resume = OpenEventW(SYNCHRONIZE, FALSE, resume_name.c_str());
+    if (reached == nullptr || resume == nullptr) {
+      if (reached != nullptr) CloseHandle(reached);
+      if (resume != nullptr) CloseHandle(resume);
+      return 10;
+    }
+
+    const auto recover = [&](std::string* recovery_error) {
+      auto store = detail::open_portable_helper_input_journal_file_store_for_test(
+          scope, directory.wstring(), recovery_error);
+      if (!store) return false;
+      const std::wstring marker_path =
+          (directory / L"cleanup-pipe-effects.bin").wstring();
+      const auto executor = [&](const PortableHelperInputJournalScope& actual_scope,
+                                const PortableHelperInputJournalImage& image,
+                                std::string* executor_error) {
+        if (mode == "replay" ||
+            actual_scope.instance_id != scope.instance_id ||
+            actual_scope.connection_id != scope.connection_id ||
+            actual_scope.windows_session_id != scope.windows_session_id ||
+            actual_scope.generation != scope.generation || image.released ||
+            image.possible.keys.size() != 1) {
+          if (executor_error != nullptr)
+            *executor_error = "cleanup pipe replay unexpectedly executed an effect";
+          return false;
+        }
+        HANDLE marker = CreateFileW(
+            marker_path.c_str(), FILE_APPEND_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+        if (marker == INVALID_HANDLE_VALUE) {
+          if (executor_error != nullptr)
+            *executor_error = "cleanup pipe child cannot open its effect marker";
+          return false;
+        }
+        const uint8_t effect = 0xA5;
+        DWORD written = 0;
+        const bool recorded = WriteFile(marker, &effect, sizeof(effect),
+                                        &written, nullptr) != FALSE &&
+            written == sizeof(effect) && FlushFileBuffers(marker) != FALSE;
+        CloseHandle(marker);
+        if (!recorded && executor_error != nullptr)
+          *executor_error = "cleanup pipe child cannot persist its effect marker";
+        if (!recorded) return false;
+        if (mode == "crash-before-tombstone" &&
+            (!SetEvent(reached) ||
+             WaitForSingleObject(resume, 30000) != WAIT_OBJECT_0)) {
+          if (executor_error != nullptr)
+            *executor_error = "cleanup pipe child was not released from its effect barrier";
+          return false;
+        }
+        return true;
+      };
+      const bool recovered = recover_portable_helper_input_journal(
+          scope, *store, executor, recovery_error);
+      store.reset();
+      if (mode == "ack-loss" && recovered) {
+        if (!SetEvent(reached) ||
+            WaitForSingleObject(resume, 10000) != WAIT_OBJECT_0) {
+          if (recovery_error != nullptr)
+            *recovery_error = "cleanup pipe child was not released from its ACK barrier";
+          return false;
+        }
+      }
+      return recovered;
+    };
+
+    const bool completed = detail::run_portable_helper_input_cleanup_worker_transaction(
+        *channel, scope, recover, &error);
+    channel.reset();
+    CloseHandle(reached);
+    CloseHandle(resume);
+    return completed ? 0 : 11;
+}
+
 void portable_helper_cleanup_worker_crash_recovery() {
     using namespace chast::host;
     if (!process_can_harden_machine_state()) {
@@ -1769,6 +2283,253 @@ void portable_helper_cleanup_worker_crash_recovery() {
         std::filesystem::file_size(marker_path, size_error);
     require(!size_error && cleanup_effect_count == 2,
             "restart retries an interrupted effect once and skips a durable tombstone after ACK loss");
+}
+
+void portable_helper_cleanup_worker_pipe_ack_loss() {
+    using namespace chast::host;
+    if (!process_can_harden_machine_state()) {
+      std::printf("skip cleanup pipe ACK-loss regression (elevated admin or SYSTEM token required)\n");
+      return;
+    }
+    PortableHelperProcessIdentity broker;
+    std::string error;
+    require(current_portable_helper_process_identity(&broker, &error) &&
+                broker.session_id != 0,
+            "cleanup pipe test captures its interactive broker identity");
+
+    const auto directory = std::filesystem::temp_directory_path() /
+        (L"chast-cleanup-pipe-ACK-" +
+         std::to_wstring(GetCurrentProcessId()) + L"-" +
+         std::to_wstring(GetTickCount64()));
+    struct DirectoryCleanup final {
+      std::filesystem::path path;
+      ~DirectoryCleanup() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+      }
+    } directory_cleanup{directory};
+    require(CreateDirectoryW(directory.c_str(), nullptr) != FALSE &&
+                chast::harden_machine_state_directory(directory.wstring(), nullptr),
+            "create a protected isolated journal directory for pipe ACK-loss testing");
+
+    PortableHelperInputJournalScope scope;
+    scope.windows_session_id = broker.session_id;
+    scope.generation = 0x73;
+    require(secure_random(scope.instance_id.data(), scope.instance_id.size()) &&
+                secure_random(scope.connection_id.data(), scope.connection_id.size()),
+            "create a unique instance and connection scope for cleanup pipe testing");
+    const auto initialize_held_journal = [&] {
+      auto backing = detail::open_portable_helper_input_journal_file_store_for_test(
+          scope, directory.wstring(), &error);
+      if (!backing) return false;
+      auto journal = std::make_unique<PortableHelperInputJournal>(scope,
+          [&backing](const PortableHelperInputJournalImage& image,
+                     std::string* persist_error) {
+            return backing->Persist(image, persist_error);
+          });
+      chast::InputSideEffectIntent down;
+      down.sequence = 1;
+      down.api = chast::InputSideEffectApi::SendInput;
+      down.input_desktop_name = "Default";
+      INPUT key{};
+      key.type = INPUT_KEYBOARD;
+      key.ki.wVk = 'P';
+      key.ki.dwExtraInfo = chast::kInputInjectionTag;
+      down.inputs.push_back(key);
+      return journal->Initialize(&error) && journal->Prepare(down, &error) &&
+          journal->Complete(chast::InputSideEffectResult{
+              1, chast::InputSideEffectApi::SendInput, 1,
+              ERROR_SUCCESS, true}, &error);
+    };
+    require(initialize_held_journal(),
+            "persist a possible key state before testing authenticated cleanup IPC");
+
+    std::array<uint8_t, 16> nonce{};
+    require(secure_random(nonce.data(), nonce.size()),
+            "create private event names for cleanup pipe synchronization");
+    const std::string suffix = hex_encode(nonce.data(), nonce.size());
+    const std::wstring reached_name =
+        widen("Local\\ChastCleanupPipeReached-" + suffix);
+    const std::wstring resume_name =
+        widen("Local\\ChastCleanupPipeResume-" + suffix);
+    HANDLE reached = CreateEventW(nullptr, TRUE, FALSE, reached_name.c_str());
+    HANDLE resume = CreateEventW(nullptr, TRUE, FALSE, resume_name.c_str());
+    struct EventCleanup final {
+      HANDLE reached;
+      HANDLE resume;
+      ~EventCleanup() {
+        if (reached != nullptr) CloseHandle(reached);
+        if (resume != nullptr) CloseHandle(resume);
+      }
+    } event_cleanup{reached, resume};
+    require(reached != nullptr && resume != nullptr,
+            "create private synchronization events for cleanup pipe children");
+    if (reached == nullptr || resume == nullptr) return;
+
+    struct ChildProcess final {
+      HANDLE process = nullptr;
+      DWORD process_id = 0;
+      ~ChildProcess() { reset(); }
+      void reset() {
+        if (process == nullptr) return;
+        if (WaitForSingleObject(process, 0) != WAIT_OBJECT_0) {
+          (void)TerminateProcess(process, ERROR_CANCELLED);
+          (void)WaitForSingleObject(process, 5000);
+        }
+        CloseHandle(process);
+        process = nullptr;
+        process_id = 0;
+      }
+    } child;
+
+    const std::string directory_utf8 = narrow(directory.wstring());
+    const std::string encoded_directory = hex_encode(
+        reinterpret_cast<const uint8_t*>(directory_utf8.data()),
+        directory_utf8.size());
+    const auto quote = [](const std::wstring& value) {
+      return L"\"" + value + L"\"";
+    };
+    const auto launch_child = [&](const char* mode) {
+      const std::wstring executable = executable_path();
+      const std::wstring command = quote(executable) +
+          L" --portable-helper-cleanup-pipe-child " + widen(mode) + L" " +
+          widen(encoded_directory) + L" " +
+          widen(hex_encode(scope.instance_id.data(), scope.instance_id.size())) + L" " +
+          widen(hex_encode(scope.connection_id.data(), scope.connection_id.size())) + L" " +
+          std::to_wstring(scope.windows_session_id) + L" " +
+          std::to_wstring(scope.generation) + L" " +
+          std::to_wstring(broker.process_id) + L" " +
+          std::to_wstring(broker.creation_time) + L" " + quote(reached_name) + L" " +
+          quote(resume_name);
+      std::vector<wchar_t> command_line(command.begin(), command.end());
+      command_line.push_back(L'\0');
+      STARTUPINFOW startup{sizeof(startup)};
+      PROCESS_INFORMATION created{};
+      if (!CreateProcessW(executable.c_str(), command_line.data(), nullptr,
+                          nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
+                          &startup, &created))
+        return false;
+      CloseHandle(created.hThread);
+      child.process = created.hProcess;
+      child.process_id = created.dwProcessId;
+      return true;
+    };
+    const auto start_transaction = [&](const char* mode,
+        std::unique_ptr<PortableHelperPipe>* endpoint) {
+      *endpoint = PortableHelperPipe::CreateInputCleanupServer(
+          scope.instance_id, scope.connection_id, scope.generation,
+          broker.logon_sid, &error);
+      if (!*endpoint || !launch_child(mode)) return false;
+      PortableHelperProcessIdentity child_identity;
+      if (!query_portable_helper_process_identity(
+              child.process_id, &child_identity, &error) ||
+          !(*endpoint)->Accept(child_identity, 10000, &error))
+        return false;
+      PortableHelperMessage request;
+      return make_portable_helper_input_cleanup_request(
+                 scope, scope.generation, &request, &error) &&
+          (*endpoint)->Send(std::move(request), 5000, &error);
+    };
+
+    const auto marker_path = directory / L"cleanup-pipe-effects.bin";
+    std::unique_ptr<PortableHelperPipe> endpoint;
+    require(start_transaction("crash-before-tombstone", &endpoint),
+            "authenticate cleanup child and send its exact scoped release request");
+    require(WaitForSingleObject(reached, 10000) == WAIT_OBJECT_0,
+            "cleanup child records its effect and pauses before tombstone commit");
+    endpoint.reset();
+    require(TerminateProcess(child.process, ERROR_CANCELLED) != FALSE &&
+                WaitForSingleObject(child.process, 10000) == WAIT_OBJECT_0,
+            "kill the isolated cleanup child after effect but before durable release");
+    DWORD killed_exit = ERROR_SUCCESS;
+    require(GetExitCodeProcess(child.process, &killed_exit) != FALSE &&
+                killed_exit == ERROR_CANCELLED,
+            "forced cleanup-child exit is confirmed at the pre-tombstone boundary");
+    child.reset();
+
+    auto store = detail::open_portable_helper_input_journal_file_store_for_test(
+        scope, directory.wstring(), &error);
+    PortableHelperInputJournalImage loaded;
+    bool found = false;
+    require(store != nullptr && store->Load(&loaded, &found, &error) && found &&
+                !loaded.released && loaded.possible.keys.size() == 1,
+            "child death before tombstone leaves the durable possible state retryable");
+    store.reset();
+
+    require(start_transaction("retry", &endpoint),
+            "restart cleanup in a separate authenticated child after pre-commit crash");
+    PortableHelperMessage acknowledgement;
+    require(endpoint->Receive(&acknowledgement, 10000, &error) &&
+                acknowledgement.type == PortableHelperMessageType::Acknowledgement &&
+                acknowledgement.request_id == scope.generation &&
+                acknowledgement.payload == std::vector<uint8_t>{1},
+            "crash recovery retries the pending release and returns a scoped ACK");
+    require(WaitForSingleObject(child.process, 10000) == WAIT_OBJECT_0,
+            "restarted cleanup child exits after committing the released tombstone");
+    DWORD retry_exit = ERROR_GEN_FAILURE;
+    require(GetExitCodeProcess(child.process, &retry_exit) != FALSE &&
+                retry_exit == ERROR_SUCCESS,
+            "restarted cleanup child confirms durable recovery success");
+    endpoint.reset();
+    child.reset();
+    store = detail::open_portable_helper_input_journal_file_store_for_test(
+        scope, directory.wstring(), &error);
+    require(store != nullptr && store->Load(&loaded, &found, &error) && found &&
+                loaded.released && loaded.possible.keys.empty(),
+            "recovery retry durably closes the original crashed generation");
+    store.reset();
+
+    std::error_code size_error;
+    uintmax_t effect_count = std::filesystem::file_size(marker_path, size_error);
+    require(!size_error && effect_count == 2,
+            "pre-tombstone crash is retried conservatively after one uncertain effect");
+
+    scope.generation = 0x74;
+    require(ResetEvent(reached) != FALSE && ResetEvent(resume) != FALSE &&
+                initialize_held_journal(),
+            "seed a second generation for the post-tombstone ACK-loss scenario");
+    require(start_transaction("ack-loss", &endpoint),
+            "authenticate a cleanup child for the post-commit ACK-loss scenario");
+    require(WaitForSingleObject(reached, 10000) == WAIT_OBJECT_0,
+            "cleanup child durably releases the second generation before its ACK barrier");
+    endpoint.reset();
+    require(SetEvent(resume) != FALSE,
+            "release cleanup child after deliberately closing its ACK pipe");
+    require(WaitForSingleObject(child.process, 10000) == WAIT_OBJECT_0,
+            "cleanup child exits after its durable response loses the pipe");
+    DWORD first_exit = ERROR_SUCCESS;
+    require(GetExitCodeProcess(child.process, &first_exit) != FALSE &&
+                first_exit == 11,
+            "worker transaction reports failure when the post-commit ACK is lost");
+    child.reset();
+
+    store = detail::open_portable_helper_input_journal_file_store_for_test(
+        scope, directory.wstring(), &error);
+    require(store != nullptr && store->Load(&loaded, &found, &error) && found &&
+                loaded.released && loaded.possible.keys.empty(),
+            "lost ACK leaves a durable released tombstone available to retry");
+    store.reset();
+
+    require(start_transaction("replay", &endpoint),
+            "restart a separate authenticated cleanup child for idempotent retry");
+    acknowledgement = {};
+    require(endpoint->Receive(&acknowledgement, 10000, &error) &&
+                acknowledgement.type == PortableHelperMessageType::Acknowledgement &&
+                acknowledgement.request_id == scope.generation &&
+                acknowledgement.payload == std::vector<uint8_t>{1},
+            "retry receives success only after reading the durable released tombstone");
+    require(WaitForSingleObject(child.process, 10000) == WAIT_OBJECT_0,
+            "replayed cleanup child exits after acknowledging its no-op recovery");
+    DWORD replay_exit = ERROR_GEN_FAILURE;
+    require(GetExitCodeProcess(child.process, &replay_exit) != FALSE &&
+                replay_exit == ERROR_SUCCESS,
+            "replayed cleanup child reports successful idempotent completion");
+    endpoint.reset();
+    child.reset();
+
+    effect_count = std::filesystem::file_size(marker_path, size_error);
+    require(!size_error && effect_count == 3,
+            "durable tombstone prevents the ACK-loss retry from repeating cleanup effects");
 }
 
 void portable_helper_authorization() {
@@ -2929,8 +3690,36 @@ void portable_helper_worker_supervision() {
 
 int portable_helper_manager_channel_server_child(int argc, char** argv) {
     using namespace chast::host;
-    if (argc != 5 ||
-        std::string(argv[1]) != "--portable-helper-manager-channel-server")
+    const std::string manager_mode = argc == 5 ? argv[1] : "";
+    const bool wrong_capture_result_id = manager_mode ==
+        "--portable-helper-manager-channel-wrong-capture-result-id-server";
+    const bool invalid_capture_result_status = manager_mode ==
+        "--portable-helper-manager-channel-invalid-capture-result-status-server";
+    const bool invalid_capture_result_length = manager_mode ==
+        "--portable-helper-manager-channel-invalid-capture-result-length-server";
+    const bool malformed_capture_result = wrong_capture_result_id ||
+        invalid_capture_result_status || invalid_capture_result_length;
+    const bool fail_capture_retry_stop = argc == 5 && std::string(argv[1]) ==
+        "--portable-helper-manager-channel-fail-capture-retry-stop-server";
+    const bool slow_capture = argc == 5 && std::string(argv[1]) ==
+        "--portable-helper-manager-channel-slow-capture-server";
+    const bool fail_capture = fail_capture_retry_stop ||
+        (argc == 5 && std::string(argv[1]) ==
+            "--portable-helper-manager-channel-fail-capture-server");
+    const bool fail_stop = argc == 5 && std::string(argv[1]) ==
+        "--portable-helper-manager-channel-fail-stop-server";
+    const bool retry_stop = fail_capture_retry_stop ||
+        (argc == 5 && std::string(argv[1]) ==
+            "--portable-helper-manager-channel-retry-stop-server");
+    const bool delayed_exit = argc == 5 && std::string(argv[1]) ==
+        "--portable-helper-manager-channel-delayed-exit-server";
+    const bool slow_start = argc == 5 && std::string(argv[1]) ==
+        "--portable-helper-manager-channel-slow-start-server";
+    if (argc != 5) return 2;
+    if (argc == 5 && std::string(argv[1]) !=
+            "--portable-helper-manager-channel-server" && !slow_capture &&
+            !fail_capture && !fail_stop && !retry_stop && !delayed_exit &&
+            !slow_start && !malformed_capture_result)
         return 2;
     std::vector<uint8_t> instance_bytes;
     if (!chast::hex_decode(argv[2], instance_bytes) ||
@@ -2959,8 +3748,74 @@ int portable_helper_manager_channel_server_child(int argc, char** argv) {
                                                           5000, &error);
     if (!pipe) return 6;
 
+    HANDLE capture_started_event = nullptr;
+    if (slow_capture) {
+        const std::wstring event_name =
+            L"Local\\ChastPortableHelperSlowCapture_" + widen(argv[2]);
+        capture_started_event = OpenEventW(EVENT_MODIFY_STATE, FALSE,
+                                            event_name.c_str());
+        if (capture_started_event == nullptr) return 7;
+    }
+    HANDLE startup_started_event = nullptr;
+    if (slow_start) {
+        const std::wstring event_name =
+            L"Local\\ChastPortableHelperSlowStart_" + widen(argv[2]);
+        startup_started_event = OpenEventW(EVENT_MODIFY_STATE, FALSE,
+                                            event_name.c_str());
+        if (startup_started_event == nullptr) return 8;
+    }
+    HANDLE capture_failed_event = nullptr;
+    if (fail_capture) {
+        const std::wstring event_name =
+            L"Local\\ChastPortableHelperCaptureFailure_" + widen(argv[2]);
+        capture_failed_event = OpenEventW(EVENT_MODIFY_STATE, FALSE,
+                                           event_name.c_str());
+        if (capture_failed_event == nullptr) return 17;
+    }
+
     PortableHelperAuthorization manager_authorization;
-    const auto start_session = [&manager_authorization, &current](
+    if (malformed_capture_result) {
+        uint64_t start_request_id = 0;
+        PortableHelperGrant grant;
+        PortableHelperSecret proof{};
+        if (!receive_portable_helper_manager_start(
+                *pipe, current.session_id, 5000, &start_request_id, &grant,
+                &error) ||
+            !manager_authorization.AcceptParentAuthorizedGrant(
+                grant, current.session_id, &error) ||
+            !make_portable_helper_worker_ready_proof(grant, &proof, &error) ||
+            !manager_authorization.ConfirmBrokerManagedWorkerReady(
+                grant, proof, &error) ||
+            !send_portable_helper_manager_ready(
+                *pipe, start_request_id, true, &proof, 5000, &error)) {
+            SecureZeroMemory(proof.data(), proof.size());
+            return 18;
+        }
+        SecureZeroMemory(proof.data(), proof.size());
+        PortableHelperMessage request;
+        if (!pipe->Receive(&request, 5000, &error) ||
+            request.type !=
+                PortableHelperMessageType::ManagerCaptureFrameRequest ||
+            request.request_id == 0 || !request.payload.empty() ||
+            request.request_id == (std::numeric_limits<uint64_t>::max)())
+            return 19;
+        PortableHelperMessage malformed;
+        malformed.type = PortableHelperMessageType::ManagerCaptureFrameResult;
+        malformed.request_id = wrong_capture_result_id
+            ? request.request_id + 1 : request.request_id;
+        malformed.payload = invalid_capture_result_status
+            ? std::vector<uint8_t>{2}
+            : invalid_capture_result_length
+                ? std::vector<uint8_t>{1, 0}
+                : std::vector<uint8_t>{1};
+        if (!pipe->Send(std::move(malformed), 5000, &error)) return 20;
+        if (!manager_authorization.Revoke([] { return true; },
+                                         [] { return true; }, &error))
+            return 21;
+        return 0;
+    }
+    const auto start_session = [&manager_authorization, &current, slow_start,
+                                startup_started_event](
         const PortableHelperGrant& grant, PortableHelperSecret* proof,
         std::string* start_error) {
         if (!manager_authorization.AcceptParentAuthorizedGrant(
@@ -2970,19 +3825,47 @@ int portable_helper_manager_channel_server_child(int argc, char** argv) {
             !manager_authorization.ConfirmBrokerManagedWorkerReady(
                 grant, *proof, start_error))
             return false;
+        if (slow_start) {
+            SetEvent(startup_started_event);
+            Sleep(1500);
+        }
         return true;
     };
-    const auto stop_session = [&manager_authorization](std::string* stop_error) {
+    unsigned stop_attempts = 0;
+    const auto stop_session = [&](std::string* stop_error) {
+        ++stop_attempts;
+        if (retry_stop && stop_attempts == 1) {
+            if (stop_error != nullptr) *stop_error = "injected temporary cleanup failure";
+            return false;
+        }
+        if (retry_stop && stop_attempts == 2)
+            throw std::runtime_error("injected temporary cleanup exception");
+        if (fail_stop) {
+            if (stop_error != nullptr)
+                *stop_error = "injected manager cleanup rejection";
+            return false;
+        }
         return manager_authorization.Revoke([] { return true; },
                                            [] { return true; }, stop_error);
     };
-    const auto capture_frame = [](uint64_t, uint32_t,
+    const auto capture_frame = [capture_started_event, capture_failed_event,
+                                fail_capture](uint64_t, uint32_t,
                                   PortableHelperCapturedFrame* frame,
                                   std::string* capture_error) {
+        if (fail_capture) {
+            SetEvent(capture_failed_event);
+            if (capture_error != nullptr)
+                *capture_error = "injected manager capture device failure";
+            return false;
+        }
         if (frame == nullptr) {
             if (capture_error != nullptr)
                 *capture_error = "missing test frame output";
             return false;
+        }
+        if (capture_started_event != nullptr) {
+            SetEvent(capture_started_event);
+            Sleep(1500);
         }
         frame->width = 2;
         frame->height = 2;
@@ -3000,10 +3883,30 @@ int portable_helper_manager_channel_server_child(int argc, char** argv) {
             *input_error = "unexpected test input event";
         return false;
     };
-    return run_portable_helper_manager_control_channel(
-               *pipe, current.session_id, 5000, start_session, stop_session,
-               &error, capture_frame, input_event)
-        ? 0 : 10;
+    const bool served = run_portable_helper_manager_control_channel(
+        *pipe, current.session_id, 5000, start_session, stop_session,
+        &error, capture_frame, input_event);
+    if (capture_started_event != nullptr) CloseHandle(capture_started_event);
+    if (startup_started_event != nullptr) CloseHandle(startup_started_event);
+    if (capture_failed_event != nullptr) CloseHandle(capture_failed_event);
+    if ((retry_stop || fail_stop) && stop_attempts != 3) return 11;
+    if (retry_stop && manager_authorization.state() !=
+            PortableHelperAuthorizationState::Revoked) return 12;
+    if (slow_start &&
+        (stop_attempts != 1 || manager_authorization.state() !=
+            PortableHelperAuthorizationState::Revoked)) return 15;
+    if (fail_capture && !retry_stop &&
+        (stop_attempts != 1 || manager_authorization.state() !=
+            PortableHelperAuthorizationState::Revoked)) return 16;
+    if (delayed_exit && served) {
+        const std::wstring event_name = L"Local\\ChastPortableHelperExit_" + widen(argv[2]);
+        HANDLE exit_allowed = OpenEventW(SYNCHRONIZE, FALSE, event_name.c_str());
+        if (exit_allowed == nullptr) return 13;
+        const DWORD waited = WaitForSingleObject(exit_allowed, 10000);
+        CloseHandle(exit_allowed);
+        if (waited != WAIT_OBJECT_0 || stop_attempts != 1) return 14;
+    }
+    return served ? 0 : 10;
 }
 
 int portable_helper_control_server_child(int argc, char** argv) {
@@ -3578,7 +4481,10 @@ void portable_helper_service_channel_transport() {
     child.hProcess = nullptr;
 }
 
-void portable_helper_manager_channel_transport() {
+void exercise_portable_helper_manager_channel(bool retry_cleanup,
+                                              bool disconnect,
+                                              bool disconnect_during_start = false,
+                                              uint8_t malformed_capture_result_mode = 0) {
     using namespace chast::host;
     PortableHelperProcessIdentity parent;
     std::string error;
@@ -3615,9 +4521,43 @@ void portable_helper_manager_channel_transport() {
             "manager bootstrap uses a separate instance-derived pipe endpoint");
     if (!server) return;
 
+    HANDLE startup_started_event = nullptr;
+    if (disconnect_during_start) {
+        const std::wstring event_name = L"Local\\ChastPortableHelperSlowStart_" +
+            widen(hex_encode(instance.data(), instance.size()));
+        startup_started_event = CreateEventW(nullptr, TRUE, FALSE,
+                                              event_name.c_str());
+        require(startup_started_event != nullptr,
+                "manager startup-disconnect test creates a child-visible barrier");
+        if (startup_started_event == nullptr) return;
+    }
+
     const auto executable = executable_path();
-    const std::wstring command = L"\"" + executable +
-        L"\" --portable-helper-manager-channel-server " +
+    const wchar_t* malformed_capture_mode = nullptr;
+    switch (malformed_capture_result_mode) {
+      case 1:
+        malformed_capture_mode =
+            L"--portable-helper-manager-channel-wrong-capture-result-id-server ";
+        break;
+      case 2:
+        malformed_capture_mode =
+            L"--portable-helper-manager-channel-invalid-capture-result-status-server ";
+        break;
+      case 3:
+        malformed_capture_mode =
+            L"--portable-helper-manager-channel-invalid-capture-result-length-server ";
+        break;
+      default:
+        break;
+    }
+    const std::wstring command = L"\"" + executable + L"\" " +
+        (disconnect_during_start
+            ? L"--portable-helper-manager-channel-slow-start-server "
+            : malformed_capture_mode != nullptr
+                ? malformed_capture_mode
+                : retry_cleanup
+                ? L"--portable-helper-manager-channel-retry-stop-server "
+                : L"--portable-helper-manager-channel-server ") +
         widen(hex_encode(instance.data(), instance.size())) + L" " +
         std::to_wstring(parent.process_id) + L" " +
         std::to_wstring(parent.creation_time);
@@ -3665,6 +4605,24 @@ void portable_helper_manager_channel_transport() {
     check_child(send_portable_helper_manager_start(
                     *server, grant, 701, 5000, &error),
                 "host sends only the locally approved scoped grant over manager IPC");
+    if (disconnect_during_start) {
+        const DWORD start_entered =
+            WaitForSingleObject(startup_started_event, 5000);
+        server->Close();
+        const DWORD child_wait = WaitForSingleObject(child.hProcess, 5000);
+        DWORD child_exit_code = 1;
+        const bool exit_code_read =
+            GetExitCodeProcess(child.hProcess, &child_exit_code) != FALSE;
+        check_child(start_entered == WAIT_OBJECT_0 &&
+                        child_wait == WAIT_OBJECT_0 && exit_code_read &&
+                        child_exit_code == 10,
+                    "manager cleans up and exits when the host pipe closes during grant startup");
+        CloseHandle(startup_started_event);
+        startup_started_event = nullptr;
+        CloseHandle(child.hProcess);
+        child.hProcess = nullptr;
+        return;
+    }
     PortableHelperSecret proof{};
     const bool manager_ready = receive_portable_helper_manager_ready(
         *server, authorization, grant, 701, 5000, &proof, &error);
@@ -3677,6 +4635,25 @@ void portable_helper_manager_channel_transport() {
                 "host opens its forwarding gate only after correlated WorkerReady proof");
     PortableHelperManagerRpc manager_rpc(*server, authorization, grant);
     PortableHelperCapturedFrame frame;
+    if (malformed_capture_result_mode != 0) {
+        const bool accepted = manager_rpc.CaptureFrame(703, 5000, &frame, &error);
+        check_child(!accepted &&
+                        error.find("capture result is stale or malformed") !=
+                            std::string::npos &&
+                        authorization.state() ==
+                            PortableHelperAuthorizationState::Revoked,
+                    "a stale manager capture result fails closed and revokes forwarding");
+        check_child(WaitForSingleObject(child.hProcess, 5000) == WAIT_OBJECT_0,
+                    "malformed-result manager child exits after rejecting its test response");
+        DWORD malformed_exit_code = 1;
+        check_child(GetExitCodeProcess(child.hProcess, &malformed_exit_code) &&
+                        malformed_exit_code == 0,
+                    "malformed-result child confirms its authenticated WorkerReady and response send");
+        CloseHandle(child.hProcess);
+        child.hProcess = nullptr;
+        if (startup_started_event != nullptr) CloseHandle(startup_started_event);
+        return;
+    }
     check_child(manager_rpc.CaptureFrame(703, 5000, &frame, &error) &&
                     frame.width == 2 && frame.height == 2 &&
                     frame.frame_number == 17 && frame.png.size() == 8,
@@ -3695,18 +4672,129 @@ void portable_helper_manager_channel_transport() {
                 "manager proxy refuses an input operation outside the approved grant before IPC");
     check_child(manager_rpc.SendInputEvent(704, event, 5000, &error),
                 "manager relays only the locally authorized typed input event");
-    check_child(manager_rpc.Stop(702, 5000, &error) &&
-                    authorization.state() ==
-                        PortableHelperAuthorizationState::Revoked,
-                "host waits for cleanup acknowledgement before closing its authorization gate");
-    server.reset();
+    if (disconnect) {
+        // This deliberately bypasses Stop: the manager must finish cleanup
+        // retries on pipe loss without needing another host request.
+        server->Close();
+        check_child(!manager_rpc.CaptureFrame(706, 5000, &frame, &error) &&
+                        authorization.state() !=
+                            PortableHelperAuthorizationState::Ready,
+                    "disconnected manager channel cannot forward more desktop operations");
+    } else {
+        check_child(manager_rpc.Stop(702, 5000, &error) &&
+                        authorization.state() ==
+                            PortableHelperAuthorizationState::Revoked,
+                    "host waits for successful cleanup before accepting Stop ACK");
+    }
     check_child(WaitForSingleObject(child.hProcess, 5000) == WAIT_OBJECT_0,
-                "manager channel closes after the helper lifecycle is acknowledged");
+                "manager finishes cleanup after explicit Stop or host pipe loss");
     DWORD exit_code = 1;
-    check_child(GetExitCodeProcess(child.hProcess, &exit_code) && exit_code == 0,
-                "isolated manager peer completes the typed lifecycle exchange");
+    check_child(GetExitCodeProcess(child.hProcess, &exit_code) &&
+                    exit_code == (disconnect ? 10u : 0u),
+                "manager verifies cleanup retry count and revoked state before exiting");
     CloseHandle(child.hProcess);
     child.hProcess = nullptr;
+    if (startup_started_event != nullptr) CloseHandle(startup_started_event);
+}
+
+void portable_helper_manager_channel_transport() {
+    exercise_portable_helper_manager_channel(false, false);
+    exercise_portable_helper_manager_channel(false, false, false, 1);
+    exercise_portable_helper_manager_channel(false, false, false, 2);
+    exercise_portable_helper_manager_channel(false, false, false, 3);
+}
+
+void portable_helper_manager_cleanup_retries() {
+    exercise_portable_helper_manager_channel(true, false);
+    exercise_portable_helper_manager_channel(true, true);
+    exercise_portable_helper_manager_channel(false, false, true);
+}
+
+void portable_helper_manager_process_exit_monitor() {
+    using namespace chast::host;
+    const std::wstring executable = executable_path();
+    const std::wstring command = L"\"" + executable +
+        L"\" --portable-helper-manager-exit-monitor-child";
+    std::vector<wchar_t> command_line(command.begin(), command.end());
+    command_line.push_back(L'\0');
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION child{};
+    require(CreateProcessW(executable.c_str(), command_line.data(), nullptr,
+                           nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
+                           &startup, &child) != FALSE,
+            "manager exit monitor test starts an isolated short-lived child");
+    if (child.hProcess == nullptr) return;
+    CloseHandle(child.hThread);
+
+    HANDLE observation_process = nullptr;
+    const bool duplicated = DuplicateHandle(
+        GetCurrentProcess(), child.hProcess, GetCurrentProcess(),
+        &observation_process,
+        SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0) != FALSE;
+    HANDLE pending_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE exit_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    require(duplicated && pending_event != nullptr && exit_event != nullptr,
+            "manager exit monitor test retains an independent observation handle");
+    if (!duplicated || pending_event == nullptr || exit_event == nullptr) {
+        TerminateProcess(child.hProcess, ERROR_CANCELLED);
+        (void)WaitForSingleObject(child.hProcess, 5000);
+        CloseHandle(child.hProcess);
+        if (observation_process != nullptr) CloseHandle(observation_process);
+        if (pending_event != nullptr) CloseHandle(pending_event);
+        if (exit_event != nullptr) CloseHandle(exit_event);
+        return;
+    }
+
+    std::mutex observation_mutex;
+    std::string exit_notice;
+    std::string diagnostic;
+    std::string supervision_error;
+    const bool supervised = detail::supervise_aborted_portable_helper_manager(
+        &child.hProcess, true, 10,
+        [&](const std::string& notice) {
+          if (notice.find("manager process exit observed") != std::string::npos) {
+            {
+              std::lock_guard lock(observation_mutex);
+              exit_notice = notice;
+            }
+            SetEvent(exit_event);
+          } else {
+            SetEvent(pending_event);
+          }
+        },
+        &diagnostic, &supervision_error);
+    require(supervised && child.hProcess == nullptr,
+            "aborted manager supervision transfers a live process handle to the exit monitor");
+    require(WaitForSingleObject(pending_event, 0) == WAIT_OBJECT_0 &&
+                diagnostic.find("grant_sent=true") != std::string::npos,
+            "aborted manager supervision reports that cleanup remains pending");
+    if (!supervised && child.hProcess != nullptr) {
+        TerminateProcess(child.hProcess, ERROR_CANCELLED);
+        (void)WaitForSingleObject(child.hProcess, 5000);
+        CloseHandle(child.hProcess);
+        child.hProcess = nullptr;
+    }
+
+    const DWORD child_wait = WaitForSingleObject(observation_process, 5000);
+    const DWORD notice_wait = WaitForSingleObject(exit_event, 5000);
+    DWORD exit_code = ERROR_GEN_FAILURE;
+    const bool exit_code_read =
+        GetExitCodeProcess(observation_process, &exit_code) != FALSE;
+    std::string notice;
+    {
+      std::lock_guard lock(observation_mutex);
+      notice = exit_notice;
+    }
+    if (child.hProcess != nullptr) CloseHandle(child.hProcess);
+    CloseHandle(observation_process);
+    CloseHandle(pending_event);
+    CloseHandle(exit_event);
+    require(child_wait == WAIT_OBJECT_0 && notice_wait == WAIT_OBJECT_0 &&
+                exit_code_read && exit_code == 23 &&
+                notice.find("pid=" + std::to_string(child.dwProcessId)) !=
+                    std::string::npos &&
+                notice.find("exit_code=23") != std::string::npos,
+            "manager exit monitor reports the exact process after it exits");
 }
 
 void portable_helper_elevated_manager_parent_session() {
@@ -3743,13 +4831,15 @@ void portable_helper_elevated_manager_parent_session() {
             "parent-manager test creates a one-use receipt on the local approval thread");
 
     const auto executable = executable_path();
+    enum class ManagerTestMode { Normal, SlowCapture, FailedCleanup, DelayedExit };
     const auto make_launcher = [&](PortableHelperInstanceId instance_scope,
                                    HANDLE* retained_process,
                                    bool* canonical_arguments,
-                                   const std::function<void()>& after_launch = {}) {
+                                   const std::function<void()>& after_launch = {},
+                                   ManagerTestMode mode = ManagerTestMode::Normal) {
       return PortableHelperElevatedManagerSession::Launcher(
           [&, instance_scope, retained_process, canonical_arguments,
-           after_launch](const std::wstring& parameters,
+           after_launch, mode](const std::wstring& parameters,
                          DWORD& launch_error) -> HANDLE {
         const std::wstring expected = L"--portable-helper-manager " +
             widen(hex_encode(instance_scope.data(), instance_scope.size())) + L" " +
@@ -3760,8 +4850,20 @@ void portable_helper_elevated_manager_parent_session() {
           launch_error = ERROR_INVALID_PARAMETER;
           return nullptr;
         }
-        const std::wstring command = L"\"" + executable +
-            L"\" --portable-helper-manager-channel-server " +
+        const wchar_t* child_mode = L"--portable-helper-manager-channel-server ";
+        switch (mode) {
+          case ManagerTestMode::SlowCapture:
+            child_mode = L"--portable-helper-manager-channel-slow-capture-server ";
+            break;
+          case ManagerTestMode::FailedCleanup:
+            child_mode = L"--portable-helper-manager-channel-fail-stop-server ";
+            break;
+          case ManagerTestMode::DelayedExit:
+            child_mode = L"--portable-helper-manager-channel-delayed-exit-server ";
+            break;
+          case ManagerTestMode::Normal: break;
+        }
+        const std::wstring command = L"\"" + executable + L"\" " + child_mode +
             widen(hex_encode(instance_scope.data(), instance_scope.size())) + L" " +
             std::to_wstring(parent.process_id) + L" " +
             std::to_wstring(parent.creation_time);
@@ -3893,8 +4995,286 @@ void portable_helper_elevated_manager_parent_session() {
     manager_task->cancel();
     require(!manager_task->ready() && task_process != nullptr &&
                 WaitForSingleObject(task_process, 5000) == WAIT_OBJECT_0,
-            "background task cancellation waits for helper cleanup and manager exit");
+            "background task cancellation completes helper cleanup and manager exit");
     CloseHandle(task_process);
+
+    PortableHelperInstanceId slow_instance{};
+    PortableHelperConnectionId slow_connection{};
+    require(secure_random(slow_instance.data(), slow_instance.size()) &&
+                secure_random(slow_connection.data(), slow_connection.size()),
+            "in-flight cancellation test creates a fresh approval scope");
+    PortableHelperLocalApprovalGate slow_gate;
+    PortableHelperPendingApproval slow_pending;
+    PortableHelperLocalApprovalReceipt slow_receipt;
+    require(slow_gate.QueueRemoteRequest(slow_instance, slow_connection,
+                                         parent.session_id, capture_only,
+                                         &slow_pending, &error) &&
+                slow_gate.Approve(std::move(slow_pending), capture_only,
+                    [](const PortableHelperApprovalRequestView& request,
+                       uint32_t approved, std::string*) {
+                      return request.windows_session_id != 0 &&
+                          request.requested_operations == approved;
+                    }, &slow_receipt, &error),
+            "in-flight cancellation test obtains a local approval receipt");
+    const std::wstring slow_event_name = L"Local\\ChastPortableHelperSlowCapture_" +
+        widen(hex_encode(slow_instance.data(), slow_instance.size()));
+    HANDLE slow_capture_started = CreateEventW(nullptr, TRUE, FALSE,
+                                                slow_event_name.c_str());
+    require(slow_capture_started != nullptr,
+            "in-flight cancellation test creates a child-visible capture barrier");
+    HANDLE slow_process = nullptr;
+    bool slow_arguments_canonical = false;
+    auto slow_launcher = make_launcher(slow_instance, &slow_process,
+        &slow_arguments_canonical, {}, ManagerTestMode::SlowCapture);
+    auto slow_task = PortableHelperElevatedManagerTask::Start(
+        std::move(slow_receipt), 5000, [](std::string*) { return true; },
+        &error, std::move(slow_launcher));
+    require(slow_task != nullptr,
+            "in-flight cancellation test starts its isolated manager");
+    const bool slow_ready = until([&] {
+      return slow_task->poll().code != ElevationCode::Pending;
+    }, 10s);
+    require(slow_ready && slow_task->poll().code == ElevationCode::HelperReady &&
+                slow_task->ready() && slow_arguments_canonical,
+            "in-flight cancellation manager reaches authenticated readiness");
+    std::atomic<bool> slow_capture_succeeded{false};
+    std::thread slow_capture_thread([&] {
+      PortableHelperCapturedFrame slow_frame;
+      std::string capture_error;
+      slow_capture_succeeded = slow_task->CaptureFrame(
+          &slow_frame, &capture_error);
+    });
+    const bool slow_rpc_entered =
+        WaitForSingleObject(slow_capture_started, 5000) == WAIT_OBJECT_0;
+    const auto cancel_started = std::chrono::steady_clock::now();
+    slow_task->cancel();
+    const auto cancel_elapsed = std::chrono::steady_clock::now() - cancel_started;
+    DWORD slow_child_wait = slow_process != nullptr
+        ? WaitForSingleObject(slow_process, 5000) : WAIT_FAILED;
+    if (slow_child_wait != WAIT_OBJECT_0 && slow_process != nullptr) {
+      TerminateProcess(slow_process, ERROR_CANCELLED);
+      (void)WaitForSingleObject(slow_process, 5000);
+    }
+    slow_capture_thread.join();
+    CloseHandle(slow_capture_started);
+    if (slow_process != nullptr) CloseHandle(slow_process);
+    require(slow_rpc_entered && cancel_elapsed < 500ms,
+            "cancellation returns promptly while a helper capture RPC is in flight");
+    require(slow_child_wait == WAIT_OBJECT_0 && slow_capture_succeeded.load() &&
+                !slow_task->ready(),
+            "background cancellation drains the capture RPC before Stop ACK and manager exit");
+
+    PortableHelperInstanceId failed_cleanup_instance{};
+    PortableHelperConnectionId failed_cleanup_connection{};
+    require(secure_random(failed_cleanup_instance.data(),
+                          failed_cleanup_instance.size()) &&
+                secure_random(failed_cleanup_connection.data(),
+                              failed_cleanup_connection.size()),
+            "cleanup failure test creates a fresh approval scope");
+    PortableHelperLocalApprovalGate failed_cleanup_gate;
+    PortableHelperPendingApproval failed_cleanup_pending;
+    PortableHelperLocalApprovalReceipt failed_cleanup_receipt;
+    require(failed_cleanup_gate.QueueRemoteRequest(
+                failed_cleanup_instance, failed_cleanup_connection,
+                parent.session_id, capture_only, &failed_cleanup_pending, &error) &&
+                failed_cleanup_gate.Approve(std::move(failed_cleanup_pending),
+                    capture_only,
+                    [](const PortableHelperApprovalRequestView& request,
+                       uint32_t approved, std::string*) {
+                      return request.windows_session_id != 0 &&
+                          request.requested_operations == approved;
+                    }, &failed_cleanup_receipt, &error),
+            "cleanup failure test obtains a local approval receipt");
+    HANDLE failed_cleanup_process = nullptr;
+    bool failed_cleanup_arguments_canonical = false;
+    auto failed_cleanup_launcher = make_launcher(
+        failed_cleanup_instance, &failed_cleanup_process,
+        &failed_cleanup_arguments_canonical, {}, ManagerTestMode::FailedCleanup);
+    struct CleanupObservation {
+      std::mutex mutex;
+      size_t calls = 0;
+      std::string error;
+    };
+    auto cleanup_observation = std::make_shared<CleanupObservation>();
+    auto failed_cleanup_lifetime = std::make_shared<int>(0);
+    const std::weak_ptr<int> retained_cleanup_lifetime = failed_cleanup_lifetime;
+    auto failed_cleanup_task = PortableHelperElevatedManagerTask::Start(
+        std::move(failed_cleanup_receipt), 5000,
+        [failed_cleanup_lifetime](std::string*) { return true; }, &error,
+        std::move(failed_cleanup_launcher),
+        [cleanup_observation](const std::string& cleanup_error) {
+          std::lock_guard lock(cleanup_observation->mutex);
+          ++cleanup_observation->calls;
+          cleanup_observation->error = cleanup_error;
+        });
+    failed_cleanup_lifetime.reset();
+    require(failed_cleanup_task != nullptr,
+            "cleanup failure test starts its isolated manager");
+    const bool failed_cleanup_ready = until([&] {
+      return failed_cleanup_task->poll().code != ElevationCode::Pending;
+    }, 10s);
+    require(failed_cleanup_ready &&
+                failed_cleanup_task->poll().code == ElevationCode::HelperReady &&
+                failed_cleanup_task->ready() &&
+                failed_cleanup_arguments_canonical,
+            "cleanup failure manager reaches authenticated readiness");
+    failed_cleanup_task->cancel();
+    const bool cleanup_reported = until([&] {
+      std::lock_guard lock(cleanup_observation->mutex);
+      return cleanup_observation->calls != 0;
+    }, 5s);
+    const DWORD failed_cleanup_child_wait = failed_cleanup_process != nullptr
+        ? WaitForSingleObject(failed_cleanup_process, 5000) : WAIT_FAILED;
+    DWORD failed_cleanup_exit_code = 0;
+    const bool failed_cleanup_exit_read = failed_cleanup_process != nullptr &&
+        GetExitCodeProcess(failed_cleanup_process, &failed_cleanup_exit_code);
+    const auto failed_cleanup_state = failed_cleanup_task->poll();
+    std::string reported_cleanup_error;
+    {
+      std::lock_guard lock(cleanup_observation->mutex);
+      reported_cleanup_error = cleanup_observation->error;
+    }
+    if (failed_cleanup_process != nullptr)
+      CloseHandle(failed_cleanup_process);
+    require(cleanup_reported &&
+                reported_cleanup_error.find("elevated manager could not confirm helper cleanup") !=
+                    std::string::npos,
+            "cleanup observer receives the asynchronous manager cleanup failure");
+    require(failed_cleanup_child_wait == WAIT_OBJECT_0 &&
+                failed_cleanup_exit_read && failed_cleanup_exit_code == 10 &&
+                failed_cleanup_state.code == ElevationCode::Cancelled &&
+                failed_cleanup_state.reason.find("helper cleanup pending") !=
+                    std::string::npos,
+            "permanent cleanup failure stops after three attempts and remains observable");
+    failed_cleanup_task.reset();
+    require(until([&] { return retained_cleanup_lifetime.expired(); }, 10s),
+            "failed Stop releases the session and revalidator after the task is dropped");
+
+    PortableHelperInstanceId exit_instance{};
+    PortableHelperConnectionId exit_connection{};
+    require(secure_random(exit_instance.data(), exit_instance.size()) &&
+                secure_random(exit_connection.data(), exit_connection.size()),
+            "delayed-exit manager test creates a fresh approval scope");
+    PortableHelperLocalApprovalGate exit_gate;
+    PortableHelperPendingApproval exit_pending;
+    PortableHelperLocalApprovalReceipt exit_receipt;
+    require(exit_gate.QueueRemoteRequest(exit_instance, exit_connection,
+                parent.session_id, capture_only, &exit_pending, &error) &&
+                exit_gate.Approve(std::move(exit_pending), capture_only,
+                    [](const PortableHelperApprovalRequestView& request,
+                       uint32_t approved, std::string*) {
+                      return request.windows_session_id != 0 &&
+                          request.requested_operations == approved;
+                    }, &exit_receipt, &error),
+            "delayed-exit manager test obtains local approval");
+    const std::wstring exit_event_name = L"Local\\ChastPortableHelperExit_" +
+        widen(hex_encode(exit_instance.data(), exit_instance.size()));
+    HANDLE exit_allowed = CreateEventW(nullptr, TRUE, FALSE, exit_event_name.c_str());
+    require(exit_allowed != nullptr, "manager exit is held behind a child-visible barrier");
+    HANDLE exit_process = nullptr;
+    bool exit_arguments_canonical = false;
+    auto exit_launcher = make_launcher(exit_instance, &exit_process,
+        &exit_arguments_canonical, {}, ManagerTestMode::DelayedExit);
+    std::unique_ptr<PortableHelperElevatedManagerSession> exit_session;
+    const bool exit_started = PortableHelperElevatedManagerSession::Start(
+        std::move(exit_receipt), 5000, [](std::string*) { return true; },
+        &exit_session, &error, std::move(exit_launcher));
+    bool ack_only_rejected = false;
+    bool second_wait_pending = false;
+    if (exit_started && exit_session && exit_arguments_canonical) {
+        ack_only_rejected = !exit_session->Stop(721, 500, &error) &&
+            error.find("acknowledged cleanup but did not exit") != std::string::npos &&
+            !exit_session->ready();
+        second_wait_pending = !exit_session->Stop(722, 50, &error) &&
+            error.find("acknowledged cleanup but did not exit") != std::string::npos;
+    }
+    SetEvent(exit_allowed);
+    const bool exit_confirmed = exit_started && exit_session &&
+        exit_session->Stop(723, 5000, &error);
+    const DWORD exit_waited = exit_process != nullptr
+        ? WaitForSingleObject(exit_process, 5000) : WAIT_FAILED;
+    CloseHandle(exit_allowed);
+    if (exit_process != nullptr) CloseHandle(exit_process);
+    require(ack_only_rejected && second_wait_pending,
+            "Stop ACK alone is not success and repeated waits keep the gate closed");
+    require(exit_confirmed && exit_waited == WAIT_OBJECT_0,
+            "a later Stop confirms exit without replaying cleanup after its ACK");
+
+    PortableHelperInstanceId abandoned_instance{};
+    PortableHelperConnectionId abandoned_connection{};
+    require(secure_random(abandoned_instance.data(), abandoned_instance.size()) &&
+                secure_random(abandoned_connection.data(),
+                              abandoned_connection.size()),
+            "destructor monitor test creates a fresh approval scope");
+    PortableHelperLocalApprovalGate abandoned_gate;
+    PortableHelperPendingApproval abandoned_pending;
+    PortableHelperLocalApprovalReceipt abandoned_receipt;
+    require(abandoned_gate.QueueRemoteRequest(
+                abandoned_instance, abandoned_connection, parent.session_id,
+                capture_only, &abandoned_pending, &error) &&
+                abandoned_gate.Approve(std::move(abandoned_pending), capture_only,
+                    [](const PortableHelperApprovalRequestView& request,
+                       uint32_t approved, std::string*) {
+                      return request.windows_session_id != 0 &&
+                          request.requested_operations == approved;
+                    }, &abandoned_receipt, &error),
+            "destructor monitor test obtains a local approval receipt");
+    const std::wstring abandoned_exit_event_name =
+        L"Local\\ChastPortableHelperExit_" +
+        widen(hex_encode(abandoned_instance.data(), abandoned_instance.size()));
+    HANDLE abandoned_exit_allowed = CreateEventW(
+        nullptr, TRUE, FALSE, abandoned_exit_event_name.c_str());
+    HANDLE abandoned_exit_observed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    require(abandoned_exit_allowed != nullptr && abandoned_exit_observed != nullptr,
+            "destructor monitor test creates manager exit barriers");
+    if (abandoned_exit_allowed == nullptr || abandoned_exit_observed == nullptr) {
+      if (abandoned_exit_allowed != nullptr) CloseHandle(abandoned_exit_allowed);
+      if (abandoned_exit_observed != nullptr) CloseHandle(abandoned_exit_observed);
+      return;
+    }
+    HANDLE abandoned_process = nullptr;
+    bool abandoned_arguments_canonical = false;
+    auto abandoned_launcher = make_launcher(
+        abandoned_instance, &abandoned_process,
+        &abandoned_arguments_canonical, {}, ManagerTestMode::DelayedExit);
+    std::string abandoned_exit_notice;
+    std::mutex abandoned_notice_mutex;
+    std::unique_ptr<PortableHelperElevatedManagerSession> abandoned_session;
+    const bool abandoned_started = PortableHelperElevatedManagerSession::Start(
+        std::move(abandoned_receipt), 5000, [](std::string*) { return true; },
+        &abandoned_session, &error, std::move(abandoned_launcher),
+        [&](const std::string& notice) {
+          if (notice.find("manager process exit observed") == std::string::npos)
+            return;
+          {
+            std::lock_guard lock(abandoned_notice_mutex);
+            abandoned_exit_notice = notice;
+          }
+          SetEvent(abandoned_exit_observed);
+        });
+    const bool abandoned_ack_then_timeout = abandoned_started &&
+        abandoned_session && abandoned_arguments_canonical &&
+        !abandoned_session->Stop(731, 100, &error) &&
+        error.find("acknowledged cleanup but did not exit") != std::string::npos;
+    abandoned_session.reset();
+    SetEvent(abandoned_exit_allowed);
+    const DWORD abandoned_process_wait = abandoned_process != nullptr
+        ? WaitForSingleObject(abandoned_process, 5000) : WAIT_FAILED;
+    const DWORD abandoned_notice_wait = WaitForSingleObject(
+        abandoned_exit_observed, 5000);
+    std::string final_abandoned_notice;
+    {
+      std::lock_guard lock(abandoned_notice_mutex);
+      final_abandoned_notice = abandoned_exit_notice;
+    }
+    if (abandoned_process != nullptr) CloseHandle(abandoned_process);
+    CloseHandle(abandoned_exit_allowed);
+    CloseHandle(abandoned_exit_observed);
+    require(abandoned_ack_then_timeout &&
+                abandoned_process_wait == WAIT_OBJECT_0 &&
+                abandoned_notice_wait == WAIT_OBJECT_0 &&
+                final_abandoned_notice.find("exit_code=0") != std::string::npos,
+            "session destruction transfers an ACKed but still-live manager to exit monitoring");
 
     PortableHelperInstanceId cancelled_instance{};
     PortableHelperConnectionId cancelled_connection{};
@@ -3945,6 +5325,9 @@ void portable_helper_elevated_manager_parent_session() {
     }
     cancelled_connection_live = false;
     cancelled_task->cancel();
+    const bool cancellation_visible_before_launcher_return =
+        launch_window_observed &&
+        cancelled_task->poll().code == ElevationCode::Cancelled;
     {
       std::lock_guard lock(cancelled_launch_mutex);
       allow_cancelled_launcher_return = true;
@@ -3955,9 +5338,10 @@ void portable_helper_elevated_manager_parent_session() {
     require(until([&] {
               return cancelled_task->poll().code != ElevationCode::Pending;
             }, 10s) && cancelled_task->poll().code == ElevationCode::Cancelled &&
+                cancellation_visible_before_launcher_return &&
                 cancelled_process != nullptr &&
                 WaitForSingleObject(cancelled_process, 5000) == WAIT_OBJECT_0,
-            "viewer cancellation during UAC startup prevents grant delivery and tears down the child");
+            "viewer cancellation is immediately observable during UAC startup, prevents grant delivery and tears down the child");
     CloseHandle(cancelled_process);
 
     PortableHelperInstanceId disconnected_instance{};
@@ -5888,12 +7272,12 @@ void session_power_requests() {
         finish(files);
     }
 }
-bool keyframe(QuicSession& viewer) {
+bool keyframe(QuicSession& viewer, std::chrono::milliseconds timeout) {
     return until([&] {
         FrameHeader header;
         std::vector<uint8_t> data;
         return viewer.receive_frame(header, data, 50ms).ok() && header.idr && !data.empty();
-    });
+    }, timeout);
 }
 bool codec_update(QuicSession& viewer, VideoCodec codec) {
     // A real viewer consumes old in-flight video while awaiting StreamInfo.
@@ -5941,13 +7325,26 @@ void static_desktop_and_followers() {
     require(audio(*follower), "follower hears audio while publisher is muted");
     require(!audio(*publisher, 120ms), "publisher stays muted");
 
-    require(follower->request_display_follow(kDisplayFollowAll).ok(), "follower requests display follow");
+    require(follower->request_display_follow(kDisplayFollowAll, 101).ok(), "follower requests display follow");
     DisplayFollowState follow;
     require(until([&] { return follower->take_display_follow_state(follow); }) &&
-            follow.code == DisplayFollowCode::Ok, "each subscriber can independently enable display follow");
-    require(follower->request_display_follow(0).ok(), "follower disables display follow");
+            follow.code == DisplayFollowCode::Ok && follow.request_id == 101, "each subscriber can independently enable display follow with matching id");
+    require(follower->request_display_follow(0, 102).ok(), "follower disables display follow");
     require(until([&] { return follower->take_display_follow_state(follow); }) &&
-            follow.code == DisplayFollowCode::Ok && follow.flags == 0, "disable-follow request completes");
+            follow.code == DisplayFollowCode::Ok && follow.flags == 0 && follow.request_id == 102, "disable-follow request completes with matching id");
+    require(follower->request_display_modes(99, 103).ok(), "query absent display without touching OS modes");
+    DisplayModeList missing_modes;
+    require(until([&] { return follower->take_display_modes(missing_modes); }) &&
+            missing_modes.display == 99 && missing_modes.request_id == 103 && missing_modes.code == DisplayModeCode::NotFound,
+            "production host echoes refused mode-list query id");
+    require(follower->request_set_display_mode(99, 800, 600, 60, 104).ok(), "request mode on absent display");
+    uint16_t mode_display = 0, mode_width = 0, mode_height = 0, mode_hz = 0;
+    uint64_t mode_id = 0;
+    DisplayModeCode mode_code;
+    std::string mode_reason;
+    require(until([&] { return follower->take_display_mode_result(mode_display, mode_width, mode_height, mode_hz,
+                mode_code, mode_reason, &mode_id); }) && mode_id == 104 && mode_display == 99 && mode_code == DisplayModeCode::NotFound,
+            "production host echoes rejected mode id before any OS change");
     require(follower->request_os_login("test-only-password").ok(), "follower requests OS login");
     OsLoginCode login;
     std::string reason;
@@ -6323,6 +7720,7 @@ struct TwoDisplays {
     std::shared_ptr<host_test::MediaState> right = std::make_shared<host_test::MediaState>();
     std::atomic<bool> refuse_right{false};
     std::atomic<bool> reversed{false};
+    std::atomic<bool> reorder_when_opening_right{false};
     std::atomic<bool> remove_left{false}, remove_right{false};
     std::atomic<int> right_origin{640};
     std::atomic<unsigned> right_height{480}, right_rotation{0}, right_adapter{0};
@@ -6348,6 +7746,8 @@ struct TwoDisplays {
         };
         fixture.config.capture_factory = [this](const DisplayInfo& display,
                 const CaptureConfig&, std::string* error) -> std::unique_ptr<IDxgiCapturer> {
+            if (display.width == 800 && reorder_when_opening_right.exchange(false))
+                reversed = !reversed.load();
             if (display.width == 800 && refuse_right) {
                 *error = "simulated disconnected output";
                 return nullptr;
@@ -6375,12 +7775,16 @@ bool picture(QuicSession& viewer, uint16_t width) {
     });
 }
 void switch_to(QuicSession& viewer, uint16_t target, DisplaySwitchCode expected) {
-    require(viewer.request_display_switch(target).ok(), "send independent display selection");
+    static uint64_t next_request = 0;
+    const auto request_id = ++next_request;
+    require(viewer.request_display_switch(target, request_id).ok(), "send independent display selection");
     uint16_t returned = kDisplayAuto;
     DisplaySwitchCode result{};
     std::string reason;
-    require(until([&] { return viewer.take_display_switch_result(returned, result, reason); }) &&
-            returned == target && result == expected, "display selection returns expected result");
+    uint64_t result_id = 0;
+    require(until([&] { return viewer.take_display_switch_result(returned, result, reason, &result_id); }) &&
+            returned == target && result == expected && result_id == request_id,
+            "display selection returns matching request id and expected result");
 }
 
 CaptureDisplaysResult subscriptions(QuicSession& viewer, CaptureDisplaysRequest request,
@@ -6622,6 +8026,629 @@ void multiple_display_topology() {
             }), "same display name on a replacement adapter gets a fresh stream identity");
     subscription_pictures(*viewer, readded);
     finish(viewer);
+}
+
+// Real HostServer + mode ownership code, with only OS mode/media endpoints replaced.
+struct TopologyResultState {
+    std::atomic<bool> reject{false}, skipped{false}, armed{false}, changed{false}, confirmed{false};
+    std::atomic<unsigned> arms{0}, attempts{0}, destroyed{0};
+};
+class HostTopologyBackend final : public DisplayPrivacyBackend {
+public:
+    explicit HostTopologyBackend(std::shared_ptr<TopologyResultState> state) : state_(std::move(state)) {}
+    ~HostTopologyBackend() override { ++state_->destroyed; }
+    bool arm(std::string*) override { ++state_->arms; state_->armed = true; return true; }
+    bool prepare(std::wstring* device, std::string*) override { *device = L"memory-monitor"; return true; }
+    bool isolate(std::string*) override { state_->changed = true; return true; }
+    bool configure(uint32_t, std::vector<std::wstring>* monitors, std::string*) override {
+        state_->changed = true; monitors->clear(); return true;
+    }
+    bool restore(std::string* error) override {
+        ++state_->attempts;
+        if (state_->reject) { result_ = DisplayTopologyRestore::Failed; if (error) *error = "memory topology driver refuses restore"; return false; }
+        result_ = !state_->changed ? DisplayTopologyRestore::Unchanged :
+            state_->skipped ? DisplayTopologyRestore::Skipped : DisplayTopologyRestore::Restored;
+        state_->armed = false;
+        return true;
+    }
+    bool poll_restore(std::string*) override {
+        if (!state_->confirmed) return false;
+        result_ = state_->skipped ? DisplayTopologyRestore::Skipped : DisplayTopologyRestore::Restored;
+        state_->armed = false;
+        return true;
+    }
+    bool intact(std::string*) override { return state_->armed; }
+    DisplayTopologyRestore restore_result() const override { return result_; }
+private:
+    std::shared_ptr<TopologyResultState> state_;
+    DisplayTopologyRestore result_ = DisplayTopologyRestore::Unchanged;
+};
+void host_topology_results(bool privacy, bool skipped, bool depart, bool stop_listener = false) {
+    std::printf("  topology: %s / %s / %s\n", privacy ? "privacy" : "managed",
+                skipped ? "skipped" : "restored", stop_listener ? "shutdown" : depart ? "departed" : "explicit");
+    Fixture f;
+    auto state = std::make_shared<TopologyResultState>();
+    f.config.settings.allow_privacy_mode = true;
+    f.config.settings.privacy_mode_impl = "virtual_display";
+    f.config.display_management_factory = [state](const std::wstring&) { return std::make_unique<HostTopologyBackend>(state); };
+    f.config.display_privacy_factory = [state](const std::string&, const std::wstring&) { return std::make_unique<HostTopologyBackend>(state); };
+    f.config.display_outputs = [](std::vector<VirtualDisplayOutput>& outputs, std::string*) { outputs.clear(); return true; };
+    f.config.display_device = [](const std::wstring&) { return L"test-display"; };
+    f.config.virtual_display_status = [] {
+        VirtualDisplayStatus status; status.state = VirtualDisplayState::Installed; return status;
+    };
+    f.start();
+    auto owner = f.connect();
+    require(picture(*owner, 640), "topology owner has a working memory-backed picture");
+    if (privacy) {
+        require(owner->set_privacy_mode(true).ok(), "request memory virtual-display privacy over production QUIC");
+        bool enabled = false; PrivacyModeCode code; std::string reason;
+        require(until([&] { return owner->take_privacy_mode_state(enabled, code, reason); }, 8s) &&
+                enabled && code == PrivacyModeCode::Ok, "production privacy path arms tracked recovery and rebuilds capture");
+    } else {
+        require(owner->request_display_control({DisplayControlAction::SetCount, 1, 0}).ok(), "request memory managed topology over production QUIC");
+        DisplayControlState answer;
+        require(until([&] { return owner->take_display_control_state(answer); }, 8s) && answer.code == DisplayControlCode::Ok && answer.managed,
+                "production management path arms tracked recovery and rebuilds capture");
+    }
+    require(state->arms == 1 && f.host->status().display_recovery.topology_pending == 0,
+            "active layout is not mislabeled as failed recovery");
+    state->skipped = skipped;
+    if (depart) {
+        state->reject = true;
+        auto stopped = stop_listener ? std::async(std::launch::async, [&] { f.host->stop(); }) : std::future<void>{};
+        finish(owner);
+        require(until([&] { return f.host->viewers().empty() && f.host->status().display_recovery.topology_pending == 1; }, 5s),
+                "listener retains failed topology after the owner exits");
+        require(state->destroyed == 0, "pending topology backend survives its connection");
+        if (stop_listener) {
+            require(stopped.wait_for(4s) == std::future_status::ready, "shutdown has a bounded topology retry scheduling budget");
+            stopped.get();
+            const auto pending = f.host->status().display_recovery;
+            require(!f.host->running() && pending.topology_pending == 1 &&
+                    !pending.topology_reason.empty() && pending.topology_restored == 0 && pending.topology_skipped == 0,
+                    "stopped listener retains the failed recovery without inventing completion");
+            const auto attempts = state->attempts.load();
+            state->confirmed = true;
+            const auto completed = f.host->status().display_recovery;
+            require(completed.topology_pending == 0 && completed.topology_reason.empty() &&
+                    completed.topology_restored == (skipped ? 0u : 1u) && completed.topology_skipped == (skipped ? 1u : 0u),
+                    "stopped listener collects only the confirmed guardian outcome");
+            require(state->attempts == attempts && state->destroyed == 1,
+                    "status collection releases the departed backend without invoking a display write");
+        } else {
+            auto observer = f.connect(SessionMode::Desktop, kPermissionAll & ~kPermissionInput & ~kPermissionPrivacyMode);
+            require(picture(*observer, 640), "view-only observer streams while topology recovery is pending");
+            DisplayRecoveryState observed;
+            require(until([&] { return observer->take_display_recovery_state(observed) && observed.topology_pending == 1; }) &&
+                    !observed.topology_reason.empty() && observed.pending == 0,
+                    "view-only connection receives distinct topology failure over QUIC");
+            state->reject = false;
+            require(until([&] { return observer->take_display_recovery_state(observed) && observed.topology_pending == 0; }, 5s) &&
+                    observed.topology_restored == (skipped ? 0u : 1u) && observed.topology_skipped == (skipped ? 1u : 0u) &&
+                    observed.topology_reason.empty() && observed.restored == 0 && observed.skipped == 0,
+                    "another connection observes exactly one topology outcome without changing mode counters");
+            require(until([&] { return state->destroyed == 1; }), "completed departed topology releases its backend");
+            finish(observer);
+        }
+    } else {
+        if (privacy) {
+            require(owner->set_privacy_mode(false).ok(), "request explicit privacy restore");
+            bool enabled; PrivacyModeCode code; std::string reason;
+            require(until([&] { return owner->take_privacy_mode_state(enabled, code, reason); }, 8s) &&
+                    !enabled && code == PrivacyModeCode::Ok && (skipped == !reason.empty()), "privacy reply retains the outcome explanation");
+        } else {
+            require(owner->request_display_control({DisplayControlAction::Restore, 0, 0}).ok(), "request explicit managed layout restore");
+            DisplayControlState answer;
+            require(until([&] { return owner->take_display_control_state(answer); }, 8s) && answer.code == DisplayControlCode::Ok &&
+                    !answer.managed && (skipped == !answer.reason.empty()), "management reply retains the outcome explanation");
+        }
+        DisplayRecoveryState observed;
+        require(until([&] { return owner->take_display_recovery_state(observed) && (observed.topology_restored || observed.topology_skipped); }) &&
+                observed.topology_restored == (skipped ? 0u : 1u) && observed.topology_skipped == (skipped ? 1u : 0u) && observed.topology_pending == 0,
+                "active owner receives the same listener-wide topology outcome");
+        finish(owner);
+    }
+    const auto final = f.host->status().display_recovery;
+    require(final.topology_restored == (skipped ? 0u : 1u) && final.topology_skipped == (skipped ? 1u : 0u) && final.topology_pending == 0,
+            "teardown and repeated status polling never double-count topology completion");
+}
+void host_topology_suite() {
+    for (bool privacy : {false, true}) for (bool skipped : {false, true}) {
+        for (bool departed : {false, true}) host_topology_results(privacy, skipped, departed);
+        host_topology_results(privacy, skipped, true, true);
+    }
+}
+
+struct HostModeBackend final : IDisplayModeBackend {
+    std::mutex mutex;
+    std::vector<DisplayInfo> outputs;
+    std::vector<DEVMODEW> current;
+    std::vector<std::shared_ptr<host_test::MediaState>> media;
+    std::atomic<unsigned> writes{0}, restore_attempts{0};
+    std::atomic<bool> reject_apply{false}, reject_restore{false}, fail_readback{false};
+    std::atomic<bool> fail_capture_in_new_mode{false}, replace_right_on_restore{false};
+    bool fail_query_once = false;
+    explicit HostModeBackend(std::shared_ptr<host_test::MediaState> left,
+                             std::shared_ptr<host_test::MediaState> right) : media{left, right} {
+        for (int i = 0; i < 2; ++i) {
+            auto display = host_test::display();
+            display.device_name = i ? L"test-display-2" : L"test-display";
+            display.width = i ? 800 : 640; display.height = i ? 600 : 480;
+            display.rect = {i ? 1600 : 0, 0, i ? 2400 : 640, static_cast<LONG>(display.height)};
+            display.adapter_luid = {static_cast<DWORD>(i + 1), 1}; display.primary = i == 0;
+            outputs.push_back(display);
+            DEVMODEW mode{}; mode.dmSize = sizeof(mode);
+            mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY |
+                DM_POSITION | DM_DISPLAYORIENTATION | DM_BITSPERPEL;
+            mode.dmPelsWidth = display.width; mode.dmPelsHeight = display.height;
+            mode.dmBitsPerPel = 32; mode.dmDisplayFrequency = 60; mode.dmPosition.x = display.rect.left;
+            current.push_back(mode); media[i]->set_display(display);
+        }
+    }
+    std::vector<DisplayInfo> displays() override { std::lock_guard lock(mutex); return outputs; }
+    bool query(const std::wstring& device, DWORD index, DEVMODEW& mode, std::string* error) override {
+        std::lock_guard lock(mutex);
+        const auto found = std::find_if(outputs.begin(), outputs.end(), [&](const auto& d) { return d.device_name == device; });
+        if (found == outputs.end()) return false;
+        const auto i = static_cast<size_t>(found - outputs.begin());
+        if (index == ENUM_CURRENT_SETTINGS) {
+            if (fail_query_once) { fail_query_once = false; if (error) *error = "simulated post-write readback failure"; return false; }
+            mode = current[i]; return true;
+        }
+        if (index > 1) return false;
+        mode = current[i];
+        mode.dmPelsWidth = index ? (i ? 1280 : 1024) : (i ? 800 : 640);
+        mode.dmPelsHeight = index ? 768 : (i ? 600 : 480);
+        return true;
+    }
+    bool change(const std::wstring& device, const DEVMODEW& mode, std::string* error) override {
+        std::lock_guard lock(mutex);
+        const auto found = std::find_if(outputs.begin(), outputs.end(), [&](const auto& d) { return d.device_name == device; });
+        if (found == outputs.end()) return false;
+        const auto i = static_cast<size_t>(found - outputs.begin());
+        const bool restore = mode.dmPelsWidth == (i ? 800u : 640u);
+        if (restore) ++restore_attempts;
+        if ((restore && reject_restore) || (!restore && reject_apply)) {
+            if (error) *error = restore ? "simulated mode restore refusal" : "simulated mode apply refusal";
+            return false;
+        }
+        ++writes;
+        current[i].dmPelsWidth = mode.dmPelsWidth; current[i].dmPelsHeight = mode.dmPelsHeight;
+        current[i].dmDisplayFrequency = mode.dmDisplayFrequency;
+        found->width = mode.dmPelsWidth; found->height = mode.dmPelsHeight;
+        found->rect.right = found->rect.left + found->width; found->rect.bottom = found->height;
+        media[i]->set_display(*found);
+        media[i]->reinit_fails = !restore && fail_capture_in_new_mode;
+        if (restore) media[i]->reset_requested = true;
+        if (!restore && fail_readback.exchange(false)) fail_query_once = true;
+        if (restore && replace_right_on_restore.exchange(false)) {
+            outputs[1].adapter_luid.LowPart += 10;
+            media[1]->set_display(outputs[1]);
+        }
+        return true;
+    }
+};
+struct HostModeFixture {
+    Fixture fixture;
+    std::shared_ptr<host_test::MediaState> right = std::make_shared<host_test::MediaState>();
+    std::shared_ptr<HostModeBackend> backend = std::make_shared<HostModeBackend>(fixture.media, right);
+    std::atomic<bool> fail_new_encoder{false};
+    HostModeFixture() {
+        fixture.config.display_modes = backend;
+        fixture.config.displays = [state = backend] { return state->displays(); };
+        fixture.config.capture_factory = [this](const DisplayInfo& display, const CaptureConfig&, std::string*) {
+            return std::make_unique<host_test::Capture>(display.device_name == L"test-display" ? fixture.media : right, display);
+        };
+        fixture.config.encoder_factory = [this](ID3D11Device*, const EncoderConfig& config, std::string* error) -> std::unique_ptr<IVideoEncoder> {
+            if (config.width == 1024 && fail_new_encoder) { *error = "simulated new-mode encoder refusal"; return nullptr; }
+            return std::make_unique<host_test::Encoder>(config.width == 800 || config.width == 1280 ? right : fixture.media, config);
+        };
+        fixture.config.cursor_sampler = [](const DisplayInfo&, CursorInfo&) { return false; };
+        fixture.start();
+    }
+    ~HostModeFixture() { fixture.host->stop(); }
+};
+void set_test_mode(QuicSession& viewer, uint64_t id, DisplayModeCode expected,
+                   uint16_t wanted_width = 1024, uint16_t wanted_height = 768, uint16_t display = 0) {
+    require(viewer.request_set_display_mode(display, wanted_width, wanted_height, 60, id).ok(), "send production mode change over QUIC");
+    uint16_t index = 0, width = 0, height = 0, hz = 0; uint64_t returned = 0;
+    DisplayModeCode code; std::string reason;
+    require(until([&] { return viewer.take_display_mode_result(index, width, height, hz, code, reason, &returned); }, 8s) &&
+            returned == id && index == display && width == wanted_width && height == wanted_height && hz == 60 && code == expected,
+            "mode answer retains caller identity and reports the expected outcome");
+}
+void host_mode_failure(const std::string& kind) {
+    HostModeFixture f;
+    f.backend->reject_apply = kind == "apply";
+    f.backend->fail_readback = kind == "readback";
+    f.backend->fail_capture_in_new_mode = kind == "capture";
+    f.fail_new_encoder = kind == "encoder";
+    auto viewer = f.fixture.connect(SessionMode::Desktop, kPermissionAll, {}, 0);
+    require(picture(*viewer, 640), "mode fixture starts at original resolution");
+    require(viewer->request_display_modes(0, 601).ok(), "query production mode list");
+    DisplayModeList list;
+    require(until([&] { return viewer->take_display_modes(list); }) && list.request_id == 601 && list.code == DisplayModeCode::Ok &&
+            list.modes.size() == 2 && list.modes[0].width == 1024, "injected OS modes traverse the production list path");
+    const bool success = kind == "normal";
+    set_test_mode(*viewer, 602, success ? DisplayModeCode::Ok : DisplayModeCode::Failed);
+    require(f.backend->writes == (success ? 1u : kind == "apply" ? 0u : 2u),
+            "failed post-write mode is rolled back and refused apply performs no write");
+    require(viewer->request_keyframe().ok() && picture(*viewer, success ? 1024 : 640),
+            "mode result leaves a working picture at the applied or restored resolution");
+    finish(viewer);
+    require(until([&] { return f.backend->displays()[0].width == 640; }), "disconnect restores the saved original mode");
+    require(until([&] { return f.fixture.media->capture_created == f.fixture.media->capture_destroyed &&
+            f.fixture.media->encoder_created == f.fixture.media->encoder_destroyed; }), "mode session releases capture and encoder resources");
+    require(f.fixture.media->wrong_thread == 0, "mode recovery keeps media resources on their owner thread");
+}
+void host_mode_restore_before_selection(bool subscription) {
+    HostModeFixture f;
+    auto viewer = f.fixture.connect(SessionMode::Desktop, kPermissionAll, {}, 0);
+    require(picture(*viewer, 640), "selection fixture starts at original mode");
+    set_test_mode(*viewer, 701, DisplayModeCode::Ok);
+    require(picture(*viewer, 1024), "modified mode streams before a conflicting selection");
+    f.backend->reject_restore = true;
+    if (subscription) {
+        const auto refused = subscriptions(*viewer, {0, {}, {}, {1}}, DisplaySwitchCode::Failed);
+        require(refused.streams.size() == 1 && refused.streams[0].info.width == 1024,
+                "refused subscription retains the current modified output");
+    } else {
+        switch_to(*viewer, 1, DisplaySwitchCode::Failed);
+    }
+    require(f.backend->restore_attempts == 1 && f.backend->writes == 1 &&
+            f.backend->displays()[0].width == 1024, "failed restore retains the recovery obligation");
+    require(f.fixture.host->status().display_mode_recoveries_pending == 1 &&
+            !f.fixture.host->status().display_mode_recovery_error.empty(),
+            "active viewer restore failure remains visible in host recovery status");
+    DisplayRecoveryState observed;
+    require(until([&] { return viewer->take_display_recovery_state(observed) && observed.pending == 1; }) &&
+            !observed.reason.empty(), "active restore failure reaches the desktop viewer over QUIC");
+    require(until([&] { return f.right->capture_created == f.right->capture_destroyed &&
+            f.right->encoder_created == f.right->encoder_destroyed; }), "refused selection releases its prepared pipeline");
+    require(viewer->request_keyframe().ok() && picture(*viewer, 1024), "refused selection keeps the original pipeline usable");
+    f.backend->reject_restore = false;
+    if (subscription) {
+        const auto selected = subscriptions(*viewer, {0, {}, {}, {1}});
+        require(selected.streams.size() == 1 && selected.streams[0].info.width == 800,
+                "subscription retry selects the requested output");
+        subscription_pictures(*viewer, selected);
+    } else {
+        switch_to(*viewer, 1, DisplaySwitchCode::Ok);
+        require(picture(*viewer, 800), "switch retry selects the requested output");
+    }
+    require(f.backend->displays()[0].width == 640 && f.backend->writes == 2,
+            "old mode is restored before committing the new selection");
+    require(until([&] { return viewer->take_display_recovery_state(observed) && observed.pending == 0; }) &&
+            observed.restored == 1 && observed.skipped == 0 && observed.reason.empty(),
+            "successful retry publishes restoration separately from pending and error");
+    finish(viewer);
+}
+
+void host_mode_retained_and_empty() {
+    HostModeFixture f;
+    auto viewer = f.fixture.connect(SessionMode::Desktop, kPermissionAll, {}, 0);
+    require(picture(*viewer, 640), "empty-selection fixture starts at original mode");
+    set_test_mode(*viewer, 801, DisplayModeCode::Ok);
+    require(picture(*viewer, 1024), "temporary mode is visible before adding output");
+    const auto both = subscriptions(*viewer, {0, {}, {}, {0, 1}});
+    require(both.streams.size() == 2 && f.backend->restore_attempts == 0 && f.backend->writes == 1,
+            "adding another output retains the selected output's temporary mode");
+    subscription_pictures(*viewer, both);
+    const auto empty = subscriptions(*viewer, {0, {}, {}, {}});
+    require(empty.streams.empty() && f.backend->writes == 2 && f.backend->displays()[0].width == 640,
+            "selecting no outputs restores before releasing the last mode owner");
+    require(until([&] { return f.fixture.media->capture_created == f.fixture.media->capture_destroyed &&
+            f.right->capture_created == f.right->capture_destroyed; }), "empty selection releases both capture pipelines");
+    finish(viewer);
+}
+void host_mode_restore_changes_target(bool subscription) {
+    HostModeFixture f;
+    auto viewer = f.fixture.connect(SessionMode::Desktop, kPermissionAll, {}, 0);
+    require(picture(*viewer, 640), "replacement fixture starts at original mode");
+    set_test_mode(*viewer, 901, DisplayModeCode::Ok);
+    require(picture(*viewer, 1024), "temporary mode streams before restoration replaces the other adapter");
+    f.backend->replace_right_on_restore = true;
+    if (subscription) {
+        const auto result = subscriptions(*viewer, {0, {}, {}, {1}}, DisplaySwitchCode::Busy);
+        require(result.streams.size() == 1 && result.streams[0].display_index == 0,
+                "changed target cannot replace the retained subscription");
+    } else switch_to(*viewer, 1, DisplaySwitchCode::Busy);
+    require(f.backend->writes == 2 && f.backend->displays()[0].width == 640,
+            "original mode was restored even though target preparation became obsolete");
+    require(until([&] { return f.right->capture_created == f.right->capture_destroyed; }),
+            "obsolete prepared target is released");
+    require(viewer->request_keyframe().ok() && picture(*viewer, 640), "retained original output recovers at its restored size");
+    if (subscription) subscription_pictures(*viewer, subscriptions(*viewer, {0, {}, {}, {1}}));
+    else { switch_to(*viewer, 1, DisplaySwitchCode::Ok); require(picture(*viewer, 800), "new target revision succeeds on retry"); }
+    finish(viewer);
+}
+void host_mode_rollback_retry() {
+    HostModeFixture f;
+    auto viewer = f.fixture.connect(SessionMode::Desktop, kPermissionAll, {}, 0);
+    require(picture(*viewer, 640), "rollback-retry fixture starts at original mode");
+    f.backend->fail_readback = true;
+    f.backend->reject_restore = true;
+    set_test_mode(*viewer, 1001, DisplayModeCode::Failed);
+    require(f.backend->writes == 1 && f.backend->restore_attempts == 1,
+            "post-write rollback refusal retains a pending original mode");
+    require(viewer->request_keyframe().ok() && picture(*viewer, 1024),
+            "failed rollback describes and streams the actual new mode");
+    f.backend->reject_restore = false;
+    switch_to(*viewer, 1, DisplaySwitchCode::Ok);
+    require(picture(*viewer, 800) && f.backend->writes == 2 && f.backend->displays()[0].width == 640,
+            "later selection retries and completes the outstanding rollback");
+    finish(viewer);
+}
+
+void host_mode_departed_recovery() {
+    HostModeFixture f;
+    auto viewer = f.fixture.connect(SessionMode::Desktop, kPermissionAll, {}, 0);
+    require(picture(*viewer, 640), "departing mode owner starts at original size");
+    set_test_mode(*viewer, 1101, DisplayModeCode::Ok);
+    require(picture(*viewer, 1024), "departing owner applies temporary mode");
+    f.backend->reject_restore = true;
+    finish(viewer);
+    require(until([&] { return f.backend->restore_attempts != 0 && f.fixture.host->viewers().empty(); }),
+            "departed session releases the viewer despite restore refusal");
+    const auto pending = f.fixture.host->status();
+    require(pending.display_mode_recoveries_pending == 1 && !pending.display_mode_recovery_error.empty(),
+            "listener status retains the departed viewer's unresolved mode");
+    require(until([&] { return f.fixture.media->capture_created == f.fixture.media->capture_destroyed &&
+            f.fixture.media->encoder_created == f.fixture.media->encoder_destroyed; }),
+            "pending restore retains no viewer media resources");
+    auto observer = f.fixture.connect(SessionMode::Desktop, kPermissionAll & ~kPermissionInput, {}, 1);
+    require(picture(*observer, 800), "new view-only connection opens while a departed mode is pending");
+    DisplayRecoveryState observed;
+    require(until([&] { return observer->take_display_recovery_state(observed) && observed.pending == 1; }) &&
+            !observed.reason.empty(), "another view-only connection receives host-wide pending recovery");
+    f.backend->reject_restore = false;
+    require(until([&] { return f.backend->displays()[0].width == 640; }, 4s),
+            "listener retries failed mode recovery after its viewer has gone");
+    require(f.backend->writes == 2 && f.fixture.host->running(),
+            "deferred restore writes the original mode exactly once and keeps the listener alive");
+    require(until([&] { return f.fixture.host->status().display_mode_recoveries_pending == 0; }),
+            "successful retry clears pending recovery status");
+    require(f.fixture.host->status().display_recovery.restored == 1,
+            "departed restoration contributes one completed result");
+    require(until([&] { return observer->take_display_recovery_state(observed) && observed.pending == 0; }) &&
+            observed.restored == 1 && observed.reason.empty(), "host retry publishes completion to another connection");
+    finish(observer);
+}
+
+void host_mode_live_ownership() {
+    HostModeFixture f;
+    auto owner = f.fixture.connect(SessionMode::Desktop, kPermissionAll, {}, 0);
+    require(picture(*owner, 640), "mode owner starts at original size");
+    set_test_mode(*owner, 1201, DisplayModeCode::Ok);
+    require(picture(*owner, 1024), "mode owner streams its temporary size");
+    f.fixture.host->set_permissions(kPermissionAll & ~kPermissionInput);
+    require(until([&] { return !(owner->permissions() & kPermissionInput); }), "owner relinquishes control");
+    auto next = f.fixture.connect(SessionMode::Desktop, kPermissionAll, {}, 0);
+    require((next->permissions() & kPermissionInput) && picture(*next, 1024),
+            "new controller can observe the existing temporary mode");
+    set_test_mode(*next, 1200, DisplayModeCode::Busy);
+    set_test_mode(*next, 1202, DisplayModeCode::Busy, 640, 480);
+    require(f.backend->writes == 1 && picture(*owner, 1024),
+            "control transfer cannot overwrite another live connection's saved original");
+    finish(owner);
+    require(until([&] { return f.backend->displays()[0].width == 640; }), "mode owner restores on departure");
+    require(next->request_keyframe().ok() && picture(*next, 640), "surviving viewer receives the restored topology and size");
+    set_test_mode(*next, 1203, DisplayModeCode::Ok);
+    require(picture(*next, 1024), "new controller can change mode after ownership is released");
+    finish(next);
+    require(until([&] { return f.backend->displays()[0].width == 640; }), "new connection restores the true original baseline");
+}
+
+void host_mode_pending_ownership() {
+    HostModeFixture f;
+    auto owner = f.fixture.connect(SessionMode::Desktop, kPermissionAll, {}, 0);
+    require(picture(*owner, 640), "pending owner starts at original mode");
+    set_test_mode(*owner, 1301, DisplayModeCode::Ok);
+    require(picture(*owner, 1024), "pending owner applies mode");
+    f.backend->reject_restore = true;
+    finish(owner);
+    require(until([&] { return f.fixture.host->status().display_mode_recoveries_pending == 1; }),
+            "failed mode is retained by the listener");
+    auto next = f.fixture.connect(SessionMode::Desktop, kPermissionAll, {}, 0);
+    require(picture(*next, 1024), "next viewer sees actual mode while recovery is pending");
+    set_test_mode(*next, 1302, DisplayModeCode::Busy);
+    set_test_mode(*next, 1303, DisplayModeCode::Busy, 640, 480);
+    require(f.backend->writes == 1, "next viewer cannot adopt or overwrite the pending mode baseline");
+    f.backend->reject_restore = false;
+    require(until([&] { return f.fixture.host->status().display_mode_recoveries_pending == 0; }, 4s),
+            "pending mode recovers while the next viewer remains connected");
+    require(next->request_keyframe().ok() && picture(*next, 640), "surviving viewer follows deferred recovery");
+    set_test_mode(*next, 1304, DisplayModeCode::Ok);
+    require(picture(*next, 1024), "new mode can start after deferred recovery completes");
+    finish(next);
+    require(until([&] { return f.backend->displays()[0].width == 640; }), "new owner restores original baseline");
+}
+
+void host_mode_pending_external_change(bool adapter) {
+    HostModeFixture f;
+    auto owner = f.fixture.connect(SessionMode::Desktop, kPermissionAll, {}, 0);
+    require(picture(*owner, 640), "external-change owner starts at original mode");
+    set_test_mode(*owner, 1401, DisplayModeCode::Ok);
+    require(picture(*owner, 1024), "external-change owner applies mode");
+    f.backend->reject_restore = true;
+    finish(owner);
+    require(until([&] { return f.fixture.host->status().display_mode_recoveries_pending == 1; }),
+            "external-change fixture retains failed restore");
+    {
+        std::lock_guard lock(f.backend->mutex);
+        if (adapter) f.backend->outputs[0].adapter_luid.LowPart += 10;
+        else {
+            f.backend->current[0].dmPelsWidth = 900;
+            f.backend->outputs[0].width = 900;
+            f.backend->outputs[0].rect.right = 900;
+        }
+        f.fixture.media->set_display(f.backend->outputs[0]);
+    }
+    f.backend->reject_restore = false;
+    require(until([&] { return f.fixture.host->status().display_mode_recoveries_pending == 0; }, 4s),
+            "external edit or adapter replacement invalidates the queued restore");
+    require(f.fixture.host->status().display_recovery.skipped == 1 &&
+            f.fixture.host->status().display_recovery.restored == 0,
+            "external changes are reported as skipped, never restored");
+    require(f.backend->writes == 1 && f.backend->displays()[0].width == (adapter ? 1024u : 900u),
+            "deferred recovery does not overwrite externally owned output state");
+}
+
+void host_mode_shutdown_recovery(bool persistent) {
+    HostModeFixture f;
+    auto owner = f.fixture.connect(SessionMode::Desktop, kPermissionAll, {}, 0);
+    require(picture(*owner, 640), "shutdown owner starts at original mode");
+    set_test_mode(*owner, 1501, DisplayModeCode::Ok);
+    require(picture(*owner, 1024), "shutdown owner applies mode");
+    f.backend->reject_restore = true;
+    auto stopped = std::async(std::launch::async, [&] { f.fixture.host->stop(); });
+    require(until([&] { return f.backend->restore_attempts != 0; }), "shutdown attempts mode recovery");
+    if (!persistent) f.backend->reject_restore = false;
+    finish(owner); // Complete QUIC's existing stats/FIN exchange before timing mode recovery.
+    require(stopped.wait_for(4s) == std::future_status::ready, "shutdown has a bounded mode retry budget");
+    stopped.get();
+    const auto status = f.fixture.host->status();
+    require(!f.fixture.host->running() && f.backend->displays()[0].width == (persistent ? 1024u : 640u),
+            "shutdown reports the actual final mode after retries");
+    require(status.display_mode_recoveries_pending == (persistent ? 1u : 0u) &&
+            status.display_mode_recovery_error.empty() != persistent,
+            "persistent shutdown failure remains visible instead of being reported as restored");
+}
+
+void host_mode_independent_ownership() {
+    HostModeFixture f;
+    auto owner = f.fixture.connect(SessionMode::Desktop, kPermissionAll, {}, 0);
+    require(picture(*owner, 640), "independent owner starts on left output");
+    set_test_mode(*owner, 1601, DisplayModeCode::Ok);
+    require(picture(*owner, 1024), "left output is changed");
+    f.backend->reject_restore = true;
+    finish(owner);
+    require(until([&] { return f.fixture.host->status().display_mode_recoveries_pending == 1; }),
+            "left output has an outstanding recovery");
+    auto next = f.fixture.connect(SessionMode::Desktop, kPermissionAll, {}, 1);
+    require(picture(*next, 800), "next controller starts on independent right output");
+    set_test_mode(*next, 1602, DisplayModeCode::Ok, 1280, 768, 1);
+    require(picture(*next, 1280) && f.backend->writes == 2,
+            "pending recovery does not block a different output");
+    f.backend->reject_restore = false;
+    require(until([&] { return f.fixture.host->status().display_mode_recoveries_pending == 0; }, 4s),
+            "left recovery completes while the right mode is still owned");
+    require(f.backend->displays()[0].width == 640 && f.backend->displays()[1].width == 1280,
+            "recovering the departed output preserves the live output's mode");
+    finish(next);
+    require(until([&] { return f.backend->displays()[1].width == 800; }) && f.backend->writes == 4,
+            "each output returns to its own saved baseline");
+}
+
+void host_mode_no_write_ownership(bool current) {
+    HostModeFixture f;
+    auto owner = f.fixture.connect(SessionMode::Desktop, kPermissionAll, {}, 0);
+    require(picture(*owner, 640), "no-write owner starts at original mode");
+    f.backend->reject_apply = !current;
+    set_test_mode(*owner, 1701, current ? DisplayModeCode::Ok : DisplayModeCode::Failed,
+                  current ? 640 : 1024, current ? 480 : 768);
+    require(f.backend->writes == 0, "current mode or rejected apply performs no write");
+    f.fixture.host->set_permissions(kPermissionAll & ~kPermissionInput);
+    require(until([&] { return !(owner->permissions() & kPermissionInput); }), "no-write owner releases control");
+    f.backend->reject_apply = false;
+    auto next = f.fixture.connect(SessionMode::Desktop, kPermissionAll, {}, 0);
+    require(picture(*next, 640), "next controller shares the original display");
+    set_test_mode(*next, 1702, DisplayModeCode::Ok);
+    require(picture(*next, 1024), "no-write request leaves no stale ownership reservation");
+    finish(owner);
+    require(f.backend->writes == 1, "old no-write session does not restore the new owner's mode");
+    finish(next);
+    require(until([&] { return f.backend->displays()[0].width == 640; }), "new writer restores original baseline");
+}
+
+void display_control_topology() {
+    TwoDisplays f;
+    ServerInfo initial;
+    auto viewer = f.fixture.connect(SessionMode::Desktop, kPermissionAll, {}, 0, &initial);
+    const auto old = initial.display_topology_revision;
+    require(old != 0, "desktop handshake publishes nonzero topology revision");
+    f.reversed = true;
+    ServerInfo update;
+    require(until([&] {
+        return viewer->take_stream_update(update) && update.display_topology_revision != old;
+    }), "single-stream viewer receives index reorder without capture reset");
+    const auto current = update.display_topology_revision;
+    require(update.displays.size() == 2 && update.displays[0].name == "test-display-2" &&
+            f.left->resets == 0, "topology publication keeps selected capture alive");
+    require(viewer->request_display_switch(1, 401, old).ok(), "send stale indexed switch");
+    uint16_t index = 0; uint64_t id = 0;
+    DisplaySwitchCode code; std::string reason;
+    require(until([&] { return viewer->take_display_switch_result(index, code, reason, &id); }) &&
+            id == 401 && code == DisplaySwitchCode::Busy, "stale switch is refused with its caller id");
+    require(viewer->request_display_modes(1, 402, old).ok(), "send stale mode query");
+    DisplayModeList modes;
+    require(until([&] { return viewer->take_display_modes(modes); }) &&
+            modes.request_id == 402 && modes.code == DisplayModeCode::Busy && modes.modes.empty(),
+            "stale query cannot enumerate the replacement index");
+    require(viewer->request_set_display_mode(1, 800, 600, 60, 403, old).ok(), "send stale mode change");
+    uint16_t width = 0, height = 0, hz = 0; DisplayModeCode mode;
+    require(until([&] { return viewer->take_display_mode_result(index, width, height, hz, mode, reason, &id); }) &&
+            id == 403 && mode == DisplayModeCode::Busy, "stale mode change is refused before OS enumeration");
+    CaptureDisplaysRequest request{404, {}, {}, {0}};
+    require(viewer->request_capture_displays(request, old).ok(), "send stale subscription selection");
+    CaptureDisplaysResult selected;
+    require(until([&] { return viewer->take_capture_displays_result(selected) && selected.request_id == 404; }) &&
+            selected.code == DisplaySwitchCode::Busy && selected.streams.size() == 1 &&
+            selected.streams[0].info.width == 640, "stale selection preserves original output after renumbering");
+    request.request_id = 405;
+    require(viewer->request_capture_displays(request, current).ok(), "select replacement index with current revision");
+    require(until([&] { return viewer->take_capture_displays_result(selected) && selected.request_id == 405; }) &&
+            selected.code == DisplaySwitchCode::Ok && selected.streams.size() == 1 &&
+            selected.streams[0].info.width == 800, "current selection reaches the intended announced output");
+    subscription_pictures(*viewer, selected);
+    f.right_adapter = 1;
+    require(until([&] {
+        return viewer->take_stream_update(update) && update.display_topology_revision != current;
+    }), "replacement adapter advances revision even with the same name and rectangle");
+    require(viewer->request_display_modes(0, 406, current).ok(), "query previous adapter generation");
+    require(until([&] { return viewer->take_display_modes(modes); }) &&
+            modes.request_id == 406 && modes.code == DisplayModeCode::Busy,
+            "same-name replacement cannot reuse previous generation's mode query");
+    finish(viewer);
+}
+
+void display_topology_during_open() {
+    for (bool multiple : {false, true}) {
+        TwoDisplays f;
+        ServerInfo initial;
+        auto viewer = f.fixture.connect(SessionMode::Desktop, kPermissionAll & ~kPermissionInput, {}, 0, &initial);
+        f.reorder_when_opening_right = true;
+        uint16_t index = 0; uint64_t id = 0;
+        DisplaySwitchCode code; std::string reason;
+        CaptureDisplaysResult result;
+        if (multiple) {
+            require(viewer->request_capture_displays({501, {}, {}, {1}}, initial.display_topology_revision).ok(),
+                    "open new subscription that changes topology during capture initialization");
+            require(until([&] { return viewer->take_capture_displays_result(result) && result.request_id == 501; }) &&
+                    result.code == DisplaySwitchCode::Busy && result.streams.size() == 1 &&
+                    result.streams[0].info.width == 640, "slow subscription preparation refuses stale commit and retains original capture");
+            subscription_pictures(*viewer, result);
+        } else {
+            require(viewer->request_display_switch(1, 501, initial.display_topology_revision).ok(),
+                    "open switch target that changes topology during capture initialization");
+            require(until([&] { return viewer->take_display_switch_result(index, code, reason, &id); }) &&
+                    id == 501 && code == DisplaySwitchCode::Busy, "slow switch preparation refuses stale commit");
+            require(viewer->request_keyframe().ok() && picture(*viewer, 640), "refused switch keeps the previous picture alive");
+        }
+        require(until([&] { return f.right->capture_created == f.right->capture_destroyed; }),
+                "uncommitted replacement capture releases its resources");
+        if (multiple) {
+            result = subscriptions(*viewer, {0, {}, {}, {0}});
+            require(result.streams.size() == 1 && result.streams[0].info.width == 800,
+                    "fresh subscription uses newly announced output map");
+            subscription_pictures(*viewer, result);
+        } else {
+            switch_to(*viewer, 0, DisplaySwitchCode::Ok);
+            require(picture(*viewer, 800), "fresh switch succeeds after canceled preparation");
+        }
+        finish(viewer);
+    }
 }
 
 void multiple_display_recovery_isolation() {
@@ -7834,9 +9861,35 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     WSADATA data{};
     if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return 1;
-    if (argc >= 2 && std::string(argv[1]) ==
-                         "--portable-helper-manager-channel-server")
+    if (argc >= 2 &&
+        (std::string(argv[1]) ==
+             "--portable-helper-manager-channel-server" ||
+         std::string(argv[1]) ==
+             "--portable-helper-manager-channel-slow-capture-server" ||
+         std::string(argv[1]) ==
+             "--portable-helper-manager-channel-fail-capture-server" ||
+         std::string(argv[1]) ==
+             "--portable-helper-manager-channel-fail-capture-retry-stop-server" ||
+         std::string(argv[1]) ==
+             "--portable-helper-manager-channel-wrong-capture-result-id-server" ||
+         std::string(argv[1]) ==
+             "--portable-helper-manager-channel-invalid-capture-result-status-server" ||
+         std::string(argv[1]) ==
+             "--portable-helper-manager-channel-invalid-capture-result-length-server" ||
+         std::string(argv[1]) ==
+             "--portable-helper-manager-channel-fail-stop-server" ||
+         std::string(argv[1]) ==
+             "--portable-helper-manager-channel-retry-stop-server" ||
+         std::string(argv[1]) ==
+             "--portable-helper-manager-channel-delayed-exit-server" ||
+         std::string(argv[1]) ==
+             "--portable-helper-manager-channel-slow-start-server"))
         return portable_helper_manager_channel_server_child(argc, argv);
+    if (argc == 2 && std::string(argv[1]) ==
+                         "--portable-helper-manager-exit-monitor-child") {
+        Sleep(1500);
+        return 23;
+    }
     if (argc >= 2 &&
         (std::string(argv[1]) == "--portable-helper-control-server" ||
          std::string(argv[1]) ==
@@ -7849,6 +9902,9 @@ int main(int argc, char** argv) {
     if (argc >= 2 &&
         std::string(argv[1]) == "--portable-helper-cleanup-journal-child")
         return portable_helper_cleanup_journal_child(argc, argv);
+    if (argc >= 2 &&
+        std::string(argv[1]) == "--portable-helper-cleanup-pipe-child")
+        return portable_helper_cleanup_pipe_child(argc, argv);
     if (argc >= 2 && std::string(argv[1]) == "--elevated-handoff") return elevation_child(argc, argv);
     if (argc >= 2 && std::string(argv[1]) == "--portable-helper-pipe-client")
         return portable_helper_pipe_child(argc, argv);
@@ -7922,6 +9978,17 @@ int main(int argc, char** argv) {
         WSACleanup();
         return failures ? 1 : 0;
     }
+    if (argc == 2 &&
+        std::string(argv[1]) == "--portable-helper-manager-lifecycle") {
+        run("portable helper manager process exit ownership monitor",
+            portable_helper_manager_process_exit_monitor);
+        run("portable helper cleanup retry after failure, exception and pipe loss",
+            portable_helper_manager_cleanup_retries);
+        run("portable helper elevated-manager lifecycle and in-flight cancellation",
+            portable_helper_elevated_manager_parent_session);
+        WSACleanup();
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--elevation") {
         run("portable helper protocol framing and replay protection", portable_helper_protocol);
         run("portable helper crash-safe input journal",
@@ -7932,6 +9999,8 @@ int main(int argc, char** argv) {
             portable_helper_input_journal_file_store);
         run("portable helper cleanup child crash recovery",
             portable_helper_cleanup_worker_crash_recovery);
+        run("portable helper authenticated cleanup pipe ACK-loss recovery",
+            portable_helper_cleanup_worker_pipe_ack_loss);
         run("portable helper worker command-line validation",
             portable_helper_worker_command_line);
         run("portable helper authenticated cleanup-worker scope validation",
@@ -7975,6 +10044,12 @@ int main(int argc, char** argv) {
             helper_ready_state_tracks_the_viewer_lifetime);
         run("per-viewer portable helper capture stream",
             portable_helper_capture_uses_an_isolated_per_viewer_vp9_source);
+        run("HostServer shutdown drains an in-flight helper capture",
+            portable_helper_host_shutdown_drains_inflight_capture);
+        run("per-viewer helper capture failure restores the shared stream",
+            portable_helper_capture_failure_restores_the_shared_source);
+        run("manager Capture RPC failure propagates through HostServer",
+            portable_helper_manager_capture_failure_propagates_through_host_server);
         run("authenticated local elevation handoff", elevation_handoff);
         WSACleanup(); return failures ? 1 : 0;
     }
@@ -7983,7 +10058,47 @@ int main(int argc, char** argv) {
         WSACleanup();
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--mode-ownership") {
+        run("departed mode owner recovery", host_mode_departed_recovery);
+        run("live mode ownership", host_mode_live_ownership);
+        run("pending mode ownership", host_mode_pending_ownership);
+        run("pending mode external edit", [] { host_mode_pending_external_change(false); });
+        run("pending mode adapter replacement", [] { host_mode_pending_external_change(true); });
+        run("shutdown transient mode recovery", [] { host_mode_shutdown_recovery(false); });
+        run("shutdown persistent mode recovery", [] { host_mode_shutdown_recovery(true); });
+        run("independent output mode ownership", host_mode_independent_ownership);
+        run("unchanged mode releases reservation", [] { host_mode_no_write_ownership(true); });
+        run("refused mode releases reservation", [] { host_mode_no_write_ownership(false); });
+        WSACleanup(); return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--topology-recovery") {
+        run("host topology outcomes across connections", host_topology_suite);
+        WSACleanup(); return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--display-modes") {
+        for (const auto* kind : {"normal", "apply", "readback", "capture", "encoder"})
+            run(kind, [&] { host_mode_failure(kind); });
+        run("restore before switch", [] { host_mode_restore_before_selection(false); });
+        run("restore before subscription", [] { host_mode_restore_before_selection(true); });
+        run("mode retained and empty selection", host_mode_retained_and_empty);
+        run("restore replaces switch target", [] { host_mode_restore_changes_target(false); });
+        run("restore replaces subscription target", [] { host_mode_restore_changes_target(true); });
+        run("rollback failure is retried", host_mode_rollback_retry);
+        run("departed mode owner recovery", host_mode_departed_recovery);
+        run("live mode ownership", host_mode_live_ownership);
+        run("pending mode ownership", host_mode_pending_ownership);
+        run("pending mode external edit", [] { host_mode_pending_external_change(false); });
+        run("pending mode adapter replacement", [] { host_mode_pending_external_change(true); });
+        run("shutdown transient mode recovery", [] { host_mode_shutdown_recovery(false); });
+        run("shutdown persistent mode recovery", [] { host_mode_shutdown_recovery(true); });
+        run("independent output mode ownership", host_mode_independent_ownership);
+        run("unchanged mode releases reservation", [] { host_mode_no_write_ownership(true); });
+        run("refused mode releases reservation", [] { host_mode_no_write_ownership(false); });
+        WSACleanup(); return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--topology") {
+        run("display controls reject stale topology", display_control_topology);
+        run("display topology changes during capture initialization", display_topology_during_open);
         run("multiple display topology changes", multiple_display_topology);
         run("multiple display isolated recovery", multiple_display_recovery_isolation);
         WSACleanup();
@@ -8052,6 +10167,10 @@ int main(int argc, char** argv) {
         helper_ready_state_tracks_the_viewer_lifetime);
     run("per-viewer portable helper capture stream",
         portable_helper_capture_uses_an_isolated_per_viewer_vp9_source);
+    run("HostServer shutdown drains an in-flight helper capture",
+        portable_helper_host_shutdown_drains_inflight_capture);
+    run("per-viewer helper capture failure restores the shared stream",
+        portable_helper_capture_failure_restores_the_shared_source);
     run("authenticated local elevation handoff", elevation_handoff);
     run("clipboard directions and independent file permissions", clipboard_directions);
     run("running services stop when their permission is revoked",
@@ -8071,6 +10190,27 @@ int main(int argc, char** argv) {
     run("multiple display backpressure and fair recovery", multiple_displays_backpressure);
     run("multiple display independent cursors", multiple_display_cursors);
     run("multiple display topology changes", multiple_display_topology);
+    for (const auto* kind : {"normal", "apply", "readback", "capture", "encoder"})
+        run(kind, [&] { host_mode_failure(kind); });
+    run("restore before switch", [] { host_mode_restore_before_selection(false); });
+    run("restore before subscription", [] { host_mode_restore_before_selection(true); });
+    run("mode retained and empty selection", host_mode_retained_and_empty);
+    run("restore replaces switch target", [] { host_mode_restore_changes_target(false); });
+    run("restore replaces subscription target", [] { host_mode_restore_changes_target(true); });
+    run("rollback failure is retried", host_mode_rollback_retry);
+    run("departed mode owner recovery", host_mode_departed_recovery);
+    run("live mode ownership", host_mode_live_ownership);
+    run("pending mode ownership", host_mode_pending_ownership);
+    run("pending mode external edit", [] { host_mode_pending_external_change(false); });
+    run("pending mode adapter replacement", [] { host_mode_pending_external_change(true); });
+    run("shutdown transient mode recovery", [] { host_mode_shutdown_recovery(false); });
+    run("shutdown persistent mode recovery", [] { host_mode_shutdown_recovery(true); });
+    run("independent output mode ownership", host_mode_independent_ownership);
+    run("unchanged mode releases reservation", [] { host_mode_no_write_ownership(true); });
+    run("refused mode releases reservation", [] { host_mode_no_write_ownership(false); });
+    run("display controls reject stale topology", display_control_topology);
+    run("host topology outcomes across connections", host_topology_suite);
+    run("display topology changes during capture initialization", display_topology_during_open);
     run("multiple display isolated recovery", multiple_display_recovery_isolation);
     run("failed selection preserves subscriptions", refused_display_keeps_stream);
     run("concurrent admission and display renumbering", concurrent_display_admission);

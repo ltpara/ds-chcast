@@ -149,10 +149,12 @@ bool gpu_output(const chast::DisplayInfo& display) {
 }
 int provider_cases() {
     std::string error;
-    auto recovery = chast::make_display_privacy_backend("1920x1080", chast::default_virtual_display_package_dir());
-    if (!check(recovery->arm(&error), "guardian armed before monitor count/mode changes")) return 1;
     auto provider = chast::make_virtual_display_provider(chast::VirtualDisplayProviderKind::Usbmmidd,
                                                         chast::default_virtual_display_package_dir());
+    if (!check(provider->status().active_monitors == 0, "provider acceptance requires no pre-existing virtual monitors")) return 1;
+    // Exercise the persistent provider API with its own attachment guardian.
+    // An unrelated temporary-layout guardian would correctly exclude these
+    // operations. The supervisor verifies the physical baseline after cleanup.
     const auto verify_outputs = [&](unsigned count, unsigned width = 0, unsigned height = 0) {
         unsigned found = 0;
         Snapshot now;
@@ -186,7 +188,6 @@ int provider_cases() {
     }
     check(provider->set_monitor_count(0, &error) && provider->status().active_monitors == 0,
           "all virtual monitors can be disabled");
-    check(recovery->restore(&error), "restore original topology after provider checks");
     return failures ? 1 : 0;
 }
 bool kill_own_guard() {
@@ -475,7 +476,8 @@ bool scenario(const wchar_t* name, const Snapshot& saved) {
         std::fwrite(contents.data(), 1, contents.size(), stdout);
     }
     const bool restored = until([&] { return same_topology(saved) && !chast::virtual_display_privacy_busy(); }, 20);
-    check(restored, "guardian restores original topology and releases lease");
+    check(restored, scenario_name == L"provider" ? "provider cleanup preserves original topology and releases its leases"
+                                               : "guardian restores original topology and releases lease");
     if (!restored) {
         auto copy = saved;
         const LONG result = SetDisplayConfig(static_cast<UINT>(copy.paths.size()), copy.paths.data(),

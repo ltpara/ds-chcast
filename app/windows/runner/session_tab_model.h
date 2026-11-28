@@ -30,6 +30,21 @@ class SessionTabModel {
     return true;
   }
 
+  bool SelectRelative(bool reverse) {
+    if (tabs_.size() < 2 || !selected_) return false;
+    const auto current = Find(*selected_);
+    if (current == tabs_.end() || current->closing) return false;
+    const size_t current_index =
+        static_cast<size_t>(current - tabs_.cbegin());
+    for (size_t step = 1; step < tabs_.size(); ++step) {
+      const size_t index = reverse
+          ? (current_index + tabs_.size() - step) % tabs_.size()
+          : (current_index + step) % tabs_.size();
+      if (!tabs_[index].closing) return Select(tabs_[index].id);
+    }
+    return false;
+  }
+
   bool BeginClose(Id id) {
     const auto it = Find(id);
     if (it == tabs_.end() || it->closing) return false;

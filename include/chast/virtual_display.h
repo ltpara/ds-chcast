@@ -9,11 +9,14 @@
 // machine without a driver.
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace chast {
+
+class DisplayChangeLease;
 
 // When the worker makes sure a virtual display exists before capturing.
 // Off: only the operator enables one from the tray. Auto: create one when the
@@ -74,6 +77,10 @@ struct VirtualDisplayProbe {
     // Installing a second one would fight over the display topology, so the
     // caller reports the conflict instead of attempting coexistence.
     std::string conflicting_driver;
+    // Normalized PnP instance identities from the same complete observation.
+    // Empty on scan_error; never interpret a partial list as zero outputs.
+    std::vector<std::wstring> adapter_instances;
+    std::vector<std::wstring> monitor_instances;
 };
 
 VirtualDisplayStatus classify_virtual_display_probe(const VirtualDisplayProbe& probe);
@@ -89,7 +96,18 @@ std::wstring virtual_display_device_name(const std::wstring& monitor_interface);
 bool virtual_display_privacy_busy();
 // Attach already plugged-in usbmmidd outputs without changing physical
 // outputs. Used after privacy restored a topology that predates the monitor.
-bool attach_virtual_display_outputs(uint32_t count, std::string* error);
+// Successful attachments remain enabled. Incomplete writes are independently
+// recovered; a headless baseline never restores by removing its only output.
+bool attach_virtual_display_outputs(uint32_t count, std::string* error,
+                                    const DisplayChangeLease* owner = nullptr);
+// Arms layout recovery before a provider count change, then attaches (when
+// requested) and retains a verified persistent result. Failed removal leaves
+// the deleted PnP instance unrecreated; the guardian only restores available
+// display layout and preserves pending state when observations are unknown.
+bool change_and_attach_virtual_display_outputs(uint32_t count, const DisplayChangeLease& owner,
+    const std::function<bool(const DisplayChangeLease&, std::string*)>& change, std::string* error);
+bool create_and_attach_virtual_display_outputs(uint32_t count, const DisplayChangeLease& owner,
+    const std::function<bool(const DisplayChangeLease&, std::string*)>& create, std::string* error);
 
 // Exact resolution first, then the nearest aspect ratio, then the nearest
 // area. An empty list yields the 1920x1080 fallback.
@@ -148,16 +166,49 @@ struct VirtualDisplayPrepareResult {
     std::string detail;
 };
 
+// %ProgramData%\chast\virtual-display.json. The elevated CLI writes it; the
+// tray and worker only read it.
+struct VirtualDisplayInstallRecord {
+    std::string provider = "usbmmidd";
+    std::string package_version;
+    std::string package_sha256;
+    std::string installed_at;
+    std::string transaction_id;
+    bool owned = true;
+    std::string last_error;
+};
+
+struct VirtualDisplayInstallTransaction {
+    bool previous_present = false;
+    VirtualDisplayInstallRecord previous;
+    VirtualDisplayInstallRecord resulting;
+};
+
 class VirtualDisplayProvider {
   public:
     virtual ~VirtualDisplayProvider() = default;
     virtual VirtualDisplayProviderKind kind() const = 0;
     virtual VirtualDisplayStatus status() const = 0;
     virtual std::vector<VirtualDisplayMode> modes() const = 0;
-    virtual bool install(std::string* error) = 0;
-    virtual bool uninstall(std::string* error) = 0;
-    virtual bool set_monitor_count(uint32_t count, std::string* error) = 0;
-    virtual bool select_mode(const VirtualDisplayMode& mode, std::string* error) = 0;
+    // CLI callers share their existing topology capability; direct calls must
+    // acquire one. Installer supervision retains it until descendants exit.
+    virtual bool install(std::string* error, const DisplayChangeLease* owner = nullptr) = 0;
+    // The CLI supplies a durable install ownership transaction. Other callers
+    // keep the ordinary install behavior and do not claim package ownership.
+    virtual bool install_transaction(std::string* error, const DisplayChangeLease* owner,
+                                     const VirtualDisplayInstallTransaction* transaction) {
+        (void)transaction;
+        return install(error, owner);
+    }
+    virtual bool uninstall(std::string* error, const DisplayChangeLease* owner = nullptr) = 0;
+    // An existing temporary-layout guardian can supply its capability and
+    // attach=false; it must perform attachment through its own recorded writes.
+    // The default persistent path independently guards and commits attachment.
+    virtual bool set_monitor_count(uint32_t count, std::string* error,
+                                   const DisplayChangeLease* owner = nullptr,
+                                   bool attach = true) = 0;
+    virtual bool select_mode(const VirtualDisplayMode& mode, std::string* error,
+                              const DisplayChangeLease* owner = nullptr) = 0;
 };
 
 // Executes the plan through the provider. Never fails the session: a missing
@@ -223,6 +274,9 @@ class VirtualDisplayPackageGuard {
 
     void reset();
     bool active() const;
+    // Internal Windows supervisor input; duplicate these verified handles,
+    // never reopen the package by path after the original owner exits.
+    std::vector<uintptr_t> native_handles() const;
 
   private:
     struct Impl;
@@ -262,17 +316,6 @@ bool verify_authenticode(const std::wstring& path, std::string* error);
 // signature from any other publisher is rejected.
 bool verify_catalog_signature(const std::wstring& path, std::string* error);
 
-// %ProgramData%\chast\virtual-display.json. The elevated CLI writes it; the
-// tray and worker only read it.
-struct VirtualDisplayInstallRecord {
-    std::string provider = "usbmmidd";
-    std::string package_version;
-    std::string package_sha256;
-    std::string installed_at;
-    bool owned = true;
-    std::string last_error;
-};
-
 std::string virtual_display_install_json(const VirtualDisplayInstallRecord& record);
 bool parse_virtual_display_install_json(const std::string& text,
                                         VirtualDisplayInstallRecord* record,
@@ -300,11 +343,18 @@ bool virtual_display_state_directory_trusted();
 // state directory must already be hardened.
 bool write_install_record(const VirtualDisplayInstallRecord& record, std::string* error);
 
+// Called only after a durable install transaction has a terminal, confirmed
+// device effect. Applies the new record only if current state still matches
+// the captured prior record, and is safe to retry after a partial recovery.
+bool commit_virtual_display_install_transaction(bool previous_present,
+    const std::string& previous_json, const std::string& resulting_json,
+    std::string* error);
+
 // Persist ownership before enabling monitors. A failed enable keeps the
 // record available for retry/uninstall; a failed write prevents activation.
 int finish_virtual_display_install(VirtualDisplayProvider& provider,
                                    VirtualDisplayInstallRecord record, uint32_t count,
-                                   std::string* error);
+                                   std::string* error, const DisplayChangeLease* owner = nullptr);
 
 enum class VdisplayAction {
     None,
@@ -312,6 +362,7 @@ enum class VdisplayAction {
     Uninstall,
     SetCount,
     Status,
+    Recover,
 };
 
 struct VdisplayCommand {
@@ -319,12 +370,16 @@ struct VdisplayCommand {
     std::wstring package_dir;
     uint32_t count = 1;
     std::wstring log_path;
+    bool acknowledge_unchanged_install = false;
     std::string error;
 };
 
 // Parses the arguments after "--vdisplay". install needs --package and an
 // optional --count 1..4 (default 1); set-count takes 0..4; status needs
-// neither. --log overrides the default %ProgramData%\chast\vdisplay.log.
+// neither. recover only reconciles the fixed durable journal, never replays
+// driver commands; its explicit acknowledgment option only accepts a stable
+// unchanged baseline for an unknown install. --log overrides the default
+// %ProgramData%\chast\vdisplay.log.
 VdisplayCommand parse_vdisplay_command(const std::vector<std::wstring>& args);
 
 // Runs a parsed command, logs one line per step and returns the documented

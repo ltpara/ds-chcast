@@ -8,6 +8,8 @@
 
 namespace chast {
 
+enum class DisplayTopologyRestore { Unchanged, Restored, Skipped, Failed };
+
 // The backend must arm independent recovery BEFORE prepare() can change the
 // topology. A failed restore retains the recovery process and its snapshot.
 class DisplayPrivacyBackend {
@@ -17,6 +19,11 @@ public:
     virtual bool prepare(std::wstring* device, std::string* error) = 0;
     virtual bool isolate(std::string* error) = 0;
     virtual bool restore(std::string* error) = 0;
+    // A departed owner can yield while the independent guardian is running.
+    // The polling path must never wait or write OS display settings.
+    virtual bool restore_step(std::string* error) { return restore(error); }
+    virtual bool poll_restore(std::string*) { return false; }
+    virtual DisplayTopologyRestore restore_result() const { return DisplayTopologyRestore::Unchanged; }
     virtual bool intact(std::string* error) = 0;
     virtual bool toggle(const std::wstring&, bool, std::vector<std::wstring>*, std::string* error) {
         if (error) *error = "targeted display management is unsupported";
@@ -43,6 +50,9 @@ public:
     bool active() const { return active_; }
     bool recovery_pending() const { return armed_; }
     bool topology_may_have_changed() const { return topology_touched_; }
+    DisplayTopologyRestore restore_result() const {
+        return backend_ ? backend_->restore_result() : DisplayTopologyRestore::Unchanged;
+    }
 private:
     std::unique_ptr<DisplayPrivacyBackend> backend_;
     bool armed_ = false;
@@ -62,6 +72,13 @@ struct VirtualDisplayOutput {
     bool active = false;
 };
 bool enumerate_virtual_display_outputs(std::vector<VirtualDisplayOutput>& outputs, std::string* error);
+
+// Explicitly resumes a per-user topology journal after all previous owners
+// have exited. It never runs a driver command or accepts a caller-supplied
+// path through the product CLI.
+DisplayTopologyRestore recover_display_topology_state(std::string* error);
+DisplayTopologyRestore recover_display_topology_state_at(const std::wstring& path,
+                                                          std::string* error);
 
 // Internal helper executable entry point. Its only inputs are inherited
 // kernel handles, never a user-supplied recovery file or process id.

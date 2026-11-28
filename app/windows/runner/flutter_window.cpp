@@ -60,6 +60,12 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine(), GetHandle(), session_, stream_);
   viewer_bridge_->open_session_window = open_window_;
   viewer_bridge_->open_display_window = open_display_;
+  if (tab_child_) {
+    viewer_bridge_->focus_session_header = [this](bool reverse) {
+      return session_header_focus_hook_ &&
+          session_header_focus_hook_(GetHandle(), reverse);
+    };
+  }
 
   flutter_controller_->engine()->SetNextFrameCallback([this]() {
     if (!tab_child_ && !managed_visibility_) this->Show();
@@ -85,11 +91,11 @@ void FlutterWindow::SetDisplayTopologyHook(std::function<bool(HWND)> hook) {
   display_topology_hook_ = std::move(hook);
 }
 
-void FlutterWindow::SetTabVisible(bool visible) {
+void FlutterWindow::SetTabVisible(bool visible, bool focus_content) {
   if (!tab_child_) return;
   if (viewer_bridge_) viewer_bridge_->SetTabActive(visible);
   SetVisible(visible);
-  if (visible) FocusChildContent();
+  if (visible && focus_content) FocusChildContent();
 }
 
 void FlutterWindow::SetTabInputActive(bool active) {
@@ -100,19 +106,37 @@ const void* FlutterWindow::session_identity() const {
   return viewer_bridge_ ? viewer_bridge_->session_identity() : nullptr;
 }
 
+void FlutterWindow::SetSessionHeaderFocusHook(
+    std::function<bool(HWND, bool)> hook) {
+  session_header_focus_hook_ = std::move(hook);
+}
+
+void FlutterWindow::FocusContentFromHeader(bool reverse) {
+  FocusChildContent();
+  if (viewer_bridge_) viewer_bridge_->NotifyHeaderContentFocus(reverse);
+}
+
+bool FlutterWindow::RemoteKeyboardOwnsFocus() const {
+  return viewer_bridge_ && viewer_bridge_->RemoteKeyboardOwnsFocus();
+}
+
 LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
-  if (message == WM_DISPLAYCHANGE && display_topology_hook_) {
+  if ((message == WM_DISPLAYCHANGE ||
+       (message == WM_SETTINGCHANGE && wparam == SPI_SETWORKAREA)) &&
+      display_topology_hook_) {
     display_topology_retries_ = 0;
     if (display_topology_timer_ != 0) {
       KillTimer(hwnd, display_topology_timer_);
       display_topology_timer_ = 0;
     }
-    bool recovered = false;
+    // The base runner handles fullscreen geometry (including retries).
+    // Ordinary remote-display mapping must not shrink a fullscreen window.
+    bool recovered = IsFullscreen();
     try {
-      recovered = display_topology_hook_(hwnd);
+      if (!recovered) recovered = display_topology_hook_(hwnd);
     } catch (...) {
       // Keep exceptions from crossing the noexcept window procedure.
     }
@@ -123,9 +147,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
              display_topology_timer_ != 0 &&
              wparam == display_topology_timer_ &&
              display_topology_hook_) {
-    bool recovered = false;
+    bool recovered = IsFullscreen();
     try {
-      recovered = display_topology_hook_(hwnd);
+      if (!recovered) recovered = display_topology_hook_(hwnd);
     } catch (...) {
       // A later timer tick can retry a transient monitor query failure.
     }

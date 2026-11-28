@@ -1,6 +1,6 @@
 #pragma once
 
-// The chast wire protocol, version 79.
+// The chast wire protocol, version 82.
 //
 // One QUIC connection carries:
 //
@@ -56,7 +56,7 @@
 
 namespace chast {
 
-inline constexpr uint16_t kProtocolVersion = 79;
+inline constexpr uint16_t kProtocolVersion = 84;
 // Complies with the ALPN private-use range. The ALPN names the protocol
 // family, not its version: a mismatch is reported by the Hello exchange with
 // the peer's number instead of as an opaque handshake failure.
@@ -122,33 +122,38 @@ enum class ControlType : uint16_t {
     // the stream state in the next StreamInfo.
     PermissionUpdate = 14,
     // Mid-session display switch. Payload: the u16 display index (an index
-    // into the HelloAck display list, or kDisplayAuto for the host's default).
+    // into the HelloAck display list, or kDisplayAuto for the host's default),
+    // followed by a u64 request id (v80) and topology revision (u64, v82).
     // The server answers with DisplaySwitchResult on the same control stream;
     // the video stream stays up throughout. Repeating the current display is a
     // no-op answered with Ok.
     SwitchDisplay = 15,
     // Answer to SwitchDisplay. Payload: requested index (u16), code (u8),
-    // reason length (u16), UTF-8 reason. Ok means a StreamInfo carrying the new
+    // reason length (u16), UTF-8 reason, request id (u64, v80). Ok means a StreamInfo carrying the new
     // display follows (or that nothing had to change); any other code leaves
     // the previous stream untouched. See DisplaySwitchCode.
     DisplaySwitchResult = 16,
-    // Asks for the modes the output reports. Payload: display index (u16).
+    // Asks for the modes the output reports. Payload: display index (u16),
+    // request id (u64, v81), topology revision (u64, v82).
     // The host answers with DisplayModes. Listing is allowed without input
     // permission; only SetDisplayMode is gated.
     ListDisplayModes = 17,
     // Answer to ListDisplayModes. Payload: display index (u16), code (u8),
     // reason length (u16), UTF-8 reason, mode count (u16), then per mode
-    // width/height/refresh (u16 each) and flags (u16, bit 0 = current). Sizes
+    // width/height/refresh (u16 each) and flags (u16, bit 0 = current), followed
+    // by the request id (u64, v81). Sizes
     // are desktop-space: a 90/270 panel reports the swapped pair.
     DisplayModes = 18,
     // Changes one output's mode for this session. Payload: display index,
-    // width, height and refresh (u16 each). The display must be the one being
+    // width, height and refresh (u16 each), request id (u64, v81),
+    // topology revision (u64, v82). The display must be the one being
     // streamed, and the mode must appear in the latest DisplayModes answer.
     // Requires input permission. The answer is DisplayModeResult; on Ok a
     // StreamInfo describing the new source size follows.
     SetDisplayMode = 19,
     // Answer to SetDisplayMode. Payload: display index, width, height,
-    // refresh (u16 each), code (u8), reason length (u16), UTF-8 reason. Ok
+    // refresh (u16 each), code (u8), reason length (u16), UTF-8 reason,
+    // request id (u64, v81). Ok
     // means the mode is in effect and a StreamInfo follows; every other code
     // leaves the previous mode and stream in place. See DisplayModeCode.
     DisplayModeResult = 20,
@@ -381,13 +386,14 @@ enum class ControlType : uint16_t {
     SessionSelectResult = 62,
     // Viewer -> host: which automatic display-follow modes this viewer wants.
     // Payload: flags (u8), bit 0 = follow the host pointer, bit 1 = follow the
-    // window with foreground focus. The host moves its own capture with the
-    // existing switch path, so an accepted follow needs input permission like
-    // SwitchDisplay. The answer is DisplayFollowState. Protocol v44.
+    // window with foreground focus, followed by request id (u64, v81). The
+    // host moves its own capture with the existing switch path; following
+    // requires input permission. The answer is DisplayFollowState.
     SetDisplayFollow = 63,
     // Host -> viewer: the follow modes actually in effect. Payload: flags
     // (u8), code (u8, see DisplayFollowCode), reason length (u16), UTF-8
-    // reason. Sent as the answer to SetDisplayFollow and unsolicited when the
+    // reason, request id (u64, v81). Sent as the answer to SetDisplayFollow
+    // and with id 0 unsolicited when the
     // host turns a mode off itself (input permission revoked, merged view,
     // session ending). See kDisplayFollowCursor/kDisplayFollowWindow.
     DisplayFollowState = 64,
@@ -518,6 +524,11 @@ enum class ControlType : uint16_t {
     // stroke id. A client throttles moves and batches
     // nearby samples so the host never sees an unbounded control stream.
     Annotation = 89,
+    // Host -> desktop viewer, v84. Latest recovery/occupancy observation.
+    // Mode u32 pending, u64 restored, u64 skipped; topology u32 pending, u64 restored, u64 skipped;
+    // u8 mode busy, u8 topology busy, u8 known, zero reserved byte;
+    // u16 mode reason length, u16 topology reason length, then both bounded UTF-8 reasons.
+    DisplayRecoveryState = 90,
 };
 
 // ----- input -----
@@ -1453,6 +1464,7 @@ struct DisplayFollowState {
     uint8_t flags = 0;
     DisplayFollowCode code = DisplayFollowCode::Ok;
     std::string reason;
+    uint64_t request_id = 0; // v81: zero is a host-initiated notification.
 };
 
 // Why a SetDisplayMode was refused. Ok is the only code that switches the
@@ -1476,6 +1488,24 @@ struct DisplayModeInfo {
     bool current = false;
 };
 
+// Host-wide recovery observations, independent of the focused display or command.
+struct DisplayRecoveryState {
+    uint32_t pending = 0;
+    uint64_t restored = 0, skipped = 0; // Cumulative results in the current listener lifetime.
+    uint32_t topology_pending = 0;
+    uint64_t topology_restored = 0, topology_skipped = 0;
+    bool modes_busy = false;
+    bool topology_busy = false;
+    bool occupancy_known = false;
+    std::string reason;
+    std::string topology_reason;
+    bool operator==(const DisplayRecoveryState&) const = default;
+};
+inline constexpr size_t kMaxDisplayRecoveryReason = 256;
+std::vector<uint8_t> make_display_recovery_state(const DisplayRecoveryState& state);
+bool parse_display_recovery_state(const std::vector<uint8_t>& payload,
+                                 DisplayRecoveryState& state, std::string* error = nullptr);
+
 // One DisplayModes answer: the list for `display`, or a refusal with `reason`
 // and no modes.
 struct DisplayModeList {
@@ -1483,6 +1513,7 @@ struct DisplayModeList {
     DisplayModeCode code = DisplayModeCode::Ok;
     std::string reason;
     std::vector<DisplayModeInfo> modes;
+    uint64_t request_id = 0; // v81: echoed list query id.
 };
 
 // What the server announces in HelloAck. `encoder` is informational (the VPL
@@ -1596,6 +1627,8 @@ struct ServerInfo {
     std::vector<DisplayDescription> displays;
     AudioInfo audio;
     VideoChroma chroma = VideoChroma::Yuv420;
+    // v82: connection-scoped generation of the ordered output identities/layout.
+    uint64_t display_topology_revision = 0;
 };
 
 struct CaptureDisplaysRequest {
@@ -1604,6 +1637,7 @@ struct CaptureDisplaysRequest {
     // Keep only these already-subscribed displays; do not create new ones.
     std::vector<uint16_t> sub;
     std::vector<uint16_t> set;
+    uint64_t topology_revision = 0;
 };
 
 struct DisplayStreamInfo {
@@ -2582,23 +2616,25 @@ bool parse_stream_options_result(const std::vector<uint8_t>& payload,
 
 // Viewer -> host display switch. `display_index` is any u16; the host decides
 // whether it names one of its outputs (kDisplayAuto always means its default).
-std::vector<uint8_t> make_switch_display(uint16_t display_index);
+// v80 appends a request id to switches/results. Zero denotes an untracked
+// caller or an unsolicited follow event; interactive callers use nonzero ids.
+std::vector<uint8_t> make_switch_display(uint16_t display_index, uint64_t request_id = 0, uint64_t topology_revision = 0);
 bool parse_switch_display(const std::vector<uint8_t>& payload, uint16_t& display_index,
-                          std::string* error);
+                          std::string* error, uint64_t* request_id = nullptr, uint64_t* topology_revision = nullptr);
 // Host -> viewer result. The maker truncates `reason` to
 // kMaxDisplaySwitchReason bytes without splitting a UTF-8 sequence; the parser
 // rejects an over-long reason instead of truncating it.
 std::vector<uint8_t> make_display_switch_result(uint16_t display_index, DisplaySwitchCode code,
-                                                const std::string& reason);
+                                                const std::string& reason, uint64_t request_id = 0);
 bool parse_display_switch_result(const std::vector<uint8_t>& payload, uint16_t& display_index,
                                  DisplaySwitchCode& code, std::string& reason,
-                                 std::string* error);
+                                 std::string* error, uint64_t* request_id = nullptr);
 // Viewer -> host follow-mode request. `flags` is a combination of
 // kDisplayFollowCursor and kDisplayFollowWindow; the host replaces its current
 // modes with it (zero turns following off).
-std::vector<uint8_t> make_set_display_follow(uint8_t flags);
+std::vector<uint8_t> make_set_display_follow(uint8_t flags, uint64_t request_id = 0);
 bool parse_set_display_follow(const std::vector<uint8_t>& payload, uint8_t& flags,
-                              std::string* error);
+                              std::string* error, uint64_t* request_id = nullptr);
 // Host -> viewer follow state. The maker truncates `reason` to
 // kMaxDisplayFollowReason bytes on a UTF-8 boundary; the parser rejects an
 // over-long reason or unknown flags instead of repairing them.
@@ -2702,10 +2738,13 @@ std::vector<uint8_t> make_display_control_state(const DisplayControlState& state
 bool parse_display_control_state(const std::vector<uint8_t>& payload, DisplayControlState& state,
                                  std::string* error = nullptr);
 
+// v81 display controls append u64 request ids to list/set/follow requests and
+// their replies. IDs are scoped to the connection and command family; zero
+// permits untracked tools and denotes unsolicited follow notifications.
 // Viewer -> host mode list request for one announced display.
-std::vector<uint8_t> make_list_display_modes(uint16_t display_index);
+std::vector<uint8_t> make_list_display_modes(uint16_t display_index, uint64_t request_id = 0, uint64_t topology_revision = 0);
 bool parse_list_display_modes(const std::vector<uint8_t>& payload, uint16_t& display_index,
-                              std::string* error);
+                              std::string* error, uint64_t* request_id = nullptr, uint64_t* topology_revision = nullptr);
 // Host -> viewer mode list. The maker truncates `reason` on a UTF-8 boundary
 // and drops entries past kMaxDisplayModes; the parser rejects a list that
 // breaks the wire rules (unknown flags, more than one current mode, zero
@@ -2715,18 +2754,19 @@ bool parse_display_modes(const std::vector<uint8_t>& payload, DisplayModeList& l
                          std::string* error);
 // Viewer -> host mode change for the streamed display.
 std::vector<uint8_t> make_set_display_mode(uint16_t display_index, uint16_t width,
-                                           uint16_t height, uint16_t refresh_hz);
+                                           uint16_t height, uint16_t refresh_hz, uint64_t request_id = 0, uint64_t topology_revision = 0);
 bool parse_set_display_mode(const std::vector<uint8_t>& payload, uint16_t& display_index,
                             uint16_t& width, uint16_t& height, uint16_t& refresh_hz,
-                            std::string* error);
+                            std::string* error, uint64_t* request_id = nullptr, uint64_t* topology_revision = nullptr);
 // Host -> viewer answer, echoing the requested mode so an out-of-order answer
 // can still be paired with its request.
 std::vector<uint8_t> make_display_mode_result(uint16_t display_index, uint16_t width,
                                               uint16_t height, uint16_t refresh_hz,
-                                              DisplayModeCode code, const std::string& reason);
+                                              DisplayModeCode code, const std::string& reason, uint64_t request_id = 0);
 bool parse_display_mode_result(const std::vector<uint8_t>& payload, uint16_t& display_index,
                                uint16_t& width, uint16_t& height, uint16_t& refresh_hz,
-                               DisplayModeCode& code, std::string& reason, std::string* error);
+                               DisplayModeCode& code, std::string& reason, std::string* error,
+                               uint64_t* request_id = nullptr);
 // Joins the top-level upload folder and the native path below it into the
 // '/'-separated directory FileOffer carries. Empty or "." relatives mean the
 // top folder itself; a leading separator is ignored.

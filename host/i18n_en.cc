@@ -7,6 +7,13 @@ namespace chast::host {
 
 const std::map<std::wstring, std::wstring>& english_strings() {
     static const std::map<std::wstring, std::wstring> table = {
+        {L"显示恢复未完成：", L"Pending display restorations: "},
+        {L"显示恢复状态未知", L"Display recovery status unknown"},
+        {L"显示布局正在使用或恢复", L"Display layout in use or restoring"},
+        {L"临时分辨率正在使用或恢复", L"Temporary resolutions in use or restoring"},
+        {L"已保留外部显示更改", L"External display changes preserved"},
+        {L"已完成分辨率恢复：", L"Completed resolution restorations: "},
+        {L"已完成显示布局恢复：", L"Completed display layout restorations: "},
         {L"主机录屏", L"Host recording"},
         {L"自动保存远程会话视频到本机", L"Automatically save incoming session video on this host"},
         {L"录像保存目录", L"Recording folder"},
@@ -458,7 +465,7 @@ const std::map<std::wstring, std::wstring>& english_strings() {
         {L"正在重新注册连接服务…", L"Re-registering with the connection service…"},
         {L"[查看器] ", L"[Viewer] "},
         {L"连接服务已断开：", L"Connection service disconnected: "},
-        {L"chast 主机\n\n--config <路径>     使用其他设置文件\n--portable          便携模式：设置保存在程序目录下，不写开机启动\n--tray              启动后隐藏窗口\n--service-manager   仅管理主机服务，不启动普通共享\n--autostart on|off  设置开机启动\n--service-settings  编辑服务安全设置（需要管理员）\n--service-network-settings  编辑服务连接设置（需要管理员）\n--vdisplay <命令>   虚拟显示器：install --package <目录> [--count 1-4]、uninstall、set-count <0-4>、status（安装/卸载需要管理员）\n--firewall <端口> [隧道端口]  添加防火墙规则（含局域网发现 21129/UDP，需要管理员）", L"chast host\n\n--config <path>     use another settings file\n--portable          keep settings beside the executable; do not set autostart\n--tray              start hidden\n--service-manager   manage the service without starting a standalone host\n--autostart on|off  set autostart\n--service-settings  edit service security settings (administrator required)\n--service-network-settings  edit service connection settings (administrator required)\n--vdisplay <command>  virtual display: install --package <dir> [--count 1-4], uninstall, set-count <0-4>, status (install/uninstall need administrator)\n--firewall <port> [tunnel port]  add firewall rules (includes LAN discovery 21129/UDP; needs administrator)"},
+        {L"chast 主机\n\n--config <路径>     使用其他设置文件\n--portable          便携模式：设置保存在程序目录下，不写开机启动\n--tray              启动后隐藏窗口\n--service-manager   仅管理主机服务，不启动普通共享\n--autostart on|off  设置开机启动\n--service-settings  编辑服务安全设置（需要管理员）\n--service-network-settings  编辑服务连接设置（需要管理员）\n--vdisplay <命令>   虚拟显示器：install --package <目录> [--count 1-4]、uninstall、set-count <0-4>、status、recover [--acknowledge-unchanged-install]（安装/卸载/恢复需要管理员）\n--firewall <端口> [隧道端口]  添加防火墙规则（含局域网发现 21129/UDP，需要管理员）", L"chast host\n\n--config <path>     use another settings file\n--portable          keep settings beside the executable; do not set autostart\n--tray              start hidden\n--service-manager   manage the service without starting a standalone host\n--autostart on|off  set autostart\n--service-settings  edit service security settings (administrator required)\n--service-network-settings  edit service connection settings (administrator required)\n--vdisplay <command>  virtual display: install --package <dir> [--count 1-4], uninstall, set-count, status, recover [--acknowledge-unchanged-install] (administrator required for install/uninstall/recovery)\n--firewall <port> [tunnel port]  add firewall rules (includes LAN discovery 21129/UDP; needs administrator)"},
         {L"无法确定设置文件的位置。", L"Could not determine the settings file location."},
         {L"chast 主机服务正在运行，托盘主机已让位。\n请在提升的管理员命令行中运行 chast-service.exe --token 查看访问令牌。", L"The chast host service is running, so the tray host stepped aside.\nRun chast-service.exe --token from an elevated administrator prompt to view the access token."},
         {L"chast 主机已经在运行。请查看通知区域。", L"chast host is already running. Check the notification area."},

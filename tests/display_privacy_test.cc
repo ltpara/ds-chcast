@@ -1,9 +1,13 @@
 #include "chast/display_privacy.h"
 #include "win/display_topology.h"
+#include "win/display_change_lease.h"
+#include "host/display_topology_recovery.h"
 
+#include <barrier>
 #include <cstdio>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -16,6 +20,9 @@ struct State {
     std::vector<std::string> calls;
     std::string failure;
     bool restore_fails = false;
+    chast::DisplayTopologyRestore result = chast::DisplayTopologyRestore::Restored;
+    std::function<void()> on_restore;
+    bool poll_complete = false;
 };
 class Backend final : public chast::DisplayPrivacyBackend {
 public:
@@ -34,7 +41,14 @@ public:
         return step("prepare", error);
     }
     bool isolate(std::string* error) override { return step("isolate", error); }
-    bool restore(std::string* error) override { return step("restore", error); }
+    bool restore(std::string* error) override {
+        if (state_->on_restore) state_->on_restore();
+        return step("restore", error);
+    }
+    chast::DisplayTopologyRestore restore_result() const override {
+        return state_->restore_fails ? chast::DisplayTopologyRestore::Failed : state_->result;
+    }
+    bool poll_restore(std::string*) override { return state_->poll_complete; }
     bool intact(std::string* error) override { return step("intact", error); }
 private:
     std::shared_ptr<State> state_;
@@ -96,6 +110,13 @@ void lifecycle() {
     check(!exceptional.enable([](const std::wstring&, bool, std::string*) -> bool {
         throw 1;
     }, &error) && state->calls.back() == "restore", "an exception in GPU setup also restores displays");
+    state = std::make_shared<State>();
+    chast::VirtualDisplayPrivacy external(std::make_unique<Backend>(state));
+    check(external.enable([](const std::wstring&, bool, std::string*) { return true; }, &error), "arm privacy before an external layout change");
+    state->result = chast::DisplayTopologyRestore::Skipped;
+    check(external.disable(&error) && !external.active() && !external.recovery_pending() &&
+          external.restore_result() == chast::DisplayTopologyRestore::Skipped,
+          "privacy releases ownership while retaining the externally skipped result");
 }
 
 chast::display_topology::Snapshot topology() {
@@ -160,10 +181,153 @@ void topology_tests() {
     check(lease && chast::virtual_display_privacy_busy(), "recovery lease is visible to other display operations");
     if (lease) CloseHandle(lease);
 }
+
+void registry_tests() {
+    chast::DisplayTopologyRecovery registry;
+    auto state = std::make_shared<State>();
+    auto first = registry.track(std::make_unique<Backend>(state));
+    auto other_state = std::make_shared<State>();
+    auto second = registry.track(std::make_unique<Backend>(other_state));
+    std::string error;
+    check(first->arm(&error) && registry.status().pending == 0, "active tracked topology is not pending recovery");
+    check(!second->arm(&error) && other_state->calls.empty(), "listener rejects a second owner before the backend is called");
+    state->restore_fails = true;
+    check(!first->restore(&error) && registry.status().pending == 1 && !registry.status().error.empty(), "active failed restore is visible without departure");
+    first.reset();
+    check(!second->arm(&error), "departed failed restore retains listener ownership");
+    registry.retry(true);
+    check(registry.status().pending == 1 && registry.status().restored == 0, "retry refusal cannot count as restored");
+    state->restore_fails = false;
+    state->result = chast::DisplayTopologyRestore::Skipped;
+    registry.retry(true);
+    check(registry.status().pending == 0 && registry.status().skipped == 1 && registry.status().error.empty(), "departed skip clears failure and counts once");
+    registry.retry(true); registry.status();
+    check(registry.status().skipped == 1, "repeated status and retry cannot repeat a terminal count");
+    check(second->arm(&error), "new topology owner starts only after old recovery releases");
+    std::barrier entered(2), release(2);
+    other_state->on_restore = [&] { entered.arrive_and_wait(); release.arrive_and_wait(); };
+    bool restored = false;
+    std::thread worker([&] { std::string detail; restored = second->restore(&detail); });
+    entered.arrive_and_wait();
+    const auto during = registry.status();
+    release.arrive_and_wait(); worker.join();
+    check(during.pending == 1 && restored, "status does not wait for a blocked platform restore");
+    check(registry.status().restored == 1 && registry.status().skipped == 1, "independent outcomes survive ownership transitions");
+    other_state->on_restore = {};
+    check(second->restore(&error) && registry.status().restored == 1, "repeated active restore is counted exactly once");
+    second.reset();
+    auto rejected_state = std::make_shared<State>(); rejected_state->failure = "arm";
+    auto rejected = registry.track(std::make_unique<Backend>(rejected_state));
+    check(!rejected->arm(&error) && registry.status().pending == 0, "failed arm leaves no recovery obligation");
+    auto asynchronous_state = std::make_shared<State>(); asynchronous_state->restore_fails = true;
+    auto asynchronous = registry.track(std::make_unique<Backend>(asynchronous_state));
+    check(asynchronous->arm(&error) && !asynchronous->restore(&error), "tracked asynchronous backend starts a failed recovery");
+    asynchronous.reset();
+    asynchronous_state->restore_fails = false; asynchronous_state->poll_complete = true;
+    const auto completed = registry.status();
+    check(completed.pending == 0 && completed.restored == 2, "read-only status collects confirmed guardian completion after owner destruction");
+    check(registry.status().restored == 2, "repeated guardian polls cannot count twice");
+}
+void coordination_tests() {
+    using chast::DisplayChangeLease;
+    std::string error;
+    const auto device = L"test-coordination-" + std::to_wstring(GetCurrentProcessId());
+    auto topology = DisplayChangeLease::topology(&error);
+    check(topology != nullptr, "reserve whole topology without touching displays");
+    auto observed = DisplayChangeLease::observe();
+    check(observed.known && observed.topology && !observed.modes, "read-only observation sees topology occupancy");
+    check(!DisplayChangeLease::mode(device, &error), "whole topology excludes temporary modes");
+    check(!DisplayChangeLease::topology(&error), "whole topology excludes a second topology owner");
+    HANDLE topology_copy = nullptr;
+    check(topology && DuplicateHandle(GetCurrentProcess(), topology->handles()[0], GetCurrentProcess(),
+          &topology_copy, SYNCHRONIZE, FALSE, 0), "duplicate topology lease for recovery lifetime");
+    topology.reset();
+    check(!DisplayChangeLease::mode(device, &error), "topology recovery copy survives owner release");
+    if (topology_copy) CloseHandle(topology_copy);
+
+    auto first = DisplayChangeLease::mode(device, &error);
+    auto second = DisplayChangeLease::mode(device + L"-other", &error);
+    check(first && second, "different outputs can hold temporary modes concurrently");
+    check(first && !first->share_topology(&error), "an output capability cannot authorize a whole-topology attachment");
+    observed = DisplayChangeLease::observe();
+    check(observed.known && observed.modes && !observed.topology, "read-only observation sees mode group occupancy");
+    check(!DisplayChangeLease::mode(L"TEST-COORDINATION-" + std::to_wstring(GetCurrentProcessId()), &error),
+          "the same output remains exclusive across case variants");
+    check(!DisplayChangeLease::topology(&error), "temporary modes exclude whole topology");
+    first.reset();
+    check(!DisplayChangeLease::topology(&error), "remaining output retains group exclusion");
+    std::vector<HANDLE> copies;
+    if (second) for (HANDLE handle : second->handles()) {
+        HANDLE copy = nullptr;
+        check(DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &copy, SYNCHRONIZE, FALSE, 0),
+              "duplicate mode lease for recovery lifetime");
+        if (copy) copies.push_back(copy);
+    }
+    second.reset();
+    check(!DisplayChangeLease::topology(&error), "mode recovery copies retain group after owner release");
+    check(!DisplayChangeLease::mode(device + L"-other", &error), "mode recovery copy retains output ownership");
+    for (HANDLE handle : copies) CloseHandle(handle);
+    topology = DisplayChangeLease::topology(&error);
+    check(topology != nullptr, "whole topology is available after the last recovery copy closes");
+    auto nested = topology ? topology->share_topology(&error) : nullptr;
+    check(nested != nullptr, "an explicit topology owner can share its capability with an attachment guardian");
+    topology.reset();
+    check(!DisplayChangeLease::mode(device, &error), "nested attachment retains exclusion after outer capability release");
+    nested.reset();
+    check(!DisplayChangeLease::mode(L"", &error), "unnamed output cannot reserve a mode lease");
+
+    // Both contenders keep the acquired lease until both attempts finish.
+    // A check-then-create race must not permit both sides to succeed.
+    for (unsigned attempt = 0; attempt < 32; ++attempt) {
+        std::barrier ready(2), done(2);
+        bool mode_won = false, topology_won = false;
+        std::thread mode_thread([&] {
+            ready.arrive_and_wait();
+            auto held = DisplayChangeLease::mode(device, nullptr);
+            mode_won = held != nullptr;
+            done.arrive_and_wait();
+        });
+        std::thread topology_thread([&] {
+            ready.arrive_and_wait();
+            auto held = DisplayChangeLease::topology(nullptr);
+            topology_won = held != nullptr;
+            done.arrive_and_wait();
+        });
+        mode_thread.join(); topology_thread.join();
+        check(mode_won != topology_won, "simultaneous mode/topology acquisition has exactly one winner");
+    }
+    HANDLE gate = CreateMutexW(nullptr, FALSE, L"Local\\chast-display-change-gate-v1");
+    bool acquired = false;
+    if (gate) {
+        std::thread abandoned([&] { acquired = WaitForSingleObject(gate, 2000) == WAIT_OBJECT_0; });
+        abandoned.join(); // Deliberately exits while holding this kernel-only coordination lock.
+    }
+    check(gate && acquired, "test thread abandons coordination gate");
+    first = DisplayChangeLease::mode(device, &error);
+    check(first != nullptr, "abandoned coordination gate does not permanently block recovery");
+    first.reset();
+    if (gate) CloseHandle(gate);
+    observed = DisplayChangeLease::observe();
+    check(observed.known && !observed.modes && !observed.topology, "last lease release is available, not a restoration result");
+    std::barrier acquired_gate(2), release_gate(2);
+    std::thread holder([&] {
+        HANDLE held = CreateMutexW(nullptr, FALSE, L"Local\\chast-display-change-gate-v1");
+        const auto locked = held ? WaitForSingleObject(held, 2000) : WAIT_FAILED;
+        acquired_gate.arrive_and_wait(); release_gate.arrive_and_wait();
+        if (locked == WAIT_OBJECT_0 || locked == WAIT_ABANDONED) ReleaseMutex(held);
+        if (held) CloseHandle(held);
+    });
+    acquired_gate.arrive_and_wait();
+    observed = DisplayChangeLease::observe();
+    release_gate.arrive_and_wait(); holder.join();
+    check(!observed.known, "contended observation is unknown instead of falsely available");
+}
 }  // namespace
 
 int main() {
     lifecycle();
     topology_tests();
+    registry_tests();
+    coordination_tests();
     return failures ? 1 : 0;
 }

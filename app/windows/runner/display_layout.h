@@ -21,6 +21,13 @@ namespace chast {
 inline constexpr uint32_t kMaxDisplayLayoutEntries = 256;
 inline constexpr int kMinDisplayWindowWidth = 320;
 inline constexpr int kMinDisplayWindowHeight = 240;
+inline constexpr int kDisplayWindowTitleReach = 32;
+
+struct LocalDisplayArea {
+  RECT monitor;
+  RECT work;
+  bool primary = false;
+};
 
 // Maps a remote output into the local virtual desktop while preserving the
 // remote topology's scale and relative placement.
@@ -80,8 +87,11 @@ inline bool HasUsableDisplayIntersection(const RECT& bounds,
     const long long height =
         static_cast<long long>(std::min(bounds.bottom, monitor.bottom)) -
         std::max(bounds.top, monitor.top);
+    // Content overlap alone is insufficient: the title bar must be reachable
+    // on that same work area so the user can move the window.
     if (width >= kMinDisplayWindowWidth &&
-        height >= kMinDisplayWindowHeight) {
+        height >= kMinDisplayWindowHeight && bounds.top >= monitor.top &&
+        static_cast<long long>(bounds.top) + kDisplayWindowTitleReach <= monitor.bottom) {
       return true;
     }
   }
@@ -99,8 +109,16 @@ std::optional<RECT> AutoDisplayBounds(const RECT& remote_display,
                                       uint32_t remote_display_count);
 bool DisplayBoundsHaveUsableVisibility(const RECT& bounds);
 
-// A saved rectangle is ignored when it no longer intersects any monitor, so
-// unplugging a screen does not strand the next window offscreen.
+// Pure placement decisions shared by the live monitor adapter and tests.
+std::optional<RECT> FitDisplayBoundsToWorkAreas(
+    const RECT& preferred, const std::vector<RECT>& work_areas);
+std::optional<RECT> AutoDisplayBoundsForLayout(
+    const RECT& remote_display, const RECT& remote_desktop,
+    uint32_t remote_display_count, const std::vector<LocalDisplayArea>& layout);
+std::optional<RECT> RecoverDisplayBounds(const RECT& preferred);
+
+// Saved rectangles are relocated when the old work area is no longer usable,
+// retaining their size where possible. Loading does not rewrite preferences.
 std::optional<RECT> LoadDisplayBounds(const std::filesystem::path& file,
                                       const std::string& peer_id,
                                       uint32_t display_index);

@@ -82,13 +82,22 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
         ? std::nullopt
         : chast::AutoDisplayBounds(remote_display, remote_desktop,
                                    remote_display_count);
-    const std::optional<RECT> placement = saved ? saved : automatic;
+    auto placement = saved ? saved : automatic;
+    if (!placement) {
+      const LONG x = 100 + offset, y = 80 + offset;
+      placement = chast::RecoverDisplayBounds(RECT{x, y, x + 1120, y + 720});
+    }
+    if (!placement) return false;
     child->SetDisplayTopologyHook(
         [remote_display, remote_desktop, remote_display_count](HWND window) {
+          // Windows owns minimized placement and maximized work-area sizing.
+          // Their outer rectangles are not ordinary user-positioned bounds.
+          if (IsIconic(window) || IsZoomed(window)) return true;
           RECT current{};
           if (!GetWindowRect(window, &current)) return false;
           if (chast::DisplayBoundsHaveUsableVisibility(current)) return true;
-          const auto recovered = chast::AutoDisplayBounds(
+          auto recovered = chast::RecoverDisplayBounds(current);
+          if (!recovered) recovered = chast::AutoDisplayBounds(
               remote_display, remote_desktop, remote_display_count);
           if (!recovered) return false;
           return SetWindowPos(window, nullptr, recovered->left, recovered->top,
@@ -96,11 +105,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                               recovered->bottom - recovered->top,
                               SWP_NOZORDER | SWP_NOACTIVATE) != FALSE;
         });
-    const bool created = placement
-        ? child->CreateAtPhysicalBounds(L"Chast - Display", *placement)
-        : child->Create(L"Chast - Display",
-                        Win32Window::Point(100 + offset, 80 + offset),
-                        Win32Window::Size(1120, 720));
+    const bool created = child->CreateAtPhysicalBounds(L"Chast - Display", *placement);
     if (!created) return false;
     const std::weak_ptr<SessionTabVisibility> weak_visibility = tab_visibility;
     child->SetCloseHook([layout, peer_id, display_index, session_identity,
@@ -164,6 +169,19 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   ::MSG msg{};
   BOOL message_result = 0;
   while ((message_result = ::GetMessage(&msg, nullptr, 0, 0)) > 0) {
+    if (session_tabs && session_tabs->HandleKeyboardNavigation(msg)) continue;
+    // Test-only evidence of keys that actually reach the normal dispatch path.
+    // Never log characters: limit this to the three navigation virtual keys.
+    if ((msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN ||
+         msg.message == WM_KEYUP || msg.message == WM_SYSKEYUP) &&
+        (msg.wParam == VK_TAB || msg.wParam == VK_CONTROL ||
+         msg.wParam == VK_SHIFT)) {
+      const bool repeat = (msg.message == WM_KEYDOWN ||
+                           msg.message == WM_SYSKEYDOWN) &&
+                          (msg.lParam & (static_cast<LPARAM>(1) << 30)) != 0;
+      TraceRunnerLifecycle("navigation-key-dispatched", msg.hwnd, msg.message,
+                           msg.wParam | (repeat ? 0x10000 : 0));
+    }
     ::TranslateMessage(&msg);
     ::DispatchMessage(&msg);
     // The first engine owns the process-wide Dart VM. Tearing it down while

@@ -85,6 +85,28 @@ int main() {
                      "clearing active session hides every display window");
 
   visibility.SetActive(&session_b);
+  // Visibility synchronization also runs when activation returns to the
+  // owner. It must not restore an already visible minimized/maximized child.
+  for (const int command : {SW_SHOWMAXIMIZED, SW_MINIMIZE}) {
+    ShowWindow(second_display, SW_RESTORE);
+    ShowWindow(second_display, command);
+    const bool minimized = command == SW_MINIMIZE;
+    RECT before{};
+    GetWindowRect(second_display, &before);
+    for (int action = 0; action < 3; ++action) {
+      if (action == 1) visibility.SetActive(nullptr);
+      if (action == 2) visibility.Register(&session_b, second_display);
+      else visibility.SetActive(&session_b);
+      RECT after{};
+      GetWindowRect(second_display, &after);
+      failures += !check((minimized ? IsIconic(second_display)
+                                   : IsZoomed(second_display)) &&
+                             EqualRect(&before, &after),
+                         minimized ? "visibility sync preserves minimized placement"
+                                   : "visibility sync preserves maximized placement");
+    }
+  }
+  ShowWindow(second_display, SW_RESTORE);
   DestroyWindow(first_display);
   visibility.SetActive(&session_b);
   failures += !check(!visibility.OwnsActiveWindow(first_display) &&

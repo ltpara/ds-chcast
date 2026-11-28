@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <charconv>
 #include <fstream>
+#include <tuple>
 #include <vector>
 
 namespace chast {
@@ -17,8 +18,8 @@ struct Entry {
 };
 
 struct LocalLayout {
-    std::vector<RECT> monitors;
-    std::optional<RECT> primary;
+    std::vector<LocalDisplayArea> areas;
+    std::vector<RECT> work_areas;
 };
 
 BOOL CALLBACK collect_local_monitor(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
@@ -26,8 +27,9 @@ BOOL CALLBACK collect_local_monitor(HMONITOR monitor, HDC, LPRECT, LPARAM data) 
     MONITORINFO info{};
     info.cbSize = sizeof(info);
     if (!GetMonitorInfoW(monitor, &info)) return TRUE;
-    layout->monitors.push_back(info.rcMonitor);
-    if (info.dwFlags & MONITORINFOF_PRIMARY) layout->primary = info.rcMonitor;
+    layout->areas.push_back({info.rcMonitor, info.rcWork,
+                            (info.dwFlags & MONITORINFOF_PRIMARY) != 0});
+    layout->work_areas.push_back(info.rcWork);
     return TRUE;
 }
 
@@ -131,6 +133,84 @@ void write_entries(const std::filesystem::path& file,
 
 }  // namespace
 
+std::optional<RECT> FitDisplayBoundsToWorkAreas(
+    const RECT& preferred, const std::vector<RECT>& work_areas) {
+    const long long width = static_cast<long long>(preferred.right) - preferred.left;
+    const long long height = static_cast<long long>(preferred.bottom) - preferred.top;
+    if (width <= 0 || height <= 0) return std::nullopt;
+    if (HasUsableDisplayIntersection(preferred, work_areas)) return preferred;
+
+    std::optional<RECT> best;
+    long double best_overlap = -1, best_distance = 0;
+    for (const RECT& work : work_areas) {
+        const long long work_width = static_cast<long long>(work.right) - work.left;
+        const long long work_height = static_cast<long long>(work.bottom) - work.top;
+        if (work_width < kMinDisplayWindowWidth || work_height < kMinDisplayWindowHeight) continue;
+        const long long fitted_width = std::clamp(width, static_cast<long long>(kMinDisplayWindowWidth), work_width);
+        const long long fitted_height = std::clamp(height, static_cast<long long>(kMinDisplayWindowHeight), work_height);
+        const long long left = std::clamp(static_cast<long long>(preferred.left),
+                                         static_cast<long long>(work.left), work.right - fitted_width);
+        const long long top = std::clamp(static_cast<long long>(preferred.top),
+                                        static_cast<long long>(work.top), work.bottom - fitted_height);
+        const RECT candidate{static_cast<LONG>(left), static_cast<LONG>(top),
+                             static_cast<LONG>(left + fitted_width), static_cast<LONG>(top + fitted_height)};
+        const long long overlap_width = std::max(0LL,
+            static_cast<long long>(std::min(preferred.right, work.right)) - std::max(preferred.left, work.left));
+        const long long overlap_height = std::max(0LL,
+            static_cast<long long>(std::min(preferred.bottom, work.bottom)) - std::max(preferred.top, work.top));
+        const long double overlap = static_cast<long double>(overlap_width) * overlap_height;
+        const long double dx = static_cast<long double>(left) - preferred.left;
+        const long double dy = static_cast<long double>(top) - preferred.top;
+        const long double distance = dx * dx + dy * dy;
+        // Prefer the screen containing most of the old window, then the least
+        // movement. Coordinate ordering makes exact ties independent of the
+        // monitor enumeration order.
+        if (!best || overlap > best_overlap ||
+            (overlap == best_overlap && (distance < best_distance ||
+             (distance == best_distance &&
+              std::tie(candidate.left, candidate.top, candidate.right, candidate.bottom) <
+              std::tie(best->left, best->top, best->right, best->bottom))))) {
+            best = candidate;
+            best_overlap = overlap;
+            best_distance = distance;
+        }
+    }
+    return best;
+}
+
+std::optional<RECT> AutoDisplayBoundsForLayout(
+    const RECT& remote_display, const RECT& remote_desktop,
+    uint32_t remote_display_count, const std::vector<LocalDisplayArea>& layout) {
+    std::optional<RECT> desktop;
+    std::optional<RECT> primary;
+    std::vector<RECT> works;
+    for (const auto& area : layout) {
+        if (area.monitor.right <= area.monitor.left || area.monitor.bottom <= area.monitor.top ||
+            area.work.left < area.monitor.left || area.work.top < area.monitor.top ||
+            area.work.right > area.monitor.right || area.work.bottom > area.monitor.bottom ||
+            static_cast<long long>(area.work.right) - area.work.left < kMinDisplayWindowWidth ||
+            static_cast<long long>(area.work.bottom) - area.work.top < kMinDisplayWindowHeight) continue;
+        if (!desktop) desktop = area.monitor;
+        desktop->left = std::min(desktop->left, area.monitor.left);
+        desktop->top = std::min(desktop->top, area.monitor.top);
+        desktop->right = std::max(desktop->right, area.monitor.right);
+        desktop->bottom = std::max(desktop->bottom, area.monitor.bottom);
+        if (area.primary) primary = area.work;
+        works.push_back(area.work);
+    }
+    if (!desktop) return std::nullopt;
+    if (remote_display_count <= 1 && primary) desktop = *primary;
+    const auto mapped = MapRemoteDisplayBounds(remote_display, remote_desktop, *desktop);
+    return mapped ? FitDisplayBoundsToWorkAreas(*mapped, works) : std::nullopt;
+}
+
+std::optional<RECT> RecoverDisplayBounds(const RECT& preferred) {
+    LocalLayout layout;
+    if (!EnumDisplayMonitors(nullptr, nullptr, collect_local_monitor,
+                             reinterpret_cast<LPARAM>(&layout))) return std::nullopt;
+    return FitDisplayBoundsToWorkAreas(preferred, layout.work_areas);
+}
+
 std::filesystem::path DisplayLayoutPath() {
     PWSTR raw = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, KF_FLAG_CREATE,
@@ -148,23 +228,12 @@ std::optional<RECT> AutoDisplayBounds(const RECT& remote_display,
     LocalLayout layout;
     if (!EnumDisplayMonitors(nullptr, nullptr, collect_local_monitor,
                              reinterpret_cast<LPARAM>(&layout)) ||
-        layout.monitors.empty()) {
+        layout.areas.empty()) {
         return std::nullopt;
     }
 
-    RECT local_desktop = layout.monitors.front();
-    for (const RECT& monitor : layout.monitors) {
-        local_desktop.left = std::min(local_desktop.left, monitor.left);
-        local_desktop.top = std::min(local_desktop.top, monitor.top);
-        local_desktop.right = std::max(local_desktop.right, monitor.right);
-        local_desktop.bottom = std::max(local_desktop.bottom, monitor.bottom);
-    }
-    if (remote_display_count <= 1 && layout.primary) {
-        local_desktop = *layout.primary;
-    }
-
     const auto mapped =
-        MapRemoteDisplayBounds(remote_display, remote_desktop, local_desktop);
+        AutoDisplayBoundsForLayout(remote_display, remote_desktop, remote_display_count, layout.areas);
     if (!mapped || !valid_bounds(*mapped)) return std::nullopt;
     return mapped;
 }
@@ -175,7 +244,7 @@ bool DisplayBoundsHaveUsableVisibility(const RECT& bounds) {
                              reinterpret_cast<LPARAM>(&layout))) {
         return false;
     }
-    return HasUsableDisplayIntersection(bounds, layout.monitors);
+    return HasUsableDisplayIntersection(bounds, layout.work_areas);
 }
 
 std::optional<RECT> LoadDisplayBounds(const std::filesystem::path& file,
@@ -188,8 +257,7 @@ std::optional<RECT> LoadDisplayBounds(const std::filesystem::path& file,
             found = entry.bounds;
         }
     }
-    if (found && !DisplayBoundsVisible(*found)) return std::nullopt;
-    return found;
+    return found ? RecoverDisplayBounds(*found) : std::nullopt;
 }
 
 void SaveDisplayBounds(const std::filesystem::path& file,

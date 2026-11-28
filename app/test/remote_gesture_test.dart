@@ -18,19 +18,23 @@ void main() {
     int trackpadSpeedPercent = 100,
     ViewFit fit = ViewFit.adaptive,
     ViewScrollStyle scrollStyle = ViewScrollStyle.scrollbar,
+    int textureId = 1,
+    int sourceWidth = 1600,
+    bool drawEnabled = false,
   }) => MaterialApp(
     home: Center(
       child: SizedBox(
         width: 400,
         height: 300,
         child: RemoteView(
-          textureId: 1,
+          textureId: textureId,
           videoWidth: 800,
           videoHeight: 600,
-          sourceWidth: 1600,
+          sourceWidth: sourceWidth,
           sourceHeight: 1200,
           fit: fit,
           captureInput: enabled,
+          drawEnabled: drawEnabled,
           trackpadSpeedPercent: trackpadSpeedPercent,
           scrollStyle: scrollStyle,
           onGesture: (p, z, x, y) => gestures.add((p, z, x, y)),
@@ -111,6 +115,44 @@ void main() {
     },
   );
 
+  testWidgets('inactive hover cannot restart edge scrolling', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    addTearDown(
+      () => tester.binding.handleAppLifecycleStateChanged(
+        AppLifecycleState.resumed,
+      ),
+    );
+    await tester.pumpWidget(
+      view(fit: ViewFit.original, scrollStyle: ViewScrollStyle.edge),
+    );
+    final rect = tester.getRect(find.byType(RemoteView));
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.moveTo(Offset(rect.right - 15, rect.center.dy));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 20));
+    expect(tester.getTopLeft(find.byType(Texture)).dx, lessThan(rect.left));
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump();
+    final paused = tester.getTopLeft(find.byType(Texture));
+    await mouse.moveTo(Offset(rect.right - 10, rect.center.dy));
+    for (var i = 0; i < 3; ++i) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(tester.getTopLeft(find.byType(Texture)), paused);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    for (var i = 0; i < 3; ++i) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(tester.getTopLeft(find.byType(Texture)), paused);
+    await mouse.moveTo(Offset(rect.right - 5, rect.center.dy));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 20));
+    expect(tester.getTopLeft(find.byType(Texture)).dx, lessThan(paused.dx));
+    await mouse.removePointer();
+  });
+
   testWidgets('trackpad speed scales pan but leaves pinch zoom unchanged', (
     tester,
   ) async {
@@ -179,6 +221,103 @@ void main() {
     await trackpad.panZoomEnd();
     expect(gestures, isEmpty);
   });
+
+  testWidgets('window inactivity cancels the current trackpad gesture', (
+    tester,
+  ) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    addTearDown(
+      () => tester.binding.handleAppLifecycleStateChanged(
+        AppLifecycleState.resumed,
+      ),
+    );
+    await tester.pumpWidget(view());
+    final anchor = tester.getCenter(find.byType(Texture));
+    final trackpad = await tester.createGesture(
+      kind: PointerDeviceKind.trackpad,
+    );
+    await trackpad.panZoomStart(anchor);
+    await trackpad.panZoomUpdate(anchor, pan: const Offset(0, 53));
+    expect(gestures, hasLength(1));
+    gestures.clear();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump();
+    await trackpad.panZoomUpdate(anchor, pan: const Offset(0, 106));
+    expect(
+      gestures,
+      isEmpty,
+      reason: 'inactive window must not continue its old gesture',
+    );
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await trackpad.panZoomUpdate(anchor, pan: const Offset(0, 159));
+    await trackpad.panZoomEnd();
+    expect(
+      gestures,
+      isEmpty,
+      reason: 'returning does not revive a cancelled gesture',
+    );
+    await trackpad.panZoomStart(anchor);
+    await trackpad.panZoomUpdate(anchor, pan: const Offset(0, 53));
+    await trackpad.panZoomEnd();
+    expect(gestures.single, (const Offset(800, 600), false, 0, 120));
+  });
+
+  testWidgets(
+    'a trackpad gesture starting while inactive stays rejected on return',
+    (tester) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      addTearDown(
+        () => tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        ),
+      );
+      await tester.pumpWidget(view());
+      final anchor = tester.getCenter(find.byType(Texture));
+      final trackpad = await tester.createGesture(
+        kind: PointerDeviceKind.trackpad,
+      );
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      await trackpad.panZoomStart(anchor);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      await trackpad.panZoomUpdate(anchor, scale: 1.2);
+      await trackpad.panZoomEnd();
+      expect(gestures, isEmpty);
+    },
+  );
+
+  for (final boundary in ['texture', 'source dimensions', 'annotation']) {
+    testWidgets('$boundary change cancels the old trackpad gesture', (
+      tester,
+    ) async {
+      await tester.pumpWidget(view());
+      final anchor = tester.getCenter(find.byType(Texture));
+      final trackpad = await tester.createGesture(
+        kind: PointerDeviceKind.trackpad,
+      );
+      await trackpad.panZoomStart(anchor);
+      await trackpad.panZoomUpdate(anchor, scale: 1.04);
+      expect(gestures, isEmpty);
+      await tester.pumpWidget(
+        view(
+          textureId: boundary == 'texture' ? 2 : 1,
+          sourceWidth: boundary == 'source dimensions' ? 1920 : 1600,
+          drawEnabled: boundary == 'annotation',
+        ),
+      );
+      if (boundary == 'annotation') await tester.pumpWidget(view());
+      await trackpad.panZoomUpdate(anchor, scale: 1.2);
+      await trackpad.panZoomEnd();
+      expect(gestures, isEmpty);
+      await trackpad.panZoomStart(anchor);
+      await trackpad.panZoomUpdate(anchor, pan: const Offset(0, 53));
+      await trackpad.panZoomEnd();
+      expect(gestures.single.$2, isFalse);
+      expect(gestures.single.$4, 120);
+    });
+  }
 
   test('gesture bridge preserves the physical modifier bitmap', () async {
     const channel = MethodChannel('chast/viewer');

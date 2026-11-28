@@ -76,6 +76,9 @@ add_library(chast.dxgi STATIC
     src/win/com.cc
     src/capture/display.cc
     src/capture/display_mode.cc
+    src/win/display_mode_guard.cc
+    src/win/display_change_lease.cc
+    src/win/display_topology_store.cc
     src/capture/rotation.cc
     src/capture/shader.cc
     src/capture/hdr_pass.cc
@@ -333,6 +336,12 @@ add_library(chast.host STATIC
     src/win/annotation_overlay.cc
     src/win/annotation_paint.cc
     src/win/display_privacy.cc
+    src/win/persistent_display_mode.cc
+    src/win/display_installer.cc
+    src/win/display_driver_effect.cc
+    src/win/display_driver_store.cc
+    src/win/display_growth.cc
+    src/win/virtual_display_probe.cc
     src/win/privacy.cc
     src/win/power_request.cc
     src/win/sas.cc
@@ -395,6 +404,7 @@ target_link_libraries(chast.host.tray PUBLIC chast.host shell32 advapi32 wtsapi3
 # Notification-area host application. It is product code, so it is built even
 # when the test tools are switched off.
 add_executable(chast-host WIN32 host/main.cc host/connections.cc host/service_manager.cc)
+target_include_directories(chast-host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(chast-host PRIVATE chast.host.tray comctl32 comdlg32)
 
 # Crash-safe physical-display restoration helper. It receives only inherited
@@ -403,6 +413,7 @@ add_executable(chast-display-guard host/display_guard_main.cc)
 target_include_directories(chast-display-guard PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                            ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(chast-display-guard PRIVATE chast.host)
+add_dependencies(chast-host chast-display-guard)
 add_custom_command(TARGET chast-display-guard POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             $<TARGET_FILE:chast-display-guard> $<TARGET_FILE_DIR:chast-host>
@@ -438,6 +449,7 @@ endif()
 # to replace one file.
 add_executable(chast-service host/service_main.cc host/worker.cc)
 target_link_libraries(chast-service PRIVATE chast.host.tray)
+add_dependencies(chast-service chast-display-guard)
 add_custom_command(TARGET chast-service POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             $<TARGET_FILE:msquic> $<TARGET_FILE_DIR:chast-service>
@@ -594,8 +606,9 @@ if(CHAST_BUILD_TESTS)
     target_link_libraries(chast-recording-upload-queue-test PRIVATE chast.host)
     add_executable(chast-machine-state-security-test tests/machine_state_security_test.cc)
     target_include_directories(chast-machine-state-security-test PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/host)
-    target_link_libraries(chast-machine-state-security-test PRIVATE chast.host)
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/host
+        ${CMAKE_CURRENT_SOURCE_DIR}/host)
+    target_link_libraries(chast-machine-state-security-test PRIVATE chast.host.tray)
     add_executable(chast-host-client-strategy-test tests/host_client_strategy_test.cc)
     target_link_libraries(chast-host-client-strategy-test PRIVATE chast.host)
     # Live connection control plane: runtime and connection id generation, the
@@ -622,6 +635,12 @@ if(CHAST_BUILD_TESTS)
             ${CMAKE_CURRENT_SOURCE_DIR}/app/windows/viewer)
         target_compile_features(chast-window-focus-test PRIVATE cxx_std_17)
         target_link_libraries(chast-window-focus-test PRIVATE user32)
+
+        add_executable(chast-window-fullscreen-test tests/window_fullscreen_test.cc)
+        target_include_directories(chast-window-fullscreen-test PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/app/windows/runner)
+        target_compile_features(chast-window-fullscreen-test PRIVATE cxx_std_17)
+        target_link_libraries(chast-window-fullscreen-test PRIVATE user32)
 
         add_executable(chast-session-tab-visibility-test
             tests/session_tab_visibility_test.cc
@@ -686,6 +705,22 @@ if(CHAST_BUILD_TESTS)
     target_link_libraries(chast-desktop-stream-test PRIVATE chast.host)
     add_executable(chast-recording-disk-test tests/recording_disk_test.cc)
     target_link_libraries(chast-recording-disk-test PRIVATE chast.host)
+    # Shipping mode logic with an in-memory OS boundary; never changes displays.
+    add_executable(chast-display-mode-test tests/display_mode_test.cc)
+    target_include_directories(chast-display-mode-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_executable(chast-display-mode-guard-test tests/display_mode_guard_test.cc)
+    target_include_directories(chast-display-mode-guard-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(chast-display-mode-guard-test PRIVATE chast.dxgi)
+    add_executable(chast-persistent-display-mode-test tests/persistent_display_mode_test.cc)
+    target_include_directories(chast-persistent-display-mode-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(chast-persistent-display-mode-test PRIVATE chast.host)
+    add_executable(chast-display-installer-test tests/display_installer_test.cc)
+    target_include_directories(chast-display-installer-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(chast-display-installer-test PRIVATE chast.host)
+    add_executable(chast-virtual-display-probe-test tests/virtual_display_probe_test.cc)
+    target_include_directories(chast-virtual-display-probe-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(chast-virtual-display-probe-test PRIVATE chast.host)
+
     add_executable(chast-display-subscription-test tests/display_subscription_test.cc)
     target_link_libraries(chast-display-subscription-test PRIVATE chast.net chast.access)
     add_executable(chast-display-video-test tests/display_video_receiver_test.cc
@@ -726,6 +761,10 @@ if(CHAST_BUILD_TESTS)
     # itself when the process cannot own a private window station.
     add_executable(chast-clipboard-listener-test tests/clipboard_listener_test.cc)
     target_link_libraries(chast-clipboard-listener-test PRIVATE chast.clipboard)
+    # Real rich writer with a fake clipboard owner and failed allocations;
+    # never reads or replaces the interactive user's clipboard.
+    add_executable(chast-clipboard-write-test tests/clipboard_write_test.cc)
+    target_link_libraries(chast-clipboard-write-test PRIVATE chast.net)
     add_executable(chast-clipboard-listener-startup-test tests/clipboard_listener_startup_test.cc)
     target_include_directories(chast-clipboard-listener-startup-test PRIVATE include)
     target_link_libraries(chast-clipboard-listener-startup-test PRIVATE user32)
@@ -780,6 +819,7 @@ if(CHAST_BUILD_TESTS)
     # Virtual display detection, classification and mode choice. The live
     # probe is read-only and runs without a driver.
     add_executable(chast-virtual-display-test tests/virtual_display_test.cc)
+    target_include_directories(chast-virtual-display-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(chast-virtual-display-test PRIVATE chast.host)
 
     # Display-privacy lifecycle boundaries and synthetic CCD topology, plus
@@ -787,6 +827,15 @@ if(CHAST_BUILD_TESTS)
     add_executable(chast-display-privacy-test tests/display_privacy_test.cc)
     target_include_directories(chast-display-privacy-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(chast-display-privacy-test PRIVATE chast.host)
+
+    # Shipping CCD restore logic against memory-only Win32 calls.
+    add_executable(chast-display-topology-recovery-test tests/display_topology_recovery_test.cc)
+    target_include_directories(chast-display-topology-recovery-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(chast-display-topology-recovery-test PRIVATE chast.host)
+
+    add_executable(chast-display-topology-store-test tests/display_topology_store_test.cc)
+    target_include_directories(chast-display-topology-store-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(chast-display-topology-store-test PRIVATE chast.host)
 
     # Remote monitor geometry and visibility recovery are tested without
     # changing the machine's display configuration.
@@ -823,6 +872,7 @@ if(CHAST_BUILD_TESTS)
 
     # AAC encode/decode round trip: no device, no network.
     add_executable(chast-audio-codec-test tests/audio_codec_test.cc)
+    target_include_directories(chast-audio-codec-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_executable(chast-audio-forwarder-test tests/audio_forwarder_test.cc)
     target_include_directories(chast-audio-forwarder-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(chast-audio-forwarder-test PRIVATE chast.audio)
@@ -832,6 +882,9 @@ if(CHAST_BUILD_TESTS)
     # signals: no device, no network, deterministic.
     add_executable(chast-audio-dsp-test tests/audio_dsp_test.cc)
     target_link_libraries(chast-audio-dsp-test PRIVATE chast.audio)
+    add_executable(chast-audio-capture-timing-test tests/audio_capture_timing_test.cc)
+    target_include_directories(chast-audio-capture-timing-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(chast-audio-capture-timing-test PRIVATE chast.audio)
 
     # Adaptive playout lead for arrival-anchored audio: windowed slack,
     # hysteresis, the raise ceiling and the give-back. No device.
@@ -911,6 +964,8 @@ if(CHAST_BUILD_TESTS)
         # The probe uses a private desktop without switching the input desktop,
         # so it tests focus ownership without activating a window for the user.
         add_test(NAME window_focus COMMAND chast-window-focus-test)
+        add_test(NAME window_fullscreen COMMAND chast-window-fullscreen-test)
+        set_tests_properties(window_fullscreen PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE)
         set_tests_properties(window_focus PROPERTIES SKIP_RETURN_CODE 77)
         add_test(NAME session_tab_visibility
             COMMAND chast-session-tab-visibility-test)
@@ -949,14 +1004,40 @@ if(CHAST_BUILD_TESTS)
     add_test(NAME host_parity COMMAND chast-host-parity-test)
     add_test(NAME portable_helper_authorization
         COMMAND chast-host-parity-test --portable-helper-authorization)
+    add_test(NAME portable_helper_elevation
+        COMMAND chast-host-parity-test --elevation)
+    add_test(NAME portable_helper_manager_lifecycle
+        COMMAND chast-host-parity-test --portable-helper-manager-lifecycle)
+    set_tests_properties(portable_helper_elevation PROPERTIES TIMEOUT 180)
     add_test(NAME desktop_stream COMMAND chast-desktop-stream-test)
     add_test(NAME shared_capturer COMMAND chast-shared-capturer-test)
     set_tests_properties(shared_capturer PROPERTIES TIMEOUT 60)
     add_test(NAME recording_disk COMMAND chast-recording-disk-test)
     set_tests_properties(recording_disk PROPERTIES TIMEOUT 30)
+    add_test(NAME host_display_mode_recovery COMMAND chast-host-parity-test --display-modes)
+    add_test(NAME host_display_topology_recovery COMMAND chast-host-parity-test --topology-recovery)
+    set_tests_properties(host_display_topology_recovery PROPERTIES TIMEOUT 90)
+    set_tests_properties(host_display_mode_recovery PROPERTIES TIMEOUT 60)
+    add_test(NAME display_mode COMMAND chast-display-mode-test)
+    set_tests_properties(display_mode PROPERTIES TIMEOUT 10)
+    add_test(NAME display_mode_guard COMMAND chast-display-mode-guard-test)
+    set_tests_properties(display_mode_guard PROPERTIES TIMEOUT 60)
+    add_test(NAME persistent_display_mode COMMAND chast-persistent-display-mode-test)
+    set_tests_properties(persistent_display_mode PROPERTIES TIMEOUT 120)
+    add_test(NAME display_installer COMMAND chast-display-installer-test)
+    set_tests_properties(display_installer PROPERTIES TIMEOUT 120)
+    add_test(NAME virtual_display_probe COMMAND chast-virtual-display-probe-test)
+    set_tests_properties(virtual_display_probe PROPERTIES TIMEOUT 15)
     add_test(NAME display_subscriptions COMMAND chast-display-subscription-test)
     add_test(NAME display_video COMMAND chast-display-video-test)
     add_test(NAME viewer_display_streams COMMAND chast-display-video-test --engine)
+    add_test(NAME viewer_display_switch_replies COMMAND chast-display-video-test --switch-replies)
+    set_tests_properties(viewer_display_switch_replies PROPERTIES TIMEOUT 30)
+    foreach(control_kind IN ITEMS list mode follow topology recovery)
+        add_test(NAME viewer_display_${control_kind}_replies
+            COMMAND chast-display-video-test --control-replies ${control_kind})
+        set_tests_properties(viewer_display_${control_kind}_replies PROPERTIES TIMEOUT 30)
+    endforeach()
     set_tests_properties(viewer_display_streams PROPERTIES TIMEOUT 60)
     set_tests_properties(display_video PROPERTIES TIMEOUT 30)
     set_tests_properties(display_subscriptions PROPERTIES TIMEOUT 30)
@@ -971,6 +1052,10 @@ if(CHAST_BUILD_TESTS)
     set_tests_properties(clipboard_async PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     add_test(NAME clipboard_listener COMMAND chast-clipboard-listener-test)
     set_tests_properties(clipboard_listener PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+    add_test(NAME clipboard_write COMMAND chast-clipboard-write-test)
+    add_test(NAME clipboard_write_registration
+        COMMAND chast-clipboard-write-test --registration-failure)
+    set_tests_properties(clipboard_write clipboard_write_registration PROPERTIES TIMEOUT 10)
     add_test(NAME clipboard_listener_startup COMMAND chast-clipboard-listener-startup-test)
     set_tests_properties(clipboard_listener_startup PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
     add_test(NAME clipboard_oledata COMMAND chast-clipboard-oledata-test)
@@ -991,6 +1076,13 @@ if(CHAST_BUILD_TESTS)
     set_tests_properties(machine_state_security_untrusted_owner PROPERTIES
         TIMEOUT 60 SKIP_RETURN_CODE 77)
     add_test(NAME display_privacy COMMAND chast-display-privacy-test)
+    add_test(NAME display_topology_recovery COMMAND chast-display-topology-recovery-test)
+    set_tests_properties(display_topology_recovery PROPERTIES TIMEOUT 90)
+    add_test(NAME display_topology_store COMMAND chast-display-topology-store-test)
+    set_tests_properties(display_topology_store PROPERTIES TIMEOUT 30)
+    # These tests reserve the real coordination names, but never change OS displays.
+    set_tests_properties(display_privacy virtual_display virtual_display_probe display_mode_guard display_topology_recovery persistent_display_mode display_installer
+        PROPERTIES RESOURCE_LOCK display_change_lease)
     add_test(NAME display_layout COMMAND chast-display-layout-test)
     add_test(NAME host_security COMMAND chast-host-security-test)
     add_test(NAME access_ticket COMMAND chast-access-ticket-test)
@@ -1002,6 +1094,7 @@ if(CHAST_BUILD_TESTS)
     add_test(NAME audio COMMAND chast-audio-codec-test)
     add_test(NAME audio_forwarder COMMAND chast-audio-forwarder-test)
     add_test(NAME audio_dsp COMMAND chast-audio-dsp-test)
+    add_test(NAME audio_capture_timing COMMAND chast-audio-capture-timing-test)
     add_test(NAME audio_playout COMMAND chast-audio-playout-test)
     add_test(NAME shared_loopback COMMAND chast-shared-loopback-test)
     set_tests_properties(shared_loopback PROPERTIES TIMEOUT 10)
@@ -1103,6 +1196,17 @@ if(CHAST_BUILD_TESTS)
     add_test(NAME viewer_session_isolation
         COMMAND chast-viewer-probe --viewer-session-isolation)
     set_tests_properties(viewer_session_isolation PROPERTIES TIMEOUT 120)
+    # Memory-only audio factories exercise slow initialization and cancellation.
+    add_test(NAME viewer_media_lifecycle COMMAND chast-viewer-probe --media-lifecycle)
+    set_tests_properties(viewer_media_lifecycle PROPERTIES TIMEOUT 120)
+    add_test(NAME viewer_media_device_updates COMMAND chast-viewer-probe --media-device-updates)
+    set_tests_properties(viewer_media_device_updates PROPERTIES TIMEOUT 90)
+    add_test(NAME viewer_audio_output_recovery COMMAND chast-viewer-probe --audio-output-recovery)
+    set_tests_properties(viewer_audio_output_recovery PROPERTIES TIMEOUT 90)
+    add_test(NAME viewer_voice_output COMMAND chast-viewer-probe --voice-output)
+    set_tests_properties(viewer_voice_output PROPERTIES TIMEOUT 120)
+    add_test(NAME viewer_playback_reference COMMAND chast-viewer-probe --playback-reference)
+    set_tests_properties(viewer_playback_reference PROPERTIES TIMEOUT 120)
     add_test(NAME viewer_recording_revocation
         COMMAND chast-viewer-probe --viewer-recording-revocation)
     set_tests_properties(viewer_recording_revocation PROPERTIES TIMEOUT 120)
@@ -1252,16 +1356,33 @@ if(CHAST_BUILD_TESTS)
         service_install
         service_uninstall
         portable_helper_authorization
+        portable_helper_elevation
+        portable_helper_manager_lifecycle
         portable_helper_lifecycle
         host_parity
         desktop_stream
         recording_disk
+        host_display_mode_recovery
+        host_display_topology_recovery
+        display_mode
+        display_mode_guard
+        persistent_display_mode
+        display_installer
+        virtual_display_probe
         display_subscriptions
         display_video
         viewer_display_streams
+        viewer_display_switch_replies
+        viewer_display_list_replies
+        viewer_display_mode_replies
+        viewer_display_follow_replies
+        viewer_display_topology_replies
+        viewer_display_recovery_replies
         video_qos
         host_voice
         clipboard_listener
+        clipboard_write
+        clipboard_write_registration
         clipboard_listener_startup
         clipboard_oledata
         lock_after_session
@@ -1269,6 +1390,8 @@ if(CHAST_BUILD_TESTS)
         machine_state_security
         machine_state_security_untrusted_owner
         display_privacy
+        display_topology_recovery
+        display_topology_store
         display_layout
         host_security
         access_ticket
@@ -1294,9 +1417,9 @@ if(CHAST_BUILD_TESTS)
     )
     list(LENGTH CHAST_REVIEWED_NONDESTRUCTIVE_TESTS
          CHAST_REVIEWED_NONDESTRUCTIVE_TEST_COUNT)
-    if(NOT CHAST_REVIEWED_NONDESTRUCTIVE_TEST_COUNT EQUAL 70)
+    if(NOT CHAST_REVIEWED_NONDESTRUCTIVE_TEST_COUNT EQUAL 89)
         message(FATAL_ERROR
-            "The reviewed non-destructive CTest allowlist must contain 70 tests")
+            "The reviewed non-destructive CTest allowlist must contain 89 tests")
     endif()
     foreach(test_name IN LISTS CHAST_REVIEWED_NONDESTRUCTIVE_TESTS)
         if(NOT test_name IN_LIST CHAST_TESTS)

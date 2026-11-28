@@ -187,6 +187,12 @@ void draw_tab_item(const DRAWITEMSTRUCT& item, HWND tabs) {
     FillRect(item.hDC, &indicator, accent);
     DeleteObject(accent);
   }
+  if (GetFocus() == tabs &&
+      TabCtrl_GetCurFocus(tabs) == static_cast<int>(item.itemID)) {
+    RECT focus = pill;
+    InflateRect(&focus, -scale_for_window(tabs, 4), -scale_for_window(tabs, 4));
+    DrawFocusRect(item.hDC, &focus);
+  }
 }
 
 void draw_tab_control(HWND tabs, HDC dc) {
@@ -379,6 +385,8 @@ void draw_header_button(const DRAWITEMSTRUCT& item) {
 
 LRESULT CALLBACK header_control_subclass_proc(HWND window, UINT message,
     WPARAM wparam, LPARAM lparam, UINT_PTR subclass_id, DWORD_PTR ref_data) {
+  if (message == WM_SETFOCUS || message == WM_KILLFOCUS)
+    InvalidateRect(window, nullptr, FALSE);
   if (subclass_id == kTabControlSubclassId && message == WM_PAINT) {
     PAINTSTRUCT paint{};
     HDC dc = BeginPaint(window, &paint);
@@ -598,6 +606,9 @@ bool SessionTabHostWindow::CreateSession(
   auto child = std::make_unique<FlutterWindow>(
       project, std::move(open_session), std::move(open_display),
       std::shared_ptr<chast_viewer::SharedViewerSession>{}, std::nullopt, true);
+  child->SetSessionHeaderFocusHook([this](HWND session, bool reverse) {
+    return FocusHeaderFromSession(session, reverse);
+  });
   const RECT client = GetClientArea();
   const int bar_height = scale_for_window(GetHandle(), kTabBarHeight);
   const RECT content{0, bar_height, client.right, client.bottom};
@@ -648,6 +659,149 @@ void SessionTabHostWindow::PruneClosed() {
                         entries_.size(), model_.selected().value_or(0));
     PostMessageW(GetHandle(), WM_CLOSE, 0, 0);
   }
+}
+
+bool SessionTabHostWindow::SelectRelative(bool reverse) {
+  const HWND focused = GetFocus();
+  const bool focus_content = focused != tabs_ && focused != new_button_;
+  if (entries_.size() < 2 || !model_.SelectRelative(reverse)) return false;
+  const auto selected = model_.selected();
+  if (!selected) return false;
+  const auto entry = std::find_if(entries_.begin(), entries_.end(),
+      [selected](const Entry& candidate) { return candidate.id == *selected; });
+  if (entry == entries_.end()) return false;
+  const int index = static_cast<int>(entry - entries_.begin());
+  TabCtrl_SetCurSel(tabs_, index);
+  // Keep a header-origin shortcut on the header for its releases and the next
+  // navigation gesture, just as arrow-key selection retains tab-strip focus.
+  SyncVisibility(focus_content);
+  return true;
+}
+
+bool SessionTabHostWindow::HandleKeyboardNavigation(const MSG& message) {
+  return HandleTabShortcut(message) || HandleHeaderNavigation(message);
+}
+
+bool SessionTabHostWindow::HandleTabShortcut(const MSG& message) {
+  constexpr uint8_t kTabUp = 1;
+  constexpr uint8_t kControlUp = 2;
+  constexpr uint8_t kShiftUp = 4;
+  if (message.message != WM_KEYDOWN && message.message != WM_SYSKEYDOWN &&
+      message.message != WM_KEYUP && message.message != WM_SYSKEYUP)
+    return false;
+  const HWND host = GetHandle();
+  if (!host || GetForegroundWindow() != host ||
+      GetAncestor(message.hwnd, GA_ROOT) != host) {
+    shortcut_key_ups_ = 0;
+    return false;
+  }
+  if (message.message == WM_KEYUP || message.message == WM_SYSKEYUP) {
+    const uint8_t bit = message.wParam == VK_TAB ? kTabUp :
+                        message.wParam == VK_CONTROL ? kControlUp :
+                        message.wParam == VK_SHIFT ? kShiftUp : 0;
+    if (bit == 0 || (shortcut_key_ups_ & bit) == 0) return false;
+    shortcut_key_ups_ &= static_cast<uint8_t>(~bit);
+    TraceRunnerLifecycle("session-tab-shortcut-keyup-swallowed", message.hwnd,
+                         message.message, bit);
+    return true;
+  }
+  if ((message.message != WM_KEYDOWN && message.message != WM_SYSKEYDOWN) ||
+      message.wParam != VK_TAB || (GetKeyState(VK_CONTROL) & 0x8000) == 0)
+    return false;
+  // Only a successful switch owns the rest of that Tab press. An unowned
+  // repeat (single tab, or after deactivation) must follow normal dispatch.
+  if ((message.lParam & (static_cast<LPARAM>(1) << 30)) != 0)
+    return (shortcut_key_ups_ & kTabUp) != 0;
+  // In local-IME mode the hook deliberately lets key-down reach Windows.
+  // Preserve the remote chord and its IME dispatch barrier while content owns
+  // input; the native tab header remains a local navigation surface.
+  if (const auto selected = model_.selected()) {
+    if (Entry* entry = Find(*selected);
+        entry && entry->window->RemoteKeyboardOwnsFocus()) return false;
+  }
+  const bool reverse = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+  if (!SelectRelative(reverse)) return false;
+  shortcut_key_ups_ |= static_cast<uint8_t>(
+      kTabUp | kControlUp | (reverse ? kShiftUp : 0));
+  return true;
+}
+
+bool SessionTabHostWindow::HandleHeaderNavigation(const MSG& message) {
+  constexpr uint8_t kTabUp = 1;
+  constexpr uint8_t kShiftUp = 2;
+  const HWND host = GetHandle();
+  const bool in_foreground = host && GetForegroundWindow() == host;
+  const bool from_host = host && GetAncestor(message.hwnd, GA_ROOT) == host;
+  if (!in_foreground) {
+    header_navigation_key_ups_ = 0;
+    header_content_focus_pending_ = false;
+    return false;
+  }
+  if (message.message == WM_KEYUP || message.message == WM_SYSKEYUP) {
+    const uint8_t bit = message.wParam == VK_TAB ? kTabUp :
+                        message.wParam == VK_SHIFT ? kShiftUp : 0;
+    if (bit == 0 || (header_navigation_key_ups_ & bit) == 0) return false;
+    header_navigation_key_ups_ &= static_cast<uint8_t>(~bit);
+    if (!from_host) {
+      header_content_focus_pending_ = false;
+      return false;
+    }
+    TraceRunnerLifecycle("session-header-keyup-swallowed", message.hwnd,
+                         message.message, bit);
+    if (header_navigation_key_ups_ == 0 && header_content_focus_pending_) {
+      header_content_focus_pending_ = false;
+      const HWND focused = GetFocus();
+      // Keep releases on the local header. Moving into the viewer on key-down
+      // would let its low-level input hook observe an unmatched Tab/Shift up.
+      if (focused == tabs_ || focused == new_button_) {
+        const auto selected = model_.selected();
+        if (selected) {
+          if (Entry* entry = Find(*selected)) {
+            entry->window->FocusContentFromHeader(header_content_focus_reverse_);
+            TraceRunnerLifecycle("session-header-content-focused", GetFocus(),
+                                 message.message);
+          }
+        }
+      }
+    }
+    return true;
+  }
+  if (message.message != WM_KEYDOWN || message.wParam != VK_TAB ||
+      !from_host || (message.hwnd != tabs_ && message.hwnd != new_button_) ||
+      GetFocus() != message.hwnd || (GetKeyState(VK_CONTROL) & 0x8000) != 0 ||
+      (GetKeyState(VK_MENU) & 0x8000) != 0) return false;
+  if ((message.lParam & (static_cast<LPARAM>(1) << 30)) != 0) return true;
+  const bool reverse = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+  header_content_focus_reverse_ = reverse;
+  header_navigation_key_ups_ = static_cast<uint8_t>(
+      kTabUp | (reverse ? kShiftUp : 0));
+  header_content_focus_pending_ = false;
+  HWND target = nullptr;
+  if (message.hwnd == tabs_ && !reverse) target = new_button_;
+  if (message.hwnd == new_button_ && reverse) target = tabs_;
+  if (target) SetFocus(target);
+  else header_content_focus_pending_ = true;
+  TraceRunnerLifecycle("session-header-navigation", message.hwnd,
+                       message.message, target == tabs_ ? kTabsId :
+                           target == new_button_ ? kNewButtonId : 0);
+  return true;
+}
+
+bool SessionTabHostWindow::FocusHeaderFromSession(HWND session, bool reverse) {
+  const auto selected = model_.selected();
+  Entry* entry = selected ? Find(*selected) : nullptr;
+  if (!entry || entry->window->GetHandle() != session ||
+      !IsWindowVisible(session) || GetForegroundWindow() != GetHandle())
+    return false;
+  const HWND focused = GetFocus();
+  if (focused != session && !IsChild(session, focused)) return false;
+  header_navigation_key_ups_ = 0;
+  header_content_focus_pending_ = false;
+  const HWND target = reverse ? new_button_ : tabs_;
+  SetFocus(target);
+  TraceRunnerLifecycle("session-content-header-focused", target, WM_SETFOCUS,
+                       reverse ? 1 : 0);
+  return GetFocus() == target;
 }
 
 bool SessionTabHostWindow::OwnsSession(const void* session) const {
@@ -720,7 +874,7 @@ void SessionTabHostWindow::RebuildTabs() {
   Layout();
 }
 
-void SessionTabHostWindow::SyncVisibility() {
+void SessionTabHostWindow::SyncVisibility(bool focus_content) {
   const auto selected = model_.selected();
   const void* active_session = nullptr;
   for (Entry& entry : entries_) {
@@ -729,11 +883,11 @@ void SessionTabHostWindow::SyncVisibility() {
             [&entry](const SessionTabModel::Tab& tab) {
               return tab.id == entry.id && tab.closing;
             });
-    entry.window->SetTabVisible(active);
+    entry.window->SetTabVisible(active, focus_content);
     if (active) active_session = entry.window->session_identity();
   }
   if (visibility_) visibility_->SetActive(active_session);
-  if (selected) {
+  if (selected && focus_content) {
     if (Entry* entry = Find(*selected)) entry->window->FocusChildContent();
   }
 }
@@ -744,7 +898,9 @@ void SessionTabHostWindow::SelectIndex(int index) {
     RebuildTabs();
     return;
   }
-  SyncVisibility();
+  // Native keyboard/UIA navigation must retain focus in the tab strip so
+  // subsequent arrow keys keep navigating tabs instead of reaching the viewer.
+  SyncVisibility(GetFocus() != tabs_);
 }
 
 void SessionTabHostWindow::CloseTab(SessionTabModel::Id id) {
@@ -811,6 +967,16 @@ SessionTabHostWindow::Entry* SessionTabHostWindow::Find(
 
 LRESULT SessionTabHostWindow::MessageHandler(HWND window, UINT const message,
     WPARAM const wparam, LPARAM const lparam) noexcept {
+  if (message == WM_DPICHANGED) {
+    const LRESULT result = Win32Window::MessageHandler(window, message, wparam, lparam);
+    // Fullscreen can retain identical pixel bounds at a new DPI, so WM_SIZE
+    // alone is not sufficient to update the native header's scaled metrics.
+    Layout();
+    InvalidateRect(window, nullptr, TRUE);
+    if (tabs_) InvalidateRect(tabs_, nullptr, TRUE);
+    if (new_button_) InvalidateRect(new_button_, nullptr, TRUE);
+    return result;
+  }
   if (message == WM_ERASEBKGND) {
     HDC dc = reinterpret_cast<HDC>(wparam);
     RECT client{};
@@ -876,6 +1042,13 @@ LRESULT SessionTabHostWindow::MessageHandler(HWND window, UINT const message,
     }
   } else if (message == WM_ACTIVATE) {
     if (LOWORD(wparam) == WA_INACTIVE) {
+      if (shortcut_key_ups_ != 0) {
+        TraceRunnerLifecycle("session-tab-shortcut-cancelled", window, message,
+                             shortcut_key_ups_);
+        shortcut_key_ups_ = 0;
+      }
+      header_navigation_key_ups_ = 0;
+      header_content_focus_pending_ = false;
       hide_tab_tooltip(tab_tooltip_);
       const HWND next_window = reinterpret_cast<HWND>(lparam);
       if (!visibility_ || !visibility_->OwnsActiveWindow(next_window)) {

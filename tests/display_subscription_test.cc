@@ -61,9 +61,11 @@ void selection() {
 void protocol() {
     std::string error;
     CaptureDisplaysRequest sent{12, {0, 1, 99}, {1}, {0, 2}}, got;
+    sent.topology_revision = 0x1122334455667788ULL;
     auto payload = payload_of(make_capture_displays(sent));
     check(parse_capture_displays(payload, got, &error) && got.request_id == 12 &&
-          got.add == sent.add && got.sub == sent.sub && got.set == sent.set, "capture request preserves every operation and its request ID");
+          got.add == sent.add && got.sub == sent.sub && got.set == sent.set &&
+          got.topology_revision == sent.topology_revision, "capture request preserves operations, request ID and topology revision");
     payload.push_back(1);
     check(!parse_capture_displays(payload, got, &error), "request rejects trailing data");
     payload = payload_of(make_capture_displays(sent));

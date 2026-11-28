@@ -1,10 +1,19 @@
 #include "chast/virtual_display.h"
 #include "chast/machine_state_security.h"
+#include "chast/display_privacy.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "win/display_change_lease.h"
+#include "win/persistent_display_mode.h"
+#include "win/display_installer.h"
+#include "win/display_growth.h"
+#include "win/virtual_display_probe.h"
+#include "host/virtual_display_driver.h"
+#include "win/display_driver_store.h"
+#include "win/display_topology_store.h"
 #include <aclapi.h>
 #include <bcrypt.h>
 #include <cfgmgr32.h>
@@ -68,6 +77,12 @@ bool VirtualDisplayPackageGuard::active() const {
     return impl_ != nullptr && !impl_->handles.empty();
 }
 
+std::vector<uintptr_t> VirtualDisplayPackageGuard::native_handles() const {
+    std::vector<uintptr_t> handles;
+    if (impl_) for (HANDLE value : impl_->handles) handles.push_back(reinterpret_cast<uintptr_t>(value));
+    return handles;
+}
+
 namespace {
 
 std::string to_utf8(const std::wstring& text) {
@@ -85,6 +100,19 @@ std::string to_utf8(const std::wstring& text) {
     return out;
 }
 
+std::string new_install_transaction_id() {
+    unsigned char bytes[16]{};
+    if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return {};
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string value;
+    value.reserve(sizeof(bytes) * 2);
+    for (const auto byte : bytes) {
+        value.push_back(hex[byte >> 4]);
+        value.push_back(hex[byte & 0x0f]);
+    }
+    return value;
+}
+
 std::string lower_ascii(std::string text) {
     std::transform(text.begin(), text.end(), text.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -94,105 +122,8 @@ std::string lower_ascii(std::string text) {
 // Hardware ids and the service name are not localized, unlike the device
 // description, so they are the only fields used to recognize a driver.
 bool has_usbmmidd_marker(const std::string& value) {
-    return lower_ascii(value).find("usbmmidd") != std::string::npos;
-}
-
-bool has_conflict_marker(const std::string& value) {
-    static const char* const markers[] = {
-        "mttvdd",
-        "virtualdisplaydriver",
-        "parsecvdd",
-        "rustdeskidd",
-        "tdidd",
-        "todeskvdd",
-    };
-    const std::string lower = lower_ascii(value);
-    for (const char* marker : markers) {
-        if (lower.find(marker) != std::string::npos) {
-            return true;
-        }
-    }
-    return false;
-}
-
-std::vector<std::string> device_property_strings(HDEVINFO info, SP_DEVINFO_DATA& data,
-                                                 DWORD property) {
-    DWORD type = 0;
-    DWORD bytes = 0;
-    SetupDiGetDeviceRegistryPropertyW(info, &data, property, &type, nullptr, 0, &bytes);
-    if (bytes == 0 || GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
-        return {};
-    }
-    std::vector<wchar_t> buffer(bytes / sizeof(wchar_t) + 2, L'\0');
-    if (!SetupDiGetDeviceRegistryPropertyW(info, &data, property, &type,
-                                           reinterpret_cast<PBYTE>(buffer.data()), bytes,
-                                           nullptr)) {
-        return {};
-    }
-    std::vector<std::string> values;
-    for (const wchar_t* cursor = buffer.data(); *cursor != L'\0';
-         cursor += std::wcslen(cursor) + 1) {
-        values.push_back(to_utf8(std::wstring(cursor)));
-    }
-    return values;
-}
-
-bool wudf_service_registered() {
-    HKEY key = nullptr;
-    const LONG result = RegOpenKeyExW(
-        HKEY_LOCAL_MACHINE,
-        L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\WUDF\\Services\\usbmmIdd", 0,
-        KEY_READ | KEY_WOW64_64KEY, &key);
-    if (result != ERROR_SUCCESS) {
-        return false;
-    }
-    RegCloseKey(key);
-    return true;
-}
-
-bool parent_is_usbmmidd(const std::wstring& parent_id,
-                        const std::vector<std::wstring>& adapters) {
-    if (std::find(adapters.begin(), adapters.end(), parent_id) != adapters.end()) {
-        return true;
-    }
-    // A root-enumerated device instance id embeds its hardware id, so this
-    // also matches when the adapter id could not be read above.
-    return has_usbmmidd_marker(to_utf8(parent_id));
-}
-
-uint32_t count_usbmmidd_monitors(const std::vector<std::wstring>& adapters) {
-    HDEVINFO info = SetupDiGetClassDevsW(&GUID_DEVCLASS_MONITOR, nullptr, nullptr, DIGCF_PRESENT);
-    if (info == INVALID_HANDLE_VALUE) {
-        return 0;
-    }
-    uint32_t count = 0;
-    SP_DEVINFO_DATA data{};
-    data.cbSize = sizeof(data);
-    for (DWORD index = 0; SetupDiEnumDeviceInfo(info, index, &data); ++index) {
-        wchar_t instance[512]{};
-        if (!SetupDiGetDeviceInstanceIdW(info, &data, instance,
-                                         static_cast<DWORD>(std::size(instance)), nullptr)) {
-            continue;
-        }
-        DEVINST node = 0;
-        if (CM_Locate_DevNodeW(&node, instance, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) {
-            continue;
-        }
-        DEVINST parent = 0;
-        if (CM_Get_Parent(&parent, node, 0) != CR_SUCCESS) {
-            continue;
-        }
-        wchar_t parent_id[512]{};
-        if (CM_Get_Device_IDW(parent, parent_id, static_cast<ULONG>(std::size(parent_id)), 0) !=
-            CR_SUCCESS) {
-            continue;
-        }
-        if (parent_is_usbmmidd(parent_id, adapters)) {
-            ++count;
-        }
-    }
-    SetupDiDestroyDeviceInfoList(info);
-    return count;
+    const auto identity = lower_ascii(value);
+    return identity == "usbmmidd" || identity == "root\\usbmmidd";
 }
 
 // Opens the final path component without following a reparse point and
@@ -396,65 +327,6 @@ bool is_hex_sha256(const std::string& value) {
     return value.size() == 64 &&
            std::all_of(value.begin(), value.end(),
                        [](unsigned char c) { return std::isxdigit(c) != 0; });
-}
-
-bool run_process(const std::wstring& exe, const std::vector<std::wstring>& args,
-                 const std::wstring& working_dir, DWORD timeout_ms, DWORD* exit_code,
-                 std::string* error) {
-    std::wstring command = L"\"" + exe + L"\"";
-    for (const std::wstring& arg : args) {
-        command += L" \"" + arg + L"\"";
-    }
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    startup.dwFlags = STARTF_USESHOWWINDOW;
-    startup.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION process{};
-    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                        nullptr, working_dir.empty() ? nullptr : working_dir.c_str(), &startup,
-                        &process)) {
-        if (error != nullptr) {
-            *error = "cannot run " + to_utf8(exe) + " (error " +
-                     std::to_string(GetLastError()) + ")";
-        }
-        return false;
-    }
-    const DWORD wait = WaitForSingleObject(process.hProcess, timeout_ms);
-    if (wait != WAIT_OBJECT_0) {
-        TerminateProcess(process.hProcess, 1);
-        WaitForSingleObject(process.hProcess, 5000);
-        CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
-        if (error != nullptr) {
-            *error = to_utf8(exe) + " did not finish within " +
-                     std::to_string(timeout_ms / 1000) + " s";
-        }
-        return false;
-    }
-    DWORD code = 1;
-    GetExitCodeProcess(process.hProcess, &code);
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    *exit_code = code;
-    return true;
-}
-
-bool wait_for_probe(const std::function<bool(const VirtualDisplayProbe&)>& predicate,
-                    DWORD timeout_ms, std::string* error) {
-    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
-    for (;;) {
-        if (predicate(probe_virtual_display())) {
-            return true;
-        }
-        if (GetTickCount64() >= deadline) {
-            break;
-        }
-        Sleep(250);
-    }
-    if (error != nullptr) {
-        *error = "timed out waiting for the virtual display to change";
-    }
-    return false;
 }
 
 bool process_elevated() {
@@ -1010,43 +882,20 @@ class UsbmmiddProvider final : public VirtualDisplayProvider {
         return documented.empty() ? usbmmidd_default_modes() : documented;
     }
 
-    bool install(std::string* error) override {
-        VirtualDisplayPackageGuard guard;
-        std::string detail;
-        const VirtualDisplayPackageStatus check =
-            verify_virtual_display_package(package_dir_, &detail, nullptr, nullptr, &guard);
-        if (check != VirtualDisplayPackageStatus::Ok) {
-            if (error != nullptr) {
-                *error = detail;
-            }
-            return false;
-        }
-        const VirtualDisplayProbe probe = probe_virtual_display();
-        if (probe.adapter_present || probe.service_registered) {
-            return true;
-        }
-        DWORD code = 1;
-        if (!run_process(installer_path(),
-                         {L"install", L"usbmmidd.inf", L"usbmmidd"}, package_dir_, 300000,
-                         &code, error)) {
-            return false;
-        }
-        if (code != 0) {
-            if (error != nullptr) {
-                *error = "deviceinstaller64 install exited with code " +
-                         std::to_string(code);
-            }
-            return false;
-        }
-        return wait_for_probe(
-            [](const VirtualDisplayProbe& current) {
-                return current.adapter_present || current.service_registered;
-            },
-            60000, error);
+    bool install(std::string* error, const DisplayChangeLease* owner = nullptr) override {
+        return install_with_transaction(error, owner, nullptr);
     }
 
-    bool uninstall(std::string* error) override {
+    bool install_transaction(std::string* error, const DisplayChangeLease* owner,
+                             const VirtualDisplayInstallTransaction* transaction) override {
+        return install_with_transaction(error, owner, transaction);
+    }
+
+    bool uninstall(std::string* error, const DisplayChangeLease* owner = nullptr) override {
+        auto lease = owner ? owner->share_topology(error) : DisplayChangeLease::topology(error);
+        if (!lease) return false;
         const VirtualDisplayProbe probe = probe_virtual_display();
+        if (!usable_virtual_display_probe(probe, error)) return false;
         if (!probe.adapter_present && !probe.service_registered) {
             return true;
         }
@@ -1062,28 +911,81 @@ class UsbmmiddProvider final : public VirtualDisplayProvider {
             }
             return false;
         }
-        DWORD code = 1;
-        std::string ignored;
-        (void)run_process(installer_path(), {L"stop", L"usbmmidd"}, package_dir_, 120000, &code,
-                          &ignored);
-        if (!run_process(installer_path(), {L"remove", L"usbmmidd"}, package_dir_, 300000, &code,
-                         error)) {
-            return false;
-        }
-        if (code != 0) {
+        return run_driver_lifecycle(false, *lease, guard, nullptr, error);
+    }
+
+  private:
+    bool install_with_transaction(std::string* error, const DisplayChangeLease* owner,
+                                  const VirtualDisplayInstallTransaction* transaction) {
+        auto lease = owner ? owner->share_topology(error) : DisplayChangeLease::topology(error);
+        if (!lease) return false;
+        VirtualDisplayPackageGuard guard;
+        std::string detail;
+        const VirtualDisplayPackageStatus check =
+            verify_virtual_display_package(package_dir_, &detail, nullptr, nullptr, &guard);
+        if (check != VirtualDisplayPackageStatus::Ok) {
             if (error != nullptr) {
-                *error = "deviceinstaller64 remove exited with code " + std::to_string(code);
+                *error = detail;
             }
             return false;
         }
-        return wait_for_probe(
-            [](const VirtualDisplayProbe& current) {
-                return !current.adapter_present && !current.service_registered;
-            },
-            60000, error);
+        const VirtualDisplayProbe probe = probe_virtual_display();
+        if (!usable_virtual_display_probe(probe, error)) return false;
+        if (probe.adapter_present || probe.service_registered) {
+            if (transaction) {
+                if (error) *error = "the driver appeared before this install transaction launched";
+                return false;
+            }
+            return true;
+        }
+        if (transaction && (!transaction->resulting.owned || transaction->resulting.transaction_id.empty() ||
+            transaction->resulting.package_sha256.empty())) {
+            if (error) *error = "the durable install ownership transaction is incomplete";
+            return false;
+        }
+        return run_driver_lifecycle(true, *lease, guard, transaction, error);
     }
 
-    bool set_monitor_count(uint32_t count, std::string* error) override {
+    bool run_driver_lifecycle(bool installing, const DisplayChangeLease& lease,
+                              const VirtualDisplayPackageGuard& guard,
+                              const VirtualDisplayInstallTransaction* transaction,
+                              std::string* error) {
+        const auto packages = guard.native_handles();
+        return run_usbmmidd_driver_lifecycle(installing,
+            [&](const std::vector<std::wstring>& args, uint32_t timeout, uint32_t* code, std::string* detail) {
+                DWORD result = 1;
+                DisplayDriverEffectRequest effect{args[0] == L"install" ? DisplayDriverAction::Install :
+                    args[0] == L"stop" ? DisplayDriverAction::Stop : DisplayDriverAction::Remove, probe_virtual_display()};
+                effect.durable_path = display_driver_pending_path();
+                if (effect.action == DisplayDriverAction::Install && transaction) {
+                    effect.install_metadata.transaction_id = transaction->resulting.transaction_id;
+                    effect.install_metadata.package_sha256 = transaction->resulting.package_sha256;
+                    effect.install_metadata.previous_present = transaction->previous_present;
+                    if (transaction->previous_present)
+                        effect.install_metadata.previous_record_json = virtual_display_install_json(transaction->previous);
+                    effect.install_metadata.resulting_record_json = virtual_display_install_json(transaction->resulting);
+                }
+                const bool done = run_display_installer(installer_path(), args, package_dir_, timeout,
+                    &result, detail, lease, packages, {}, nullptr, &effect);
+                *code = result;
+                return done;
+            },
+            [&](std::string* detail) {
+                return wait_for_virtual_display_probe([&](const VirtualDisplayProbe& current) {
+                    const bool present = current.adapter_present || current.service_registered;
+                    return installing ? present : !present;
+                }, 60000, detail);
+            }, error);
+    }
+
+  public:
+
+    bool set_monitor_count(uint32_t count, std::string* error, const DisplayChangeLease* owner = nullptr,
+                           bool attach = true) override {
+        if (!attach && !owner) {
+            if (error) *error = "raw monitor creation requires the outer recovery owner's capability";
+            return false;
+        }
         if (count > kMaxVirtualDisplayMonitors) {
             if (error != nullptr) {
                 *error = "usbmmidd supports at most " +
@@ -1091,16 +993,10 @@ class UsbmmiddProvider final : public VirtualDisplayProvider {
             }
             return false;
         }
+        auto lease = owner ? owner->share_topology(error) : DisplayChangeLease::topology(error);
+        if (!lease) return false;
         const VirtualDisplayProbe probe = probe_virtual_display();
-        if (!probe.scan_error.empty() || (!probe.conflicting_driver.empty() && count > 0)) {
-            if (error != nullptr) {
-                *error = !probe.scan_error.empty()
-                             ? probe.scan_error
-                             : "another virtual display driver is present: " +
-                                   probe.conflicting_driver;
-            }
-            return false;
-        }
+        if (!usable_virtual_display_probe(probe, error)) return false;
         if (!probe.adapter_present && !probe.service_registered) {
             if (error != nullptr) {
                 *error = "usbmmidd is not installed";
@@ -1108,7 +1004,24 @@ class UsbmmiddProvider final : public VirtualDisplayProvider {
             return false;
         }
         if (probe.active_monitors == count) {
-            return count == 0 || attach_virtual_display_outputs(count, error);
+            return !attach || count == 0 || attach_virtual_display_outputs(count, error, lease.get());
+        }
+        if (attach && probe.active_monitors < count) {
+            // Take the topology snapshot before enableidd can auto-attach an
+            // output. The inner raw call shares this exact recovery owner.
+            return create_and_attach_virtual_display_outputs(count, *lease,
+                [&](const DisplayChangeLease& recovery, std::string* detail) {
+                    return set_monitor_count(count, detail, &recovery, false);
+                }, error);
+        }
+        if (attach && probe.active_monitors > count) {
+            // A removal cannot be rolled back through usbmmidd's count-only
+            // interface. Still place the command and its CCD aftermath under
+            // the same durable layout guardian; unknown effects stay pending.
+            return change_and_attach_virtual_display_outputs(count, *lease,
+                [&](const DisplayChangeLease& recovery, std::string* detail) {
+                    return set_monitor_count(count, detail, &recovery, false);
+                }, error);
         }
         VirtualDisplayPackageGuard guard;
         std::string detail;
@@ -1121,11 +1034,20 @@ class UsbmmiddProvider final : public VirtualDisplayProvider {
             }
             return false;
         }
-        uint32_t current = std::min(probe.active_monitors, kMaxVirtualDisplayMonitors);
+        auto expected = probe;
+        const auto check_before_command = [&] {
+            const auto current = probe_virtual_display();
+            if (!usable_virtual_display_probe(current, error)) return false;
+            if (same_virtual_display_inventory(expected, current)) return true;
+            if (error) *error = "virtual display inventory changed before the next command";
+            return false;
+        };
+        uint32_t current = expected.active_monitors;
         while (current < count) {
+            if (!check_before_command()) return false;
             DWORD code = 1;
-            if (!run_process(installer_path(), {L"enableidd", L"1"}, package_dir_, 120000, &code,
-                             error)) {
+            if (!run_display_installer(installer_path(), {L"enableidd", L"1"}, package_dir_, 120000, &code,
+                                       error, *lease, guard.native_handles(), {}, &expected)) {
                 return false;
             }
             if (code != 0) {
@@ -1135,21 +1057,24 @@ class UsbmmiddProvider final : public VirtualDisplayProvider {
                 }
                 return false;
             }
-            const uint32_t before = current;
-            if (!wait_for_probe(
-                    [before](const VirtualDisplayProbe& value) {
-                        return value.active_monitors > before;
+            VirtualDisplayProbe observed;
+            if (!wait_for_virtual_display_probe(
+                    [&](const VirtualDisplayProbe& value) {
+                        return !same_virtual_display_inventory(expected, value);
                     },
-                    30000, error)) {
+                    30000, error, &observed)) {
                 return false;
             }
-            current = std::min(probe_virtual_display().active_monitors,
-                               kMaxVirtualDisplayMonitors);
+            if (!verify_virtual_display_step(expected, observed, true, error)) return false;
+            if (!confirm_display_growth_step(*lease, observed, error)) return false;
+            expected = observed;
+            current = observed.active_monitors;
         }
         while (current > count) {
+            if (!check_before_command()) return false;
             DWORD code = 1;
-            if (!run_process(installer_path(), {L"enableidd", L"0"}, package_dir_, 120000, &code,
-                             error)) {
+            if (!run_display_installer(installer_path(), {L"enableidd", L"0"}, package_dir_, 120000, &code,
+                                       error, *lease, guard.native_handles(), {}, &expected, nullptr, false)) {
                 return false;
             }
             if (code != 0) {
@@ -1159,27 +1084,31 @@ class UsbmmiddProvider final : public VirtualDisplayProvider {
                 }
                 return false;
             }
-            const uint32_t before = current;
-            if (!wait_for_probe(
-                    [before](const VirtualDisplayProbe& value) {
-                        return value.active_monitors < before;
+            VirtualDisplayProbe observed;
+            if (!wait_for_virtual_display_probe(
+                    [&](const VirtualDisplayProbe& value) {
+                        return !same_virtual_display_inventory(expected, value);
                     },
-                    30000, error)) {
+                    30000, error, &observed)) {
                 return false;
             }
-            current = probe_virtual_display().active_monitors;
+            if (!verify_virtual_display_step(expected, observed, false, error) ||
+                !confirm_display_growth_step(*lease, observed, error)) return false;
+            expected = observed;
+            current = observed.active_monitors;
         }
-        return count == 0 || attach_virtual_display_outputs(count, error);
+        return !attach || count == 0 || attach_virtual_display_outputs(count, error, lease.get());
     }
 
-    bool select_mode(const VirtualDisplayMode& mode, std::string* error) override {
+    bool select_mode(const VirtualDisplayMode& mode, std::string* error, const DisplayChangeLease* owner = nullptr) override {
         if (mode.width == 0 || mode.height == 0) {
             if (error != nullptr) {
                 *error = "the requested virtual display mode is empty";
             }
             return false;
         }
-        if (!attach_virtual_display_outputs(1, error)) return false;
+        auto lease = owner ? owner->share_topology(error) : DisplayChangeLease::topology(error);
+        if (!lease || !attach_virtual_display_outputs(1, error, lease.get())) return false;
         const std::wstring device = find_usbmmidd_display();
         if (device.empty()) {
             if (error != nullptr) {
@@ -1187,45 +1116,7 @@ class UsbmmiddProvider final : public VirtualDisplayProvider {
             }
             return false;
         }
-        DEVMODEW supported{};
-        supported.dmSize = sizeof(supported);
-        bool found = false;
-        for (DWORD index = 0; EnumDisplaySettingsW(device.c_str(), index, &supported); ++index) {
-            if (supported.dmPelsWidth == mode.width &&
-                supported.dmPelsHeight == mode.height &&
-                (mode.refresh_hz == 0 || supported.dmDisplayFrequency == mode.refresh_hz)) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            if (error != nullptr) {
-                *error = "the virtual display does not offer " + std::to_string(mode.width) +
-                         "x" + std::to_string(mode.height);
-            }
-            return false;
-        }
-        DEVMODEW target{};
-        target.dmSize = sizeof(target);
-        target.dmPelsWidth = mode.width;
-        target.dmPelsHeight = mode.height;
-        target.dmBitsPerPel = 32;
-        target.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
-        if (mode.refresh_hz != 0) {
-            target.dmDisplayFrequency = mode.refresh_hz;
-            target.dmFields |= DM_DISPLAYFREQUENCY;
-        }
-        const LONG change =
-            ChangeDisplaySettingsExW(device.c_str(), &target, nullptr, CDS_UPDATEREGISTRY,
-                                     nullptr);
-        if (change != DISP_CHANGE_SUCCESSFUL) {
-            if (error != nullptr) {
-                *error = "ChangeDisplaySettingsEx failed (code " +
-                         std::to_string(change) + ")";
-            }
-            return false;
-        }
-        return true;
+        return set_persistent_display_mode(device, mode, *lease, error);
     }
 
   private:
@@ -1349,52 +1240,12 @@ VirtualDisplayProbe probe_virtual_display() {
     if (!probe.platform_supported) {
         return probe;
     }
-    probe.service_registered = wudf_service_registered();
-    HDEVINFO info = SetupDiGetClassDevsW(&GUID_DEVCLASS_DISPLAY, nullptr, nullptr,
-                                         DIGCF_PRESENT);
-    if (info == INVALID_HANDLE_VALUE) {
-        probe.scan_error = "display devices could not be enumerated";
-        return probe;
-    }
-    std::vector<std::wstring> adapters;
-    SP_DEVINFO_DATA data{};
-    data.cbSize = sizeof(data);
-    for (DWORD index = 0; SetupDiEnumDeviceInfo(info, index, &data); ++index) {
-        bool usbmmidd = false;
-        for (const std::string& id : device_property_strings(info, data, SPDRP_HARDWAREID)) {
-            if (has_usbmmidd_marker(id)) {
-                usbmmidd = true;
-            } else if (probe.conflicting_driver.empty() && has_conflict_marker(id)) {
-                probe.conflicting_driver = id;
-            }
-        }
-        for (const std::string& service : device_property_strings(info, data, SPDRP_SERVICE)) {
-            if (has_usbmmidd_marker(service)) {
-                usbmmidd = true;
-            } else if (probe.conflicting_driver.empty() && has_conflict_marker(service)) {
-                probe.conflicting_driver = service;
-            }
-        }
-        if (!usbmmidd) {
-            continue;
-        }
-        probe.adapter_present = true;
-        wchar_t instance[512]{};
-        if (SetupDiGetDeviceInstanceIdW(info, &data, instance,
-                                        static_cast<DWORD>(std::size(instance)), nullptr)) {
-            adapters.emplace_back(instance);
-        }
-    }
-    SetupDiDestroyDeviceInfoList(info);
-    if (probe.adapter_present) {
-        probe.active_monitors = count_usbmmidd_monitors(adapters);
-    }
-    return probe;
+    return scan_virtual_display_devices();
 }
 
 VirtualDisplayProviderKind detect_virtual_display_provider() {
     const VirtualDisplayProbe probe = probe_virtual_display();
-    if (!probe.platform_supported || !probe.conflicting_driver.empty()) {
+    if (!usable_virtual_display_probe(probe, nullptr)) {
         return VirtualDisplayProviderKind::None;
     }
     return (probe.adapter_present || probe.service_registered)
@@ -1558,16 +1409,8 @@ VirtualDisplayPrepareResult prepare_virtual_display(
         result.detail = "no virtual display provider is available";
         return result;
     }
-    HANDLE lease = CreateMutexW(nullptr, FALSE, L"Local\\chast-display-privacy-v1");
-    const DWORD lease_error = GetLastError();
-    const auto close_lease = [](void* handle) {
-        if (handle) CloseHandle(handle);
-    };
-    std::unique_ptr<void, decltype(close_lease)> held(lease, close_lease);
-    if (!lease || lease_error == ERROR_ALREADY_EXISTS) {
-        result.detail = "virtual display privacy or another display operation is active";
-        return result;
-    }
+    auto lease = DisplayChangeLease::topology(&result.detail);
+    if (!lease) return result;
     result.status = provider->status();
     result.plan = plan_virtual_display(policy, requested_monitors, requested_resolution,
                                        provider->modes(), result.status, active_display_present);
@@ -1577,17 +1420,19 @@ VirtualDisplayPrepareResult prepare_virtual_display(
     }
     const uint32_t target = result.plan.target_monitors;
     std::string error;
-    if (result.status.active_monitors < target) {
-        if (!provider->set_monitor_count(target, &error)) {
-            result.status = provider->status();
-            result.detail = "cannot enable virtual displays: " + error;
-            return result;
-        }
-        result.monitors_applied = true;
+    const bool create_monitors = result.status.active_monitors < target;
+    // PnP monitor count does not prove CCD attachment. Reattach detached
+    // outputs even when the count is already sufficient or no mode is wanted.
+    // Preserve any outputs that predate this automatic preparation.
+    if (!provider->set_monitor_count(std::max(target, result.status.active_monitors), &error, lease.get())) {
+        result.status = provider->status();
+        result.detail = "cannot enable virtual displays: " + error;
+        return result;
     }
+    result.monitors_applied = create_monitors;
     result.status = provider->status();
     if (result.plan.apply_mode && result.status.active_monitors > 0) {
-        if (!provider->select_mode(result.plan.mode, &error)) {
+        if (!provider->select_mode(result.plan.mode, &error, lease.get())) {
             result.detail = "virtual display active with " +
                             std::to_string(result.status.active_monitors) +
                             " monitor(s), but the preferred mode was not applied: " + error;
@@ -2187,6 +2032,7 @@ std::string virtual_display_install_json(const VirtualDisplayInstallRecord& reco
     json += "  \"package_version\": \"" + json_escape(record.package_version) + "\",\n";
     json += "  \"package_sha256\": \"" + json_escape(record.package_sha256) + "\",\n";
     json += "  \"installed_at\": \"" + json_escape(record.installed_at) + "\",\n";
+    json += "  \"transaction_id\": \"" + json_escape(record.transaction_id) + "\",\n";
     json += std::string("  \"owned\": ") + (record.owned ? "true" : "false") + ",\n";
     json += "  \"last_error\": \"" + json_escape(record.last_error) + "\"\n";
     json += "}\n";
@@ -2217,7 +2063,62 @@ bool parse_virtual_display_install_json(const std::string& text,
         !json_string_field(text, "last_error", &parsed.last_error, error)) {
         return false;
     }
+    size_t transaction_position = 0;
+    if (json_find(text, "transaction_id", &transaction_position) &&
+        !json_parse_string(text, transaction_position, &parsed.transaction_id, error)) return false;
     *record = std::move(parsed);
+    return true;
+}
+
+bool commit_virtual_display_install_transaction(bool previous_present,
+    const std::string& previous_json, const std::string& resulting_json, std::string* error) {
+    const auto fail = [error](const std::string& message) {
+        if (error) *error = message;
+        return false;
+    };
+    if (!virtual_display_state_directory_trusted())
+        return fail("the virtual display state directory is not secured");
+
+    VirtualDisplayInstallRecord resulting;
+    std::string parse_error;
+    if (!parse_virtual_display_install_json(resulting_json, &resulting, &parse_error) ||
+        !resulting.owned || resulting.transaction_id.empty() ||
+        virtual_display_install_json(resulting) != resulting_json)
+        return fail("the durable install ownership result is invalid");
+    VirtualDisplayInstallRecord previous;
+    if (previous_present && (!parse_virtual_display_install_json(previous_json, &previous, &parse_error) ||
+        virtual_display_install_json(previous) != previous_json))
+        return fail("the durable prior install record is invalid");
+    if (!previous_present && !previous_json.empty())
+        return fail("the durable prior install state is inconsistent");
+
+    const auto path = virtual_display_state_path();
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    bool current_present = attributes != INVALID_FILE_ATTRIBUTES;
+    if (!current_present) {
+        const DWORD code = GetLastError();
+        if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND)
+            return fail("cannot inspect the current virtual display install record");
+    } else if (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+        return fail("the current virtual display install record is not a regular file");
+    }
+
+    VirtualDisplayInstallRecord current;
+    std::string current_json;
+    if (current_present) {
+        if (!read_install_record(&current))
+            return fail("the current virtual display install record is unreadable or invalid");
+        current_json = virtual_display_install_json(current);
+        if (current_json == resulting_json) {
+            if (error) error->clear();
+            return true; // The helper may have committed before recovery took over.
+        }
+    }
+    if (current_present != previous_present ||
+        (previous_present && current_json != previous_json))
+        return fail("the install record changed during driver recovery; refusing to overwrite it");
+    if (!write_install_record(resulting, error)) return false;
+    if (error) error->clear();
     return true;
 }
 
@@ -2260,15 +2161,24 @@ VdisplayCommand parse_vdisplay_command(const std::vector<std::wstring>& args) {
         command.action = VdisplayAction::SetCount;
     } else if (action == L"status") {
         command.action = VdisplayAction::Status;
+    } else if (action == L"recover") {
+        command.action = VdisplayAction::Recover;
     } else {
-        command.error = "unknown vdisplay action; use install, uninstall, set-count or status";
+        command.error = "unknown vdisplay action; use install, uninstall, set-count, status or recover";
         return command;
     }
     bool count_seen = false;
     bool package_seen = false;
     for (size_t index = 1; index < rest.size(); ++index) {
         const std::wstring& argument = rest[index];
-        if (argument == L"--package" && index + 1 < rest.size()) {
+        if (command.action == VdisplayAction::Recover &&
+            argument == L"--acknowledge-unchanged-install") {
+            if (command.acknowledge_unchanged_install) {
+                command.error = "the recovery acknowledgment option may be specified only once";
+                return command;
+            }
+            command.acknowledge_unchanged_install = true;
+        } else if (argument == L"--package" && index + 1 < rest.size()) {
             command.package_dir = rest[++index];
             package_seen = true;
         } else if (argument == L"--count" && index + 1 < rest.size()) {
@@ -2316,7 +2226,7 @@ VdisplayCommand parse_vdisplay_command(const std::vector<std::wstring>& args) {
 
 int finish_virtual_display_install(VirtualDisplayProvider& provider,
                                    VirtualDisplayInstallRecord record, uint32_t count,
-                                   std::string* error) {
+                                   std::string* error, const DisplayChangeLease* owner) {
     std::string failure;
     record.last_error.clear();
     if (!write_install_record(record, &failure)) {
@@ -2325,7 +2235,7 @@ int finish_virtual_display_install(VirtualDisplayProvider& provider,
         }
         return kVdisplayExitInstall;
     }
-    if (!provider.set_monitor_count(count, &failure)) {
+    if (!provider.set_monitor_count(count, &failure, owner)) {
         record.last_error = failure;
         std::string save_error;
         if (!write_install_record(record, &save_error)) {
@@ -2357,6 +2267,10 @@ int run_vdisplay_command(const std::vector<std::wstring>& args) {
         // The tray hides install on a conflict, but the installer and direct
         // CLI calls reach this path; never stack a second virtual driver.
         const VirtualDisplayProbe probe = probe_virtual_display();
+        if (!probe.scan_error.empty()) {
+            log("install refused: " + probe.scan_error);
+            return kVdisplayExitInstall;
+        }
         if (!probe.conflicting_driver.empty()) {
             log("install refused: another virtual display driver is present: " +
                 probe.conflicting_driver);
@@ -2370,16 +2284,65 @@ int run_vdisplay_command(const std::vector<std::wstring>& args) {
             " provider=" + virtual_display_provider_name(status.provider) +
             " active=" + std::to_string(status.active_monitors) +
             " max=" + std::to_string(status.max_monitors) + " detail=" + status.detail);
+        std::string pending;
+        if (!display_driver_disk_idle(&pending)) log(pending);
+        pending.clear();
+        if (display_recovery_store_pending(&pending)) log(pending);
+        else if (!pending.empty()) log(pending);
         return kVdisplayExitOk;
     }
-    HANDLE lease = CreateMutexW(nullptr, FALSE, L"Local\\chast-display-privacy-v1");
-    const DWORD lease_error = GetLastError();
-    const auto close_lease = [](void* handle) {
-        if (handle) CloseHandle(handle);
-    };
-    std::unique_ptr<void, decltype(close_lease)> held(lease, close_lease);
-    if (!lease || lease_error == ERROR_ALREADY_EXISTS) {
-        log("display operation refused: another operation or privacy recovery is active");
+    if (command.action == VdisplayAction::Recover) {
+        if (!process_elevated()) { log("administrator privileges are required to reconcile the driver journal"); return kVdisplayExitUsage; }
+        std::string error;
+        DisplayDriverRecoveryAcknowledgment acknowledgment;
+        const auto driver_path = display_driver_pending_path();
+        const DWORD driver_attributes = GetFileAttributesW(driver_path.c_str());
+        const bool driver_absent = driver_attributes == INVALID_FILE_ATTRIBUTES &&
+            (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND);
+        if (driver_attributes != INVALID_FILE_ATTRIBUTES || !driver_absent) {
+            const bool recovered = command.acknowledge_unchanged_install
+                ? acknowledge_unchanged_unknown_display_driver_store(driver_path, &error, {}, &acknowledgment)
+                : recover_display_driver_store(driver_path, &error);
+            if (!recovered) {
+                log("driver recovery remains pending: " + error); return kVdisplayExitInstall;
+            }
+            if (command.acknowledge_unchanged_install) {
+                log("administrator acknowledged unchanged install; decision_id=" +
+                    acknowledgment.decision_id + " actor_sid=" + acknowledgment.actor_sid +
+                    " acknowledged_at=" + acknowledgment.acknowledged_at);
+            } else {
+                log("driver transaction reconciled; no driver command was replayed");
+            }
+        } else if (command.acknowledge_unchanged_install) {
+            log("driver recovery remains pending: there is no driver transaction to acknowledge");
+            return kVdisplayExitInstall;
+        }
+        const auto mode_recovery = recover_persistent_display_mode_state(&error);
+        if (mode_recovery == PersistentModeRecoveryResult::Failed) {
+            log("persistent mode recovery remains pending: " + error); return kVdisplayExitInstall;
+        }
+        if (mode_recovery == PersistentModeRecoveryResult::Restored)
+            log("persistent mode recovery restored the saved runtime and profile modes");
+        else if (mode_recovery == PersistentModeRecoveryResult::Skipped)
+            log("persistent mode recovery preserved an external or unexpected mode change: " + error);
+        else if (mode_recovery == PersistentModeRecoveryResult::Retained)
+            log("verified persistent mode configuration was retained");
+        const auto topology = recover_display_topology_state(&error);
+        if (topology == DisplayTopologyRestore::Failed) {
+            log("topology recovery remains pending: " + error); return kVdisplayExitInstall;
+        }
+        if (topology == DisplayTopologyRestore::Skipped)
+            log("topology recovery was skipped to preserve an external display change: " + error);
+        else if (topology == DisplayTopologyRestore::Restored)
+            log("topology recovery restored the saved display layout");
+        else if (driver_absent && mode_recovery == PersistentModeRecoveryResult::Unchanged)
+            log("no topology, persistent mode or driver recovery was pending");
+        return kVdisplayExitOk;
+    }
+    std::string lease_error;
+    auto lease = DisplayChangeLease::topology(&lease_error);
+    if (!lease) {
+        log("display operation refused: " + lease_error);
         return kVdisplayExitCount;
     }
     if (!process_elevated()) {
@@ -2437,49 +2400,62 @@ int run_vdisplay_command(const std::vector<std::wstring>& args) {
         // A driver that was already present belongs to whoever installed it:
         // this run may reuse it but must not claim it for later uninstall.
         const VirtualDisplayProbe before_install = probe_virtual_display();
+        if (!usable_virtual_display_probe(before_install, &detail)) {
+            log("install refused before ownership determination: " + detail);
+            return kVdisplayExitInstall;
+        }
         const bool already_present =
             before_install.adapter_present || before_install.service_registered;
         VirtualDisplayInstallRecord previous;
         const bool have_previous = read_install_record(&previous);
-        std::string error;
-        if (!provider->install(&error)) {
-            VirtualDisplayInstallRecord record;
-            if (have_previous) {
-                record = previous;
-            }
-            record.package_version = version;
-            record.package_sha256 = package_sha256;
-            if (record.installed_at.empty()) {
-                record.installed_at = virtual_display_timestamp_utc();
-            }
-            const VirtualDisplayStatus after = provider->status();
-            record.owned = (have_previous && previous.owned) ||
-                           (!already_present &&
-                            (after.state == VirtualDisplayState::Installed ||
-                             after.state == VirtualDisplayState::Active));
-            record.last_error = error;
-            std::string save_error;
-            if (!write_install_record(record, &save_error)) {
-                log("cannot persist driver ownership: " + save_error);
-                log("install failed: " + error);
+        VirtualDisplayInstallRecord record;
+        if (have_previous) record = previous;
+        record.package_version = version;
+        record.package_sha256 = package_sha256;
+        if (record.installed_at.empty()) record.installed_at = virtual_display_timestamp_utc();
+        record.owned = (have_previous && previous.owned) || !already_present;
+        if (!already_present) {
+            record.transaction_id = new_install_transaction_id();
+            if (record.transaction_id.empty()) {
+                log("install refused: cannot create a durable transaction identity");
                 return kVdisplayExitInstall;
+            }
+        }
+        record.last_error.clear();
+        std::string error;
+        VirtualDisplayInstallTransaction transaction;
+        transaction.previous_present = have_previous;
+        if (have_previous) transaction.previous = previous;
+        transaction.resulting = record;
+        const bool installed = already_present
+            ? provider->install(&error, lease.get())
+            : provider->install_transaction(&error, lease.get(), &transaction);
+        if (!installed) {
+            std::string pending;
+            if (!display_driver_disk_idle(&pending)) {
+                log("install recovery remains pending: " + pending);
+            } else {
+                VirtualDisplayInstallRecord failed = record;
+                VirtualDisplayInstallRecord committed;
+                const bool this_transaction_committed = !already_present &&
+                    read_install_record(&committed) && committed.owned &&
+                    committed.transaction_id == record.transaction_id &&
+                    committed.package_sha256 == record.package_sha256;
+                failed.owned = (have_previous && previous.owned) || this_transaction_committed;
+                failed.last_error = error;
+                std::string save_error;
+                if (!write_install_record(failed, &save_error)) {
+                    log("cannot persist driver ownership: " + save_error);
+                    log("install failed: " + error);
+                    return kVdisplayExitInstall;
+                }
             }
             log("install failed: " + error);
             return error.find("timed out") != std::string::npos ? kVdisplayExitNoDevice
                                                                 : kVdisplayExitInstall;
         }
-        VirtualDisplayInstallRecord record;
-        if (have_previous) {
-            record.installed_at = previous.installed_at;
-        }
-        if (record.installed_at.empty()) {
-            record.installed_at = virtual_display_timestamp_utc();
-        }
-        record.package_version = version;
-        record.package_sha256 = package_sha256;
-        record.owned = (have_previous && previous.owned) || !already_present;
         const int completed =
-            finish_virtual_display_install(*provider, record, command.count, &error);
+            finish_virtual_display_install(*provider, record, command.count, &error, lease.get());
         if (completed != kVdisplayExitOk) {
             log(error);
             return completed;
@@ -2498,7 +2474,7 @@ int run_vdisplay_command(const std::vector<std::wstring>& args) {
         std::unique_ptr<VirtualDisplayProvider> provider = make_virtual_display_provider(
             VirtualDisplayProviderKind::Usbmmidd, default_virtual_display_package_dir());
         std::string error;
-        if (!provider->uninstall(&error)) {
+        if (!provider->uninstall(&error, lease.get())) {
             record.last_error = error;
             std::string ignored;
             write_install_record(record, &ignored);
@@ -2516,7 +2492,7 @@ int run_vdisplay_command(const std::vector<std::wstring>& args) {
         return kVdisplayExitInstall;
     }
     std::string error;
-    if (!provider->set_monitor_count(command.count, &error)) {
+    if (!provider->set_monitor_count(command.count, &error, lease.get())) {
         log("set-count failed: " + error);
         return error.find("at most") != std::string::npos ? kVdisplayExitCount
                                                           : kVdisplayExitNoDevice;

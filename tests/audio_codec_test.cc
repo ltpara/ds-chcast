@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "chast/audio.h"
+#include "audio/capture_buffer.h"
 
 namespace {
 
@@ -88,6 +89,75 @@ chast::AudioHeader audio_header(const chast::EncodedAudio& packet, uint16_t chan
     header.channels = channels;
     header.codec = chast::AudioCodec::Opus;
     return header;
+}
+
+void test_capture_discontinuity() {
+    for (const uint16_t channels : {uint16_t{1}, uint16_t{2}}) {
+        for (const uint64_t next_time : {kCaptureBaseMs + 15, kCaptureBaseMs + 250, kCaptureBaseMs - 20}) {
+            chast::AudioEncoderConfig config;
+            config.channels = channels;
+            std::string error;
+            auto encoder = chast::create_opus_encoder(config, &error);
+            auto oracle = chast::create_opus_encoder(config, &error);
+            check(encoder && oracle, "capture-boundary Opus encoders open");
+            if (!encoder || !oracle) continue;
+            auto warm = make_tone(480, channels);
+            std::vector<chast::EncodedAudio> packets, expected;
+            check(encoder->encode(warm.data(), 480, kCaptureBaseMs, packets).ok() &&
+                  oracle->encode(warm.data(), 480, kCaptureBaseMs, expected).ok(),
+                  "both encoders share a warm prediction state");
+            const auto head = encoder->extradata();
+            const std::vector<int16_t> stale(317 * channels, 20000);
+            packets.clear(); expected.clear();
+            check(encoder->encode(stale.data(), 317, kCaptureBaseMs + 10, packets).ok() && packets.empty(),
+                  "capture leaves an unencoded partial frame");
+            encoder->discard_pending();
+            // The oracle never sees discarded PCM or the discard operation:
+            // continuous encoding independently preserves its prediction state.
+            const auto fresh = make_tone(480 * 3, channels, 0.2);
+            check(encoder->encode(fresh.data(), 480 * 3, next_time, packets).ok() &&
+                  oracle->encode(fresh.data(), 480 * 3, kCaptureBaseMs + 10, expected).ok(),
+                  "capture resumes without renegotiating the stream");
+            bool timestamps = packets.size() == 3;
+            bool payloads = packets.size() == expected.size();
+            for (size_t i = 0; i < packets.size(); ++i) {
+                timestamps = timestamps && packets[i].capture_ms == next_time + i * 10;
+                payloads = payloads && i < expected.size() && packets[i].data == expected[i].data;
+            }
+            check(timestamps, "short gaps, long gaps and backward boundaries restart at the new capture time");
+            check(payloads, "pre-boundary partial PCM never enters resumed encoded payloads");
+            check(encoder->extradata() == head, "discard preserves the announced OpusHead");
+            packets.clear();
+            check(encoder->flush(packets).ok() && packets.empty(), "no discarded partial frame remains for flush");
+            encoder->discard_pending();
+            check(!encoder->encode(fresh.data(), 480, next_time, packets).ok(), "discard cannot revive a flushed encoder");
+        }
+    }
+    chast::AudioEncoderConfig config;
+    std::string error;
+    auto encoder = chast::create_opus_encoder(config, &error);
+    if (!encoder) { check(false, "capture queue encoder opens"); return; }
+    std::deque<chast::EncodedAudio> queue(2);
+    std::mutex queue_mutex;
+    std::atomic<uint64_t> dropped{7};
+    std::atomic<uint64_t> generation{11};
+    const auto partial = make_tone(137, config.channels);
+    std::vector<chast::EncodedAudio> packets;
+    check(encoder->encode(partial.data(), 137, kCaptureBaseMs, packets).ok() && packets.empty(),
+          "capture queue has a pending partial frame");
+    chast::discard_capture_audio(encoder.get(), queue, queue_mutex, dropped, &generation);
+    check(generation == 12, "capture cleanup publishes a new queue generation");
+    check(queue.empty() && dropped == 9, "capture boundary discards and counts queued old packets");
+    chast::discard_capture_audio(encoder.get(), queue, queue_mutex, dropped, &generation);
+    check(generation == 13, "even an empty boundary publishes a new generation");
+    check(queue.empty() && dropped == 9, "repeated capture cleanup is idempotent");
+    const auto fresh = make_tone(480, config.channels);
+    check(encoder->encode(fresh.data(), 480, kCaptureBaseMs + 6, packets).ok() &&
+              packets.size() == 1 && packets.front().capture_ms == kCaptureBaseMs + 6,
+          "capture cleanup discards the encoder partial together with its queue");
+    queue.emplace_back();
+    chast::discard_capture_audio(nullptr, queue, queue_mutex, dropped);
+    check(queue.empty() && dropped == 10, "capture cleanup also accepts an unopened encoder");
 }
 
 void test_opus_round_trip(uint16_t channels, uint32_t bitrate, const char* label) {
@@ -337,6 +407,7 @@ void test_opus_conceal() {
 
 void test_opus() {
     test_opus_round_trip(1, 32000, "the mono Opus encoder opens at 32 kbps");
+    test_capture_discontinuity();
     test_opus_round_trip(2, 128000, "the stereo Opus encoder opens at 128 kbps");
 
     std::string error;

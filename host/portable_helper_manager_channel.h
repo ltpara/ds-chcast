@@ -13,6 +13,27 @@
 
 namespace chast::host {
 
+namespace detail {
+
+using PortableHelperManagerProcessNotice =
+    std::function<void(const std::string&)>;
+
+// On success, ownership of `process` transfers to the background exit monitor,
+// which closes it after the process exits. On failure the caller retains it.
+bool monitor_portable_helper_manager_process_until_exit(
+    HANDLE process, DWORD process_id,
+    const PortableHelperManagerProcessNotice& notice, std::string* error);
+
+// Waits for an aborted manager, terminates it only before grant delivery, and
+// transfers any still-live process handle to the exit monitor. A true return
+// means `*process` is null and ownership is resolved or monitored.
+bool supervise_aborted_portable_helper_manager(
+    HANDLE* process, bool grant_was_sent, uint32_t timeout_ms,
+    const PortableHelperManagerProcessNotice& notice,
+    std::string* diagnostic, std::string* error);
+
+}  // namespace detail
+
 // Typed messages for the dedicated parent/elevated-manager pipe. The pipe
 // must already have authenticated its exact peer process identity. Grant
 // payloads contain local capability secrets and must never cross the network.
@@ -57,7 +78,11 @@ bool receive_portable_helper_manager_stopped(PortableHelperPipe& pipe,
 // Manager-side session loop. The caller must authenticate the host peer
 // before entering this function. A successful Start owns the elevated helper
 // session until a correlated Stop arrives or the host pipe disconnects; both
-// paths invoke stop_session before returning.
+// paths invoke stop_session before returning. Cleanup makes at most three
+// attempts with 100 ms between failures, even after host disconnect. The
+// callback must close its Ready gate immediately, bound each attempt, and be
+// idempotent. A success ACK is sent only after cleanup succeeds; exhausting
+// retries leaves the durable recovery record to the lifecycle recovery path.
 using PortableHelperManagerStartSession = std::function<bool(
     const PortableHelperGrant&, PortableHelperSecret*, std::string*)>;
 using PortableHelperManagerStopSession =
@@ -87,6 +112,9 @@ class PortableHelperManagerRpc final {
   PortableHelperManagerRpc(const PortableHelperManagerRpc&) = delete;
   PortableHelperManagerRpc& operator=(const PortableHelperManagerRpc&) = delete;
 
+  // Capture responses begin with a correlated generic success/failure result;
+  // successful results are followed by the bounded PNG chunk stream. Callback
+  // diagnostics are never relayed to the host/viewer.
   bool CaptureFrame(uint64_t request_id, uint32_t timeout_ms,
                     PortableHelperCapturedFrame* frame, std::string* error);
   bool SendInputEvent(uint64_t request_id, const chast::InputEvent& event,
@@ -112,12 +140,14 @@ class PortableHelperElevatedManagerSession final {
  public:
   using Launcher = std::function<HANDLE(const std::wstring&, DWORD&)>;
   using Revalidate = std::function<bool(std::string*)>;
+  using ProcessNotice = detail::PortableHelperManagerProcessNotice;
 
   static bool Start(
       PortableHelperLocalApprovalReceipt&& approval, uint32_t timeout_ms,
       Revalidate revalidate,
       std::unique_ptr<PortableHelperElevatedManagerSession>* session,
-      std::string* error, Launcher launcher = {});
+      std::string* error, Launcher launcher = {},
+      ProcessNotice process_notice = {});
   ~PortableHelperElevatedManagerSession();
   PortableHelperElevatedManagerSession(
       const PortableHelperElevatedManagerSession&) = delete;
@@ -139,6 +169,7 @@ class PortableHelperElevatedManagerSession final {
   bool start(PortableHelperLocalApprovalReceipt&& approval,
              uint32_t timeout_ms, Revalidate revalidate,
              const Launcher& launcher,
+             const ProcessNotice& process_notice,
              std::string* error);
   bool connection_is_live(std::string* error) const;
   void revoke_parent_gate() noexcept;
@@ -148,6 +179,7 @@ class PortableHelperElevatedManagerSession final {
   std::unique_ptr<PortableHelperPipe> pipe_;
   std::unique_ptr<PortableHelperManagerRpc> rpc_;
   Revalidate revalidate_;
+  ProcessNotice process_notice_;
   HANDLE manager_process_ = nullptr;
   bool ready_ = false;
   bool stop_acknowledged_ = false;

@@ -170,8 +170,10 @@ ClipboardReadState read_clipboard_files_state(std::vector<std::string>& paths,
 // when Empty and Failed need to be distinguished (for example, a baseline).
 bool read_clipboard(ClipboardContent& content, std::string* error);
 
-// Replaces the clipboard with `content` in one ownership change. Formats the
-// system does not accept are skipped; Text is written last as the fallback.
+// Prepares every native representation before replacing the clipboard in one
+// ownership change. Preparation failure preserves the old content. Formats
+// the system rejects after clearing are skipped; Text is written last as the
+// fallback. FileList entries travel through the dedicated file writer.
 bool write_clipboard(const ClipboardContent& content, std::string* error);
 
 // CF_HDROP: the absolute paths of the files and folders on the clipboard,

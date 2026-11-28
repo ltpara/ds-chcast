@@ -380,9 +380,11 @@ bool KeyboardCapture::Handle(WPARAM message, const KBDLLHOOKSTRUCT& key) {
             (key.vkCode == VK_ESCAPE && (alt || ctrl));
     }
     if (escape) escape_();
+    const bool keyboard_event = event.kind == chast::InputKind::Key ||
+        event.kind == chast::InputKind::LegacyKey;
     const bool accepted = translated_ && local_dispatch_
         ? local_dispatch_(key, down, event, consume && down)
-        : event.kind != chast::InputKind::Key || send_(event);
+        : !keyboard_event || send_(event);
     if (!accepted) {
         // Queue saturation cannot leave an earlier down without its up.
         release_();

@@ -9,6 +9,9 @@ namespace {
 // resumes. The packet cap bounds bytes; this bounds age, which is what the
 // far side actually experiences as latency.
 constexpr uint64_t kMaxQueuedAudioAgeMs = 500;
+// Bound work under the shared mutex even if a source keeps returning obsolete
+// packets. A normal device queue holds at most 32 packets.
+constexpr size_t kMaxCapturePacketsPerPoll = 32;
 
 uint64_t steady_now_ms() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -16,10 +19,13 @@ uint64_t steady_now_ms() {
                                      .count());
 }
 
+bool is_stale(const EncodedAudio& packet, uint64_t now) {
+    return now > packet.capture_ms && now - packet.capture_ms > kMaxQueuedAudioAgeMs;
+}
+
 uint64_t drop_stale(std::deque<EncodedAudio>& packets, uint64_t now) {
     uint64_t dropped = 0;
-    while (!packets.empty() && now > packets.front().capture_ms &&
-           now - packets.front().capture_ms > kMaxQueuedAudioAgeMs) {
+    while (!packets.empty() && is_stale(packets.front(), now)) {
         packets.pop_front();
         ++dropped;
     }
@@ -38,6 +44,21 @@ struct SharedLoopback::Source {
     std::unique_ptr<ILoopbackCapture> capture;
     std::vector<std::weak_ptr<AudioSubscription>> subscribers;
     bool started = false;
+    uint64_t generation = 0;
+
+    // Caller holds mutex. Polling the source generation also observes an
+    // interruption that produced no new packet (for example endpoint loss).
+    void refresh_capture_generation() {
+        const auto current = capture->capture_generation();
+        if (current == generation) return;
+        generation = current;
+        for (const auto& weak : subscribers) {
+            if (auto sub = weak.lock()) {
+                sub->dropped += sub->packets.size();
+                sub->packets.clear();
+            }
+        }
+    }
     ~Source() { if (started) capture->stop(); }
 };
 
@@ -63,30 +84,48 @@ public:
     bool take_packet(EncodedAudio& packet) override {
         std::lock_guard<std::mutex> lock(source_->mutex);
         if (!sub_->active) return false;
-        if (sub_->packets.empty()) {
+        source_->refresh_capture_generation();
+        sub_->stale_dropped += drop_stale(sub_->packets, steady_now_ms());
+        for (size_t read = 0; sub_->packets.empty() && read < kMaxCapturePacketsPerPoll; ++read) {
             EncodedAudio next;
-            if (source_->capture->take_packet(next)) {
-                const uint64_t now = steady_now_ms();
-                for (auto it = source_->subscribers.begin(); it != source_->subscribers.end();) {
-                    auto sub = it->lock();
-                    if (!sub) { it = source_->subscribers.erase(it); continue; }
-                    ++it;
-                    if (!sub->active) continue;
-                    sub->stale_dropped += drop_stale(sub->packets, now);
-                    if (sub->packets.size() >= 25) {
-                        sub->packets.pop_front();
-                        ++sub->dropped;
-                    }
-                    sub->packets.push_back(next);
+            const bool available = source_->capture->take_packet(next);
+            source_->refresh_capture_generation();
+            if (!available) break;
+            const uint64_t now = steady_now_ms();
+            const bool retired = next.capture_generation != source_->generation;
+            const bool stale = is_stale(next, now);
+            for (auto it = source_->subscribers.begin(); it != source_->subscribers.end();) {
+                auto sub = it->lock();
+                if (!sub) { it = source_->subscribers.erase(it); continue; }
+                ++it;
+                if (!sub->active) continue;
+                if (retired) {
+                    ++sub->dropped;
+                    continue;
                 }
+                sub->stale_dropped += drop_stale(sub->packets, now);
+                if (stale) {
+                    ++sub->stale_dropped;
+                    continue;
+                }
+                if (sub->packets.size() >= 25) {
+                    sub->packets.pop_front();
+                    ++sub->dropped;
+                }
+                sub->packets.push_back(next);
             }
+            source_->refresh_capture_generation();
         }
+        source_->refresh_capture_generation();
         if (sub_->packets.empty()) return false;
         sub_->stale_dropped += drop_stale(sub_->packets, steady_now_ms());
         if (sub_->packets.empty()) return false;
         packet = std::move(sub_->packets.front());
         sub_->packets.pop_front();
         return true;
+    }
+    uint64_t capture_generation() const override {
+        return source_->capture->capture_generation();
     }
     bool failed() const override {
         std::lock_guard<std::mutex> lock(source_->mutex);
@@ -120,6 +159,7 @@ std::unique_ptr<ILoopbackCapture> SharedLoopback::subscribe(Factory factory, std
         if (!capture) return nullptr;
         source = std::make_shared<Source>();
         source->capture = std::move(capture);
+        source->generation = source->capture->capture_generation();
         source_ = source;
     }
     return std::make_unique<Reader>(std::move(source));

@@ -3,9 +3,10 @@
 // Echo cancellation needs two streams: the near end (microphone or loopback)
 // and the far end (what this machine is playing). The far end is shared with
 // the player thread, so AudioReference is a lock-protected ring rather than a
-// callback: the render side pushes, the capture side reads a fixed distance
-// behind the newest sample. That fixed delay is what makes the reference match
-// the audio that is audible now instead of the block that was just decoded.
+// callback: the render side places accepted PCM on its audible-time timeline,
+// and the capture side reads that timeline at its own processing time. Queue
+// lead is already represented by render timestamps; an optional extra delay
+// is only for callers whose reference needs additional alignment.
 //
 // SpeexDSP consumes exactly 10 ms frames. Capture blocks arrive at whatever
 // size the endpoint chose, so AudioPreprocessor keeps an interleaved remainder
@@ -209,7 +210,8 @@ bool AudioReference::read_delayed(size_t frames, uint32_t delay_ms, int16_t* out
 }
 
 bool AudioReference::read_delayed_frames(size_t frames, size_t delay_frames,
-                                         int16_t* out) const {
+                                         int16_t* out,
+                                         std::optional<int64_t> capture_end_us) const {
     if (!out || frames == 0) {
         return true;
     }
@@ -245,8 +247,9 @@ bool AudioReference::read_delayed_frames(size_t frames, size_t delay_frames,
         // A stalled stream must not keep feeding old samples to the canceller.
         return false;
     }
-    const int64_t head =
-        (std::max)(int64_t{0}, frames_from_ms(steady_ms() - impl_->origin_ms));
+    const int64_t elapsed_us = capture_end_us.value_or(steady_ms() * 1000) - impl_->origin_ms * 1000;
+    const int64_t head = elapsed_us <= 0 ? 0 :
+        (elapsed_us / 1000000) * kDspRate + (elapsed_us % 1000000) * kDspRate / 1000000;
     const int64_t end = head - static_cast<int64_t>(delay_frames);
     if (end <= 0 || end > impl_->last_frame) {
         return false;
@@ -255,9 +258,11 @@ bool AudioReference::read_delayed_frames(size_t frames, size_t delay_frames,
     const int64_t oldest =
         (std::max)(impl_->first_frame, end - static_cast<int64_t>(kReferenceCapacity));
     const int64_t start = (std::max)(wanted_start, oldest);
+    bool complete = start == wanted_start;
     for (int64_t frame = start; frame < end; ++frame) {
         const int64_t slot = frame % static_cast<int64_t>(kReferenceCapacity);
         if (impl_->stamp[static_cast<size_t>(slot)] != frame) {
+            complete = false;
             continue;
         }
         const size_t source = static_cast<size_t>(slot) * kReferenceChannels;
@@ -267,7 +272,7 @@ bool AudioReference::read_delayed_frames(size_t frames, size_t delay_frames,
         out[target] = impl_->ring[source];
         out[target + 1] = impl_->ring[source + 1];
     }
-    return start == wanted_start && end - start == static_cast<int64_t>(frames);
+    return complete && end - start == static_cast<int64_t>(frames);
 }
 
 void AudioReference::set_active(bool active) {
@@ -310,6 +315,7 @@ struct AudioPreprocessor::Impl {
     std::vector<int16_t> channel;
     bool echo_was_active = false;
     bool reference_active = false;
+    std::optional<int64_t> capture_end_us;
     std::atomic<uint64_t> processed_frames{0};
     std::atomic<uint64_t> reference_underruns{0};
     std::atomic<uint64_t> resets{0};
@@ -335,7 +341,7 @@ struct AudioPreprocessor::Impl {
     }
 
     void process_frame(const int16_t* input, int16_t* output,
-                       size_t newer_input_frames) {
+                       size_t newer_input_frames, std::optional<int64_t> block_end_us) {
         const size_t channels = config.near_channels;
         const size_t samples = kDspFrame * channels;
         const bool want_echo = echo != nullptr;
@@ -350,7 +356,7 @@ struct AudioPreprocessor::Impl {
                 static_cast<size_t>(config.reference_delay_ms) * kDspRate / 1000u +
                 newer_input_frames;
             if (!config.reference->read_delayed_frames(kDspFrame, delay,
-                                                       far_end.data())) {
+                                                       far_end.data(), block_end_us)) {
                 reference_underruns.fetch_add(1);
             }
             speex_echo_cancellation(echo, input, far_end.data(), processed.data());
@@ -463,12 +469,23 @@ std::unique_ptr<AudioPreprocessor> AudioPreprocessor::create(const AudioDspConfi
     return dsp;
 }
 
-void AudioPreprocessor::process(int16_t* samples, size_t frames) {
+void AudioPreprocessor::process(int16_t* samples, size_t frames,
+                                std::optional<int64_t> capture_end_us) {
     if (!samples || frames == 0) {
         return;
     }
     Impl& impl = *impl_;
     const size_t channels = impl.config.near_channels;
+    if (capture_end_us && impl.capture_end_us) {
+        const int64_t duration_us = static_cast<int64_t>(frames * 1000000 / kDspRate);
+        const int64_t gap_us = *capture_end_us - duration_us - *impl.capture_end_us;
+        // Allow rounding and small endpoint timestamp jitter, but never join
+        // held samples across an actual discontinuity or a backward clock.
+        if (gap_us < -2000 || gap_us > 2000) reset();
+    } else if (capture_end_us.has_value() != impl.capture_end_us.has_value()) {
+        reset();
+    }
+    impl.capture_end_us = capture_end_us;
     const bool aec_live =
         impl.echo && impl.config.reference && impl.config.reference->active();
     if (impl.echo) {
@@ -504,7 +521,7 @@ void AudioPreprocessor::process(int16_t* samples, size_t frames) {
     while (impl.pending_frames - consumed >= kDspFrame) {
         const size_t newer_input_frames = impl.pending_frames - consumed - kDspFrame;
         impl.process_frame(impl.pending.data() + consumed * channels,
-                           impl.frame_out.data(), newer_input_frames);
+                           impl.frame_out.data(), newer_input_frames, capture_end_us);
         impl.output_pending.insert(impl.output_pending.end(), impl.frame_out.begin(),
                                    impl.frame_out.end());
         consumed += kDspFrame;
@@ -544,6 +561,7 @@ void AudioPreprocessor::process(int16_t* samples, size_t frames) {
 
 void AudioPreprocessor::reset() {
     Impl& impl = *impl_;
+    impl.capture_end_us.reset();
     impl.pending_frames = 0;
     impl.pending.clear();
     impl.output_frames = 0;

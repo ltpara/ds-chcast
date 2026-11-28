@@ -156,7 +156,8 @@ bool staged_image_is_trusted(const PortableHelperServiceSpec& spec,
 }
 
 bool staging_directory_has_only_owned_files(
-    const PortableHelperServiceSpec& spec, std::string* error) {
+    const PortableHelperServiceSpec& spec, bool allow_recovery_temporary,
+    std::string* error) {
   const std::wstring pattern =
       (std::filesystem::path(spec.staging_directory) / L"*").wstring();
   WIN32_FIND_DATAW entry{};
@@ -168,7 +169,9 @@ bool staging_directory_has_only_owned_files(
     if (wcscmp(entry.cFileName, L".") == 0 || wcscmp(entry.cFileName, L"..") == 0)
       continue;
     if (_wcsicmp(entry.cFileName, L"chast-portable-helper-service.exe") != 0 &&
-        _wcsicmp(entry.cFileName, L"recovery.dat") != 0) {
+        _wcsicmp(entry.cFileName, L"recovery.dat") != 0 &&
+        !(allow_recovery_temporary &&
+          _wcsicmp(entry.cFileName, L"recovery.tmp") == 0)) {
       if (error != nullptr)
         *error = "unexpected file exists in the portable helper instance directory";
       ok = false;
@@ -191,6 +194,34 @@ bool staging_directory_has_only_owned_files(
 
 bool remove_staged_image_files(const PortableHelperServiceSpec& spec,
                                std::string* error) {
+  bool intent_present = false;
+  std::wstring intent_path;
+  if (!portable_helper_recovery_intent_path(spec.instance_id, &intent_path,
+                                            error))
+    return false;
+  const DWORD intent_attributes = GetFileAttributesW(intent_path.c_str());
+  if (intent_attributes != INVALID_FILE_ATTRIBUTES) {
+    PortableHelperServiceSpec intent;
+    if (!read_portable_helper_recovery_intent_for_instance(
+            spec.instance_id, &intent, error) ||
+        intent.instance_id != spec.instance_id ||
+        _wcsicmp(intent.service_name.c_str(), spec.service_name.c_str()) != 0 ||
+        _wcsicmp(intent.staging_directory.c_str(), spec.staging_directory.c_str()) != 0 ||
+        _wcsicmp(intent.executable_path.c_str(), spec.executable_path.c_str()) != 0 ||
+        intent.parent.process_id != spec.parent.process_id ||
+        intent.parent.session_id != spec.parent.session_id ||
+        intent.parent.creation_time != spec.parent.creation_time ||
+        _wcsicmp(intent.parent.image_path.c_str(), spec.parent.image_path.c_str()) != 0 ||
+        intent.parent.user_sid != spec.parent.user_sid ||
+        intent.parent.logon_sid != spec.parent.logon_sid)
+      return fail(error, "helper recovery intent does not match staged-image cleanup scope");
+    intent_present = true;
+  } else {
+    const DWORD code = GetLastError();
+    if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND)
+      return fail(error, scm_error("GetFileAttributes(helper recovery intent)", code));
+  }
+
   PortableHelperServiceSpec recorded;
   bool recovery_record_missing = false;
   std::string recovery_error;
@@ -211,8 +242,28 @@ bool remove_staged_image_files(const PortableHelperServiceSpec& spec,
     if (directory_attributes == INVALID_FILE_ATTRIBUTES) {
       const DWORD directory_error = GetLastError();
       if (directory_error == ERROR_FILE_NOT_FOUND ||
-          directory_error == ERROR_PATH_NOT_FOUND)
-        return true;
+          directory_error == ERROR_PATH_NOT_FOUND) {
+        return detail::remove_recovery_intent_after_directory_absent(
+            spec.staging_directory, intent_present,
+            [](const std::wstring& directory, bool* absent,
+               std::string* check_error) {
+              if (absent == nullptr)
+                return fail(check_error, "missing helper staging absence output");
+              *absent = false;
+              const DWORD current = GetFileAttributesW(directory.c_str());
+              if (current != INVALID_FILE_ATTRIBUTES) return true;
+              const DWORD code = GetLastError();
+              if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) {
+                *absent = true;
+                return true;
+              }
+              return fail(check_error,
+                  scm_error("GetFileAttributes(helper staging directory)", code));
+            },
+            [&spec](std::string* remove_error) {
+              return remove_portable_helper_recovery_intent(spec, remove_error);
+            }, error);
+      }
       return fail(error, recovery_error);
     }
     if ((directory_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
@@ -229,7 +280,11 @@ bool remove_staged_image_files(const PortableHelperServiceSpec& spec,
   if (!PortableHelperInputJournalFileStore::RemoveReleasedForInstance(
           spec.instance_id, error))
     return false;
-  if (!staging_directory_has_only_owned_files(spec, error)) return false;
+  if (!staging_directory_has_only_owned_files(spec, intent_present, error))
+    return false;
+  if (intent_present &&
+      !remove_portable_helper_recovery_temporary(spec, error))
+    return false;
   const DWORD image_attributes = GetFileAttributesW(spec.executable_path.c_str());
   if (image_attributes != INVALID_FILE_ATTRIBUTES) {
     if ((image_attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
@@ -300,7 +355,7 @@ bool remove_staged_image_files(const PortableHelperServiceSpec& spec,
       return false;
   }
 
-  return detail::remove_recovery_record_then_directory(
+  if (!detail::remove_recovery_record_then_directory(
       spec.staging_directory,
       [&spec](std::string* action_error) {
         return remove_portable_helper_recovery_record(spec, action_error);
@@ -341,7 +396,28 @@ bool remove_staged_image_files(const PortableHelperServiceSpec& spec,
       [&spec](std::string* action_error) {
         return write_portable_helper_recovery_record(spec, action_error);
       },
-      error);
+      error))
+    return false;
+  return detail::remove_recovery_intent_after_directory_absent(
+      spec.staging_directory, intent_present,
+      [](const std::wstring& directory, bool* absent,
+         std::string* check_error) {
+        if (absent == nullptr)
+          return fail(check_error, "missing helper staging absence output");
+        *absent = false;
+        const DWORD attributes = GetFileAttributesW(directory.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES) return true;
+        const DWORD code = GetLastError();
+        if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) {
+          *absent = true;
+          return true;
+        }
+        return fail(check_error,
+            scm_error("GetFileAttributes(helper staging directory)", code));
+      },
+      [&spec](std::string* remove_error) {
+        return remove_portable_helper_recovery_intent(spec, remove_error);
+      }, error);
 }
 
 bool current_process_matches_parent(const PortableHelperProcessIdentity& expected,

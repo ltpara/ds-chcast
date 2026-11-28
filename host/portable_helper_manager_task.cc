@@ -45,8 +45,10 @@ struct PortableHelperElevatedManagerTask::State {
   std::mutex session_mutex;
   Phase phase = Phase::Starting;
   bool cancellation_requested = false;
+  bool cleanup_scheduled = false;
   std::string reason;
   std::shared_ptr<PortableHelperElevatedManagerSession> session;
+  LifecycleNotice lifecycle_notice;
   std::atomic<uint64_t> next_request_id{1};
 };
 
@@ -59,7 +61,8 @@ PortableHelperElevatedManagerTask::Start(
     PortableHelperLocalApprovalReceipt&& approval, uint32_t timeout_ms,
     PortableHelperElevatedManagerSession::Revalidate revalidate,
     std::string* error,
-    PortableHelperElevatedManagerSession::Launcher launcher) {
+    PortableHelperElevatedManagerSession::Launcher launcher,
+    LifecycleNotice lifecycle_notice) {
   if (error != nullptr) error->clear();
   if (timeout_ms == 0 || !revalidate || !approval) {
     if (error != nullptr)
@@ -68,6 +71,7 @@ PortableHelperElevatedManagerTask::Start(
   }
 
   auto state = std::make_shared<State>();
+  state->lifecycle_notice = std::move(lifecycle_notice);
   try {
     uint64_t seed = 0;
     if (!chast::secure_random(reinterpret_cast<uint8_t*>(&seed), sizeof(seed)) ||
@@ -79,17 +83,29 @@ PortableHelperElevatedManagerTask::Start(
     state->next_request_id.store(seed, std::memory_order_relaxed);
     auto task = std::shared_ptr<PortableHelperElevatedManagerTask>(
         new PortableHelperElevatedManagerTask(state));
+    auto process_notice = state->lifecycle_notice;
     std::thread worker(
         [state, approval = std::move(approval), timeout_ms,
-         revalidate = std::move(revalidate), launcher = std::move(launcher)]() mutable {
+         revalidate = std::move(revalidate), launcher = std::move(launcher),
+         process_notice = std::move(process_notice)]() mutable {
           std::unique_ptr<PortableHelperElevatedManagerSession> started;
           std::string start_error;
           bool succeeded = false;
           try {
-            auto guarded_revalidate = [state, revalidate](std::string* live_error) {
+            // The retained session owns this callback. A strong State capture
+            // would form State -> session -> callback -> State, leaking both
+            // the session and its process handle when Stop fails.
+            auto guarded_revalidate = [weak_state = std::weak_ptr<State>(state),
+                                       revalidate](std::string* live_error) {
+              const auto live_state = weak_state.lock();
+              if (!live_state) {
+                if (live_error != nullptr)
+                  *live_error = "the approved viewer task has ended";
+                return false;
+              }
               {
-                std::lock_guard lock(state->mutex);
-                if (state->cancellation_requested) {
+                std::lock_guard lock(live_state->mutex);
+                if (live_state->cancellation_requested) {
                   if (live_error != nullptr)
                     *live_error = "the approved viewer request was cancelled";
                   return false;
@@ -99,7 +115,8 @@ PortableHelperElevatedManagerTask::Start(
             };
             succeeded = PortableHelperElevatedManagerSession::Start(
                 std::move(approval), timeout_ms, std::move(guarded_revalidate),
-                &started, &start_error, std::move(launcher));
+                &started, &start_error, std::move(launcher),
+                std::move(process_notice));
           } catch (const std::exception& failure) {
             start_error = failure.what();
           } catch (...) {
@@ -144,11 +161,8 @@ PortableHelperElevatedManagerTask::Start(
             if (!next_manager_request_id(state->next_request_id, &request_id,
                                          &stop_error) ||
                 !retained->Stop(request_id, 10000, &stop_error)) {
+              report_cleanup_pending(state, stop_error);
               std::lock_guard lock(state->mutex);
-              if (!stop_error.empty()) {
-                state->reason += "; helper cleanup pending: ";
-                state->reason += stop_error;
-              }
               state->session = std::move(retained);
             }
           }
@@ -215,6 +229,7 @@ chast::ElevationState PortableHelperElevatedManagerTask::poll() {
 void PortableHelperElevatedManagerTask::commit() {}
 
 void PortableHelperElevatedManagerTask::cancel() {
+  bool schedule_cleanup = false;
   {
     std::lock_guard lock(state_->mutex);
     state_->cancellation_requested = true;
@@ -223,8 +238,30 @@ void PortableHelperElevatedManagerTask::cancel() {
       state_->phase = State::Phase::Cancelled;
     if (state_->reason.empty())
       state_->reason = "the approved viewer request was cancelled";
+    if (state_->session && !state_->cleanup_scheduled) {
+      state_->cleanup_scheduled = true;
+      schedule_cleanup = true;
+    }
   }
-  stop_session(state_);
+  if (!schedule_cleanup) return;
+
+  // CaptureFrame holds session_mutex while it waits for a bounded manager
+  // RPC. Cancellation is called from the viewer/control lifecycle path, so do
+  // not make that path wait for capture or Stop; the cleanup worker will
+  // serialize behind the in-flight RPC and still require Stop ACK + process
+  // exit before releasing the session.
+  try {
+    std::thread([state = state_] { stop_session(state); }).detach();
+  } catch (...) {
+    {
+      std::lock_guard lock(state_->mutex);
+      state_->cleanup_scheduled = false;
+    }
+    report_cleanup_pending(state_, "helper cleanup worker could not start");
+    // Thread creation failure is the last-resort path: attempt bounded cleanup
+    // synchronously rather than abandon an elevated manager without a stop.
+    stop_session(state_);
+  }
 }
 
 bool PortableHelperElevatedManagerTask::ready() const {
@@ -343,13 +380,33 @@ void PortableHelperElevatedManagerTask::stop_session(
   if (stopped) {
     std::lock_guard lock(state->mutex);
     if (state->session == session) state->session.reset();
+    state->cleanup_scheduled = false;
     return;
   }
 
-  std::lock_guard lock(state->mutex);
-  if (!stop_error.empty()) {
-    state->reason += "; helper cleanup pending: ";
-    state->reason += stop_error;
+  {
+    std::lock_guard lock(state->mutex);
+    state->cleanup_scheduled = false;
+  }
+  report_cleanup_pending(state, stop_error);
+}
+
+void PortableHelperElevatedManagerTask::report_cleanup_pending(
+    const std::shared_ptr<State>& state, const std::string& error) noexcept {
+  try {
+    const std::string detail = error.empty()
+        ? "manager cleanup was not confirmed" : error;
+    LifecycleNotice observer;
+    {
+      std::lock_guard lock(state->mutex);
+      if (!state->reason.empty()) state->reason += "; ";
+      state->reason += "helper cleanup pending: ";
+      state->reason += detail;
+      observer = state->lifecycle_notice;
+    }
+    if (observer) observer(detail);
+  } catch (...) {
+    // Cleanup reporting must never interfere with the security cleanup path.
   }
 }
 

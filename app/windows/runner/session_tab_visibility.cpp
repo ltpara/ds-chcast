@@ -11,7 +11,8 @@ void SessionTabVisibility::Register(const void* session, HWND window) {
   } else {
     existing->session = session;
   }
-  ShowWindow(window, session == active_ ? SW_SHOWNOACTIVATE : SW_HIDE);
+  // Show the current placement; SHOWNOACTIVATE would restore it to normal.
+  ShowWindow(window, session == active_ ? SW_SHOWNA : SW_HIDE);
 }
 
 void SessionTabVisibility::Remove(const void* session, HWND window) {
@@ -29,7 +30,7 @@ void SessionTabVisibility::SetActive(const void* session) {
       continue;
     }
     ShowWindow(it->window,
-               it->session == active_ ? SW_SHOWNOACTIVATE : SW_HIDE);
+               it->session == active_ ? SW_SHOWNA : SW_HIDE);
     ++it;
   }
 }

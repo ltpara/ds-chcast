@@ -55,6 +55,8 @@
 #include "chast/user_context.h"
 #include "elevation_handoff.h"
 #include "i18n.h"
+#include "display_recovery_text.h"
+#include "win/display_change_lease.h"
 #include "connections.h"
 #include "platform.h"
 #include "service.h"
@@ -816,12 +818,20 @@ class PortableHelperLocalApprovalTask final : public IElevationTask {
                 ? *error : "local approval receipt could not be issued";
             return false;
         }
+        const auto lifetime = g_app->lifetime;
         auto manager = chast::host::PortableHelperElevatedManagerTask::Start(
             std::move(receipt), 120000,
-            [request_context, lifetime = g_app->lifetime](std::string* live_error) {
+            [request_context, lifetime](std::string* live_error) {
                 return manager_elevation_request_is_live(
                     request_context, lifetime, live_error);
-            }, error);
+            }, error, {},
+            [request_context, lifetime](const std::string& lifecycle_message) {
+                std::lock_guard lifetime_lock(lifetime->mutex);
+                if (!lifetime->active || g_app == nullptr) return;
+                server_log("portable helper lifecycle notice for elevation request " +
+                    std::to_string(request_context.request_id) + ": " +
+                    lifecycle_message);
+            });
         if (!manager) {
             phase_ = Phase::Failed;
             reason_ = error && !error->empty()
@@ -2239,11 +2249,26 @@ void refresh_ui() {
     HostStatus status;
     if (g_app->server) {
         status = g_app->server->status();
+    } else {
+        const auto occupancy = DisplayChangeLease::observe();
+        status.display_recovery.modes_busy = occupancy.modes;
+        status.display_recovery.topology_busy = occupancy.topology;
+        status.display_recovery.occupancy_known = occupancy.known;
     }
     const bool running = g_app->server && g_app->server->running();
 
+    const auto recovery = chast::host::display_recovery_text(status.display_recovery);
     set_text(g_app->state_label, tr(L"状态：") + (g_app->server ? state_text(status.state, status)
-                                                           : std::wstring(tr(L"已停止"))));
+                                                           : std::wstring(tr(L"已停止"))) +
+             (recovery.empty() ? L"" : L" · " + recovery));
+    static std::wstring previous_recovery;
+    const auto recovery_detail = recovery + (status.display_recovery.reason.empty() ? L"" :
+                                             L" · " + widen(status.display_recovery.reason)) +
+        (status.display_recovery.topology_reason.empty() ? L"" : L" · " + widen(status.display_recovery.topology_reason));
+    if (recovery_detail != previous_recovery) {
+        if (!recovery_detail.empty()) append_log_line(recovery_detail);
+        previous_recovery = recovery_detail;
+    }
     set_text(g_app->peer_label,
              tr(L"查看器：") + (status.peer_address.empty() ? std::wstring(L"—")
                                                        : widen(status.peer_address)));
@@ -5954,7 +5979,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                         L"--autostart on|off  设置开机启动\n"
                         L"--service-settings  编辑服务安全设置（需要管理员）\n"
                         L"--service-network-settings  编辑服务连接设置（需要管理员）\n"
-                        L"--vdisplay <命令>   虚拟显示器：install --package <目录> [--count 1-4]、uninstall、set-count <0-4>、status（安装/卸载需要管理员）\n"
+                        L"--vdisplay <命令>   虚拟显示器：install --package <目录> [--count 1-4]、uninstall、set-count <0-4>、status、recover [--acknowledge-unchanged-install]（修改/恢复记录需要管理员）\n"
                         L"--firewall <端口> [隧道端口]  添加防火墙规则（含局域网发现 21129/UDP，需要管理员）"),
                         window_title(), MB_OK | MB_ICONINFORMATION);
             LocalFree(argv);

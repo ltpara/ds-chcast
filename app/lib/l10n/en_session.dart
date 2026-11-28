@@ -1,5 +1,13 @@
 /// English for the session page, toolbar, camera, chat, stats and terminal.
 const Map<String, String> kEnglishSession = <String, String>{
+  '主机仍有 {n} 项显示恢复未完成': '{n} host display restorations are still pending',
+  '暂时无法确认主机显示恢复状态': 'Host display recovery status is temporarily unknown',
+  '主机显示布局正在使用或恢复': 'The host display layout is in use or being restored',
+  '主机临时分辨率正在使用或恢复': 'Temporary host resolutions are in use or being restored',
+  '已保留主机外部显示更改': 'External host display changes were preserved',
+  '主机已完成 {n} 项分辨率恢复': 'The host completed {n} resolution restorations',
+  '本次主机运行：已恢复 {restored} 项，因外部更改跳过 {skipped} 项':
+      'During this host run: {restored} restored; {skipped} skipped to preserve external changes',
   '管理员应急访问': 'Administrator emergency access',
   '登录并连接': 'Sign in and connect',
   '管理员用户名': 'Administrator username',
@@ -18,8 +26,7 @@ const Map<String, String> kEnglishSession = <String, String>{
       'The tunnel agent did not return an emergency access ticket',
   '请求管理员权限': 'Request administrator access',
   '主机已取得管理员权限': 'The host has administrator access',
-  '主机已为此连接启动提权辅助会话':
-      'An elevated helper session is ready for this connection',
+  '主机已为此连接启动提权辅助会话': 'An elevated helper session is ready for this connection',
   '等待主机本地确认 UAC…': 'Waiting for local UAC approval on the host…',
   '主机正在取得管理员权限，即将重新连接…': 'The host is elevating; reconnecting shortly…',
   '主机本地取消了提权请求': 'The local elevation request was cancelled',
@@ -62,12 +69,10 @@ const Map<String, String> kEnglishSession = <String, String>{
   '清除快捷键': 'Clear shortcut',
   '按下 Ctrl、Alt 或 Shift 加一个按键；Esc 取消录制':
       'Press Ctrl, Alt, or Shift plus a key; Esc cancels recording',
-  '快捷键至少需要 Ctrl、Alt 或 Shift':
-      'A shortcut must include Ctrl, Alt, or Shift',
+  '快捷键至少需要 Ctrl、Alt 或 Shift': 'A shortcut must include Ctrl, Alt, or Shift',
   '此组合保留给系统或相对鼠标退出':
       'This combination is reserved by Windows or relative-mouse exit',
-  '此快捷键已分配给其他操作':
-      'This shortcut is already assigned to another action',
+  '此快捷键已分配给其他操作': 'This shortcut is already assigned to another action',
   '{denial}\n\n服务端说明：{reason}': '{denial}\n\nHost message: {reason}',
   '主机不允许隐私模式': 'The host does not allow privacy mode',
   '主机不支持发送 Ctrl+Alt+Del（托盘主机需改用服务运行）':
@@ -137,6 +142,7 @@ const Map<String, String> kEnglishSession = <String, String>{
       'Cannot change resolution: the session is not streaming or the host has not enabled input',
   '无法设置跟随：会话未在串流，或主机未开放输入':
       'Cannot set following: the session is not streaming or the host has not enabled input',
+  '设置跟随超时，请重试': 'Setting display following timed out. Please retry.',
   '无法跟随远程显示': 'Cannot follow the remote display',
   '无法跟随远程显示：{reason}': 'Cannot follow the remote display: {reason}',
   '无法切换隐私模式': 'Cannot toggle privacy mode',
@@ -223,6 +229,8 @@ const Map<String, String> kEnglishSession = <String, String>{
   '队列剩余 {p18} 个': '{p18} left in queue',
   '隐私模式': 'Privacy mode',
   '隐私模式已关闭：主机本地画面已恢复': 'Privacy mode off: the host display is visible again',
+  '隐私模式已开启：{reason}': 'Privacy mode on: {reason}',
+  '隐私模式已关闭：{reason}': 'Privacy mode off: {reason}',
   '隐私模式已开启：主机本地画面已被遮挡': 'Privacy mode on: the host display is blanked',
   '隐私模式未能切换': 'Privacy mode could not be toggled',
   '隧道 · {_tunnelPath}': 'Tunnel · {_tunnelPath}',
@@ -321,6 +329,11 @@ const Map<String, String> kEnglishSession = <String, String>{
   '显示器 {p1}': 'Display {p1}',
   '显示设置未应用': 'The display setting was not applied',
   '显示设置未应用：{reason}': 'The display setting was not applied: {reason}',
+  '显示布局操作已结束：{reason}': 'Display layout operation ended: {reason}',
+  '主机已完成 {n} 项显示布局恢复': 'The host completed {n} display layout restorations',
+  '显示布局：{reason}': 'Display layout: {reason}',
+  '本次主机运行：布局已恢复 {restored} 项，因外部更改跳过 {skipped} 项':
+      'This host run: {restored} layouts restored, {skipped} skipped for external changes',
   '显示或隐藏统计': 'Show or hide stats',
   '虚拟显示器与隐私设置': 'Virtual displays and privacy',
   '临时虚拟屏，断线后恢复原布局':
@@ -356,6 +369,11 @@ const Map<String, String> kEnglishSession = <String, String>{
   '正在接通主机麦克风…': 'Connecting to the host microphone…',
   '结束语音通话': 'End the voice call',
   '收听主机麦克风': 'Listen to the host microphone',
+  '语音输出不可用（点击结束，长按选择设备）':
+      'Voice output unavailable (click to end, long-press to pick a device)',
+  '结束语音通话（长按选择输出设备）': 'End the voice call (long-press to pick output device)',
+  '收听主机麦克风（长按选择输出设备）':
+      'Listen to the host microphone (long-press to pick output device)',
   '服务端默认': 'Host default',
   '跟随远程光标': 'Follow the remote cursor',
   '在主机上显示我的光标': 'Show my cursor on the host',

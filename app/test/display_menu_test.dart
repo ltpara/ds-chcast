@@ -71,7 +71,7 @@ void main() {
     bool audioNoiseSuppression = true,
     Future<List<ViewerMicrophoneDevice>> Function()? onLoadMicrophones,
     Future<void> Function(String)? onSelectMicrophone,
-    Future<void> Function(bool, bool)? onSetAudioProcessing,
+    Future<void> Function(bool?, bool?)? onSetAudioProcessing,
     bool specialKeysAvailable = false,
     ValueChanged<RemoteSpecialAction>? onSpecialAction,
     VoidCallback? onEditShortcuts,
@@ -1009,7 +1009,7 @@ void main() {
           onSelect: (int index) {},
           audioAec: true,
           audioNoiseSuppression: true,
-          onSetAudioProcessing: (bool aec, bool noise) async {
+          onSetAudioProcessing: (bool? aec, bool? noise) async {
             pickedAec = aec;
             pickedNoise = noise;
           },
@@ -1024,7 +1024,7 @@ void main() {
 
       await tester.tap(find.text('噪声抑制'));
       await tester.pumpAndSettle();
-      expect(pickedAec, isTrue);
+      expect(pickedAec, isNull);
       expect(pickedNoise, isFalse);
     },
   );
@@ -1041,7 +1041,7 @@ void main() {
         onSelect: (int index) {},
         audioAec: false,
         audioNoiseSuppression: true,
-        onSetAudioProcessing: (bool aec, bool noise) async {
+        onSetAudioProcessing: (bool? aec, bool? noise) async {
           pickedAec = aec;
           pickedNoise = noise;
         },
@@ -1061,7 +1061,7 @@ void main() {
     await tester.tap(find.text('回声消除'));
     await tester.pumpAndSettle();
     expect(pickedAec, isTrue);
-    expect(pickedNoise, isTrue);
+    expect(pickedNoise, isNull);
   });
 
   testWidgets('the volume menu stays inert when the host has no audio', (

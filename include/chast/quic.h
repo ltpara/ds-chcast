@@ -626,43 +626,45 @@ public:
     bool take_keyframe_request();
     // Pops the newest SwitchDisplay request the viewer sent. Only the newest
     // is kept: the host switches once, to where the viewer last pointed.
-    // Requires input permission on both ends; a request without it is
-    // dropped by the transport. The host answers each taken request with
-    // send_display_switch_result().
-    bool take_display_switch_request(uint16_t& display_index);
+    // Available to view-only desktop sessions. The host answers each taken
+    // request with send_display_switch_result(), echoing its request_id.
+    // Automatic follow events use request_id 0.
+    bool take_display_switch_request(uint16_t& display_index, uint64_t* request_id = nullptr, uint64_t* topology_revision = nullptr);
     // Answers a SwitchDisplay. Ok tells the viewer a StreamInfo follows (or
     // that the stream already shows that display); every other code leaves
     // the current stream up. `reason` is UTF-8 and is truncated to
     // kMaxDisplaySwitchReason bytes on a character boundary.
     Error send_display_switch_result(uint16_t display_index, DisplaySwitchCode code,
-                                     const std::string& reason = {});
+                                     const std::string& reason = {}, uint64_t request_id = 0);
     // Pops the newest ListDisplayModes request. The host answers it with
     // send_display_modes(). Only the newest request is kept, like the switch
     // slot above.
-    bool take_list_display_modes_request(uint16_t& display_index);
+    bool take_list_display_modes_request(uint16_t& display_index, uint64_t* request_id = nullptr, uint64_t* topology_revision = nullptr);
     // Sends one mode list answer. A refusal must carry no modes; the maker
     // drops them if the caller passes some.
     Error send_display_modes(const DisplayModeList& list);
+    Error send_display_recovery_state(const DisplayRecoveryState& state);
+    bool take_display_recovery_state(DisplayRecoveryState& state);
     // Pops the newest SetDisplayMode request. The host answers each taken
     // request with send_display_mode_result(). Requires input permission on
     // both ends; a request without it is dropped by the transport.
     bool take_set_display_mode_request(uint16_t& display_index, uint16_t& width,
-                                       uint16_t& height, uint16_t& refresh_hz);
+                                       uint16_t& height, uint16_t& refresh_hz, uint64_t* request_id = nullptr, uint64_t* topology_revision = nullptr);
     // Answers a SetDisplayMode. Ok tells the viewer a StreamInfo follows; every
     // other code leaves the current mode and stream in place. The mode is
     // echoed so the viewer can pair the answer with its request.
     Error send_display_mode_result(uint16_t display_index, uint16_t width, uint16_t height,
                                    uint16_t refresh_hz, DisplayModeCode code,
-                                   const std::string& reason = {});
+                                   const std::string& reason = {}, uint64_t request_id = 0);
     // Pops the newest SetDisplayFollow request. Only the newest is kept, like
     // the switch slot: the viewer's toggles describe the state it wants now.
     // Requires input permission on both ends; a request without it is dropped
     // by the transport. The host answers each taken request with
     // send_display_follow_state().
-    bool take_display_follow_request(uint8_t& flags);
+    bool take_display_follow_request(uint8_t& flags, uint64_t* request_id = nullptr);
     // Asks the host for the follow modes this viewer wants. Returns false when
     // the handshake is not complete or the host did not grant input.
-    Error request_display_follow(uint8_t flags);
+    Error request_display_follow(uint8_t flags, uint64_t request_id = 0);
     // Pops the newest show-cursor hint. Only the newest is kept: the host
     // overlay only needs the latest pointer position. Hints need no input
     // permission; they are draw-only and never reach the injector.
@@ -684,8 +686,9 @@ public:
     // Sends a temporary session annotation. Draw-only and available after the
     // handshake; the host may ignore it at its own policy.
     Error request_annotation(const AnnotationMessage& annotation);
-    // Pops the newest DisplayFollowState. The host sends it as the answer and
-    // unsolicited when it turns a mode off itself.
+    // Pops a follow reply or unsolicited notification in receive order. At
+    // most one latest tagged reply and one latest notification are retained.
+    // Nonzero request ids must match the latest sent request and complete once.
     bool take_display_follow_state(DisplayFollowState& state);
     // Answers SetDisplayFollow, or announces a host-initiated change. The
     // flags describe the modes in effect after the call; a code other than Ok
@@ -851,6 +854,11 @@ public:
     // edge for a UI that wants to explain the revocation.
     bool take_permission_update(PermissionMask& permissions);
     uint64_t permission_updates() const;
+    // Monotonic within a client connection. Unlike the coalesced mask above,
+    // this remembers a microphone revocation even if consent is restored
+    // before the UI/session worker polls again. Local capture must require
+    // a new user request after such a revocation.
+    uint64_t microphone_permission_revocations() const;
     // Waits for one complete access unit. Returns WaitTimeout when nothing
     // arrived in time, or Unavailable once the peer finished the video stream.
     Error receive_frame(FrameHeader& header, std::vector<uint8_t>& payload,
@@ -912,10 +920,16 @@ public:
     // Requires a desktop handshake, including view-only; the answer arrives through
     // take_display_switch_result(). On Ok a StreamInfo describing the new
     // output follows on the same control stream.
-    Error request_display_switch(uint16_t display_index);
+    // A tracked caller supplies a new nonzero request_id for every selection;
+    // only the latest sent id/target can complete, at most once. Zero keeps
+    // untracked replies and follow events available to diagnostic callers.
+    // An omitted topology revision snapshots the latest transport metadata.
+    // Queued callers must supply the revision captured at user admission,
+    // including zero; a production desktop host rejects obsolete revisions.
+    Error request_display_switch(uint16_t display_index, uint64_t request_id = 0, std::optional<uint64_t> topology_revision = std::nullopt);
     // v54 ordered add/sub/set subscription requests, available to view-only
     // desktop sessions too. Empty set stops all desktop video subscriptions.
-    Error request_capture_displays(const CaptureDisplaysRequest& request);
+    Error request_capture_displays(const CaptureDisplaysRequest& request, std::optional<uint64_t> topology_revision = std::nullopt);
     bool take_capture_displays_request(CaptureDisplaysRequest& request);
     Error send_capture_displays_result(const CaptureDisplaysResult& result);
     bool take_capture_displays_result(CaptureDisplaysResult& result);
@@ -947,13 +961,13 @@ public:
     // Pops the newest DisplaySwitchResult. The reason is the host's UTF-8
     // explanation, empty when it has none.
     bool take_display_switch_result(uint16_t& display_index, DisplaySwitchCode& code,
-                                    std::string& reason);
-    // Total DisplaySwitchResults received. Observation hook for tools.
+                                    std::string& reason, uint64_t* request_id = nullptr);
+    // Total DisplaySwitchResults accepted after correlation/deduplication.
     uint64_t display_switch_results() const;
     // Asks the host for the modes of one announced display. The answer
     // arrives through take_display_modes(). Listing works without input
     // permission; only request_set_display_mode() is gated.
-    Error request_display_modes(uint16_t display_index);
+    Error request_display_modes(uint16_t display_index, uint64_t request_id = 0, std::optional<uint64_t> topology_revision = std::nullopt);
     // Pops the newest DisplayModes answer. Like the switch answer, only the
     // newest matters; `list.display` says which output it describes.
     bool take_display_modes(DisplayModeList& list);
@@ -964,11 +978,11 @@ public:
     // take_display_mode_result(); on Ok a StreamInfo describing the new source
     // size follows on the same control stream.
     Error request_set_display_mode(uint16_t display_index, uint16_t width, uint16_t height,
-                                   uint16_t refresh_hz);
+                                   uint16_t refresh_hz, uint64_t request_id = 0, std::optional<uint64_t> topology_revision = std::nullopt);
     // Pops the newest DisplayModeResult, echoing the requested mode.
     bool take_display_mode_result(uint16_t& display_index, uint16_t& width, uint16_t& height,
                                   uint16_t& refresh_hz, DisplayModeCode& code,
-                                  std::string& reason);
+                                  std::string& reason, uint64_t* request_id = nullptr);
     // Total DisplayModeResults received. Observation hook for tools.
     uint64_t display_mode_results() const;
     // Asks the host to hide or restore its physical display. Requires the

@@ -1,6 +1,110 @@
 # W1 / S01–S02 Windows 原生进程联动验收
 
+2026-11-28 安装/停止/移除的迟到设备效果已接入独立监督：新增 **CDE1** 继承日志，安装器退出后仍等待完整 PnP/devnode 确认，父端退出/超时继续持有包锁和显示占用；Local pending 标记阻止旧恢复者在效果未明时恢复。最终关联 **9/9 PASS，126.43 秒**，新增效果进程 **15/15**、原安装器 **28/28**、扫描 **177 条断言**，拓扑 **62/62**；Windows Release **129.4 秒通过**。详见[设备效果交接记录](display-driver-effects-2026-11-28.md)。网络/既有格式仍 **v84 / CVD5 / CDG1 / CPM1**，另增 CDE1，主机/helper 须配套；清单/allowlist **131/88**。下一步为受保护的持久事务、全部恢复者失效后的接班、安装归属及终结结果；跨会话、完整回滚、真实驱动/服务及双机仍待，C02/H02 未整体完成，未提交/推送。以下为此前阶段记录。
+
+2026-11-28 安装/卸载命令监督与失败顺序已补齐：install/stop/remove 使用独立进程树监督，stop 未确认成功便停止，不再继续 remove；直接 provider 调用检查显示占用，CLI 共享原拓扑凭证，包锁跨命令及超时后的存活进程保留。专项 **3/3 PASS，5.28 秒**，关联 **5/5 PASS，114.22 秒**，共八个不同 CTest 项通过；安装器 **28/28 进程场景**、设备扫描 **172 条断言**、命令顺序 **13 个逻辑场景**，拓扑 **62/62**。Windows Release **112.3 秒通过**，详见[安装卸载监督记录](display-driver-lifecycle-2026-11-28.md)。下一步为迟到安装/停止/移除效果的日志与恢复归属、跨登录会话协调及失败回滚；当前不保证卸载完整回滚或全部恢复者丢失后的持久恢复。格式仍 **v84 / CVD5 / CDG1 / CPM1**，清单/allowlist **131/88**；真实驱动/服务及双机后置，C02/H02 未整体完成，未提交/推送。以下为此前阶段记录。
+
+2026-11-28 显示拓扑守护接班已实现：旧守护确认退出且父端恢复失败后，替代进程继承原 CVD5/CDG1 日志与占用；正常析构也可交接，状态查询继续只收取结果，成功保留配置不回滚。关联原生 **14/14 PASS，339.74 秒**；最后补齐初次 ready 超时拒绝写入后，定向 **4/4 PASS，84.61 秒**，拓扑累计 **62/62 进程场景**（接班 **12/12**），最终 Windows Release **14.5 秒通过**。详见[守护接班记录](display-topology-guardian-replacement-2026-11-28.md)。格式仍 **v84 / CVD5 / CDG1 / CPM1**；删除/安装回滚、全部恢复者同时丢失后的持久恢复、跨主机/重启与真实环境仍待，C02/H02 未整体完成，未提交/推送。以下为此前阶段记录。
+
+2026-11-28 增长迟到效果交接：三项首轮 **3/3 PASS，35.70 秒**，扩展五项 **5/5 PASS，36.81 秒**。安装器 **19/19**、扫描/目标 **170 条断言**，拓扑新增安装器退出后的 8 个延迟生效进程场景；另补正常单次/连续两次增长，Windows Release **59.3 秒通过**；最终关联原生 **14/14 PASS，314.32 秒**，无 skip，拓扑 **50/50 进程场景**（本轮 10 项交接场景），清单/allowlist 仍 **131/88**。真实测试进程配合内存 PnP/CCD，未修改真实驱动或显示，日志与范围见[专题](display-growth-late-effects-2026-11-28.md)。当前 **v84 / CVD5 / CDG1 / CPM1** 配套；删除/安装回滚、未知终结/守护接班与实环境仍待，未提交/推送。以下为此前阶段记录。
+
+2026-11-28 完整扫描最终关联原生 **14/14 PASS，294.64 秒**，完整主机 **223.12 秒**、扫描 **133 条断言**及既有安装器/拓扑/模式进程场景通过，无 skip；Windows Release **115.9 秒通过**。日志 `build/display-probe-final-native-tests-20261128.log` 与 `build/display-probe-final-ctest-detail-20261128.log`。测试进程无残留、差异空白检查通过，详见[扫描完整性专题](virtual-display-probe-completeness-2026-11-28.md)。
+
+2026-11-28 虚拟显示扫描：生产扫描代码加内存 SetupAPI/CM/注册表、注入等待时钟及生产 provider 拒绝路径，最终 **133 条断言**通过，含 **26 类读取/数据故障**。五项定向 **5/5 PASS，12.17 秒**，日志 `build/display-probe-provider-tests-20261128.log` 与 `build/display-probe-provider-detail-20261128.log`；本机额外只读扫描为未安装 usbmmidd。首次构建 GUID 重复定义属测试 include 问题，已修正，详见[专题](virtual-display-probe-completeness-2026-11-28.md)。清单/allowlist **131/88**，未运行真实安装器或修改显示，尚不证明驱动异步交接/删除回滚或实环境验收，未提交/推送。
+
+2026-11-28 安装器与创建恢复最终关联原生 **13/13 PASS，293.11 秒**，完整主机 **221.54 秒**、安装器 **14/14**、拓扑 **40/40**、持久模式 **33/33 进程场景**均通过，无 skip；Windows Release **110.1 秒通过**。日志 `build/display-growth-final-native-tests-20261128.log` 和 `build/display-growth-final-ctest-detail-20261128.log`。测试进程无残留，差异空白检查通过，完整范围见[安装器与创建恢复专题](display-installer-growth-recovery-2026-11-28.md)。
+
+2026-11-28 安装器与增长恢复：测试程序自己的安装器/后代/守护验证 **14/14 场景**；内存 CCD 加真实拓扑守护新增 **8 场景**，包含父进程退出后安装器继续创建、恢复须等待其结束，拓扑合计 **40/40**。最终定向 **2/2 PASS，12.10 秒**，日志 `build/display-growth-focused-tests-20261128.log`。此前启动前注入夹具错误与 Job 失去全部监督者的真实失败分别记录于[专题](display-installer-growth-recovery-2026-11-28.md)。清单/allowlist **130/87**；没有运行真实安装器/驱动或修改显示，尚不能证明异步 PnP 完成、删除回滚或真实环境验收，未提交/推送。
+
+2026-11-28 持久模式最终关联原生 **12/12 PASS，293.86 秒**，完整主机 **225.80 秒**、持久模式 **33/33 进程场景、4.30 秒**，无 skip；日志 `build/persistent-mode-final-native-tests-20261128.log`。差异空白检查通过，测试进程无残留，完整范围见下方持久分辨率专题。
+
+2026-11-28 持久分辨率双状态恢复：旧算法内存后端基线 **5 条失败断言**及守护退出/父端恢复拒绝 **1 个失败场景**已修复。真实测试父/守护进程与内存显示后端最终 **33/33 场景**，四项定向 **4/4 PASS，12.56 秒**，相关原生与 Windows Release **34.3 秒通过**。新增 CTest 后清单/allowlist **129/86**，网络 **v84**、拓扑 **CVD4**、持久模式 **CPM1**，见[专题与完整日志](persistent-display-mode-recovery-2026-11-28.md)。本轮没有操作真实显示/驱动/服务，也未重复 Flutter 单测、实际窗口或全量门禁；真实环境验收继续保留，未提交/推送。
+
+2026-11-28 自动附加最终关联原生 **11/11 PASS，284.73 秒**，其中完整主机 **220.96 秒**、拓扑专项 **32/32 进程场景**均通过，无 skip。日志 `build/display-attachment-final-native-tests-20261128.log`；差异空白检查通过、测试进程无残留，见[附加恢复专题](display-attachment-recovery-2026-11-28.md)。
+
+2026-11-28 自动附加事务：旧空桌面起点 **1 条失败基线**修复；内存 CCD/provider 与真实守护进程新增 **18 场景**，连同既有 **14 场景**共 **32/32 PASS**。首轮两条临时 owner 场景中托管写入次数夹具预期错误，修正后定向 **3/3 PASS，8.65 秒**。相关原生及 Windows Release **246.8 秒通过**；硬件验收工具只构建，未运行。网络 **v84 / CVD4** 配套，日志和剩余范围见[专题](display-attachment-recovery-2026-11-28.md)。本轮无 Dart UI 修改，未重跑 Flutter 测试/实际窗口或全量门禁；未改真实显示/驱动/服务，未提交/推送。
+
+2026-11-28 全拓扑状态最终关联原生 **18/18 PASS，302.57 秒**，包含完整主机 **222.96 秒**、主机拓扑 **12/12** 和守护进程 **14/14** 场景，无 skip。最终日志 `build/display-topology-status-final-native-tests-20261128.log`；差异空白检查通过，测试进程无残留。完整范围见[专题](display-topology-recovery-status-2026-11-28.md)。
+
+2026-11-28 全拓扑恢复状态：真实 HostServer/QUIC 加内存显示/媒体后端覆盖隐私/托管、恢复/跳过、显式/离开/停机 **12/12 场景 PASS，22.12 秒**；生产 CCD 恢复与真实守护子进程扩展为 **14/14**，新增无完成证据的退出码 0 拒绝成功及只读结果收取。首轮七项专项 **7/7，20.58 秒**；Flutter **152/152，77 秒**、六文件 analyze 和 Windows Release **341.4 秒通过**，中英文窄窗口截图已检查。协议 **v84 / CVD3**、CTest/allowlist **128/85**，完整日志及验收范围见[专题](display-topology-recovery-status-2026-11-28.md)。本轮未重跑实际窗口联动或全量门禁，未操作真实显示/驱动/服务，物理/双机仍待，未提交/推送。以下旧数字和版本为历史证据。
+
+2026-11-28 全拓扑恢复：旧实现分辨率/位置/旋转读回不一致误报成功的三条有效失败基线已修复。新增生产 CCD 代码/内存系统边界及真实守护进程验收，包含父进程写入前后退出、外部修改/换显示器、失败重试/重试中修改和父端恢复。早期五项专项 **5/5**、首轮关联原生 **9/9，241.09 秒**；扩展后最终 **9/9 PASS，239.15 秒**，新全拓扑专项含 **11/11** 进程场景；七个原生目标及 Windows Release **96.4 秒通过**。Flutter 新增成功释放说明/断开边界，夹具状态名错误修正后相关 **6/6**，最终两文件 **128/128，71 秒通过**；三文件 analyze 通过。CTest/allowlist **127/84**，协议 v83、守护 CVD2；完整证据及剩余范围见[专题](display-topology-recovery-ownership-2026-11-28.md)。本轮未操作真实显示/驱动/服务，未跑全量门禁或物理/双机，未提交/推送。以下为此前各轮记录。
+
+2026-11-28 显示恢复状态：活动连接切屏/订阅两种恢复失败的有效基线失败后修复，最终原生相关 **18/18 PASS，288.70 秒**；Flutter 四文件 **146/146 PASS，87 秒**，八文件 analyze 无问题，中英文窄窗口截图已检查。十二个原生目标及 Windows Release **365.0 秒通过**；新增原生查看端恢复消息专项，CTest/allowlist **126/83**，协议 **v83**。本机窗口首轮 **9.36 秒 FAIL**（标签悬停预检、原因未定），原生回归后单独复验 **21.20 秒 PASS**，B 解码 **18→339**，产物 `build/native-runtime-20261128-184732-82c8cce3/`；窗口验证不替代恢复故障验收。完整证据与失败分类见[专题](display-recovery-status-2026-11-28.md)。未改真实显示/驱动/服务/安全配置，未运行全量门禁，物理/双机仍待，未提交/推送。以下为此前各轮记录。
+
+2026-11-28 显示恢复协调：旧实现全拓扑占用期间仍允许模式写入的隔离进程基线失败，接入共同占用后通过；扩展三项定向 CTest **3/3 PASS，3.02 秒**，含十三种守护进程场景、32 次同时获取竞争和假 provider 零调用检查。九个原生目标及依赖守护构建通过，Windows Release **24.8 秒通过**；最终十四项相关回归 **14/14 PASS，273.87 秒**。日志 `build/display-recovery-coordination-native-tests-20261128.log`，完整边界见[专题](display-recovery-coordination-2026-11-28.md)。CTest/allowlist **125/82**、协议 v82；未改真实显示、未运行实际安装/卸载/隐私或全量门禁，真实驱动/服务/物理/双机仍待，未提交/推送。以下为此前各轮记录。
+
+2026-11-28 临时分辨率独立守护：真实子进程/匿名管道/内核占用/生产模式层，内存显示后端 **12/12 场景通过**，含写入前后强制终止隔离 owner、移交、外部变化、重试及争用；扩展 CTest **2/2，2.10 秒**。七个显式原生目标及依赖守护构建通过，Windows Release **76.5 秒通过**，最终相关十二项首轮 **11/12（272.12 秒）**，仅守护退出码检查缺查询权限；修正测试后专项 **3/3 轮 PASS（5.83 秒）**，生产实现未变；日志 `build/display-mode-guardian-native-tests-20261128.log`，详细证据和未验收范围见[专题](display-mode-independent-guardian-2026-11-28.md)。CTest/allowlist **125/82**、协议 v82；未改真实显示或运行全量门禁，真实驱动/服务/物理/双机仍待，未提交/推送。
+
+2026-11-28 模式恢复队列/多连接归属：两组有效生产主机故障基线均失败，最终新增 **10/10 场景通过**（真实 HostServer/QUIC、内存 OS/媒体）；模式专项连同此前十一组共 21 场景，亦在完整 host_parity 内，重叠不累加。六原生目标构建及 Windows Release **92.3 秒通过**，最终原生相关 **11/11 PASS，272.48 秒**（完整主机 196.52 秒、模式恢复专项 24.08 秒），日志 `build/host-mode-ownership-native-tests-20261128.log`。失败分类、握手修正和证据见[专题](display-mode-departed-recovery-2026-11-28.md)。CTest/allowlist 124/81、协议 v82；未重跑 Dart/实际窗口或全量门禁。停机预算不包含 QUIC 握手且无法中断阻塞驱动；跨进程恢复、物理/双机仍待，未提交/推送。
+
+2026-11-28 主机分辨率恢复使用真实 HostServer/QUIC/生产模式层与内存系统/媒体边界：七组基线 **5 PASS / 2 FAIL**，修复后七组通过，扩展专项 **11/11 场景通过**；最终原生相关 **11/11 PASS，246.98 秒**，完整 host_parity **183.33 秒**、新恢复专项 **11.50 秒**。六个原生目标构建及 Windows Release **70.5 秒通过**，日志 `build/host-mode-recovery-native-build-20261128.log`、`host-mode-recovery-native-tests-20261128.log`、`host-mode-recovery-flutter-release-20261128.log`。详细基线、场景与范围见[主机模式恢复专题](host-display-mode-recovery-2026-11-28.md)。CTest/allowlist **124/81**，协议 v82；专项也在完整 host_parity 内，重叠场景不累加。未重跑 Flutter/实际窗口或全量门禁，不改变真实显示模式；会话退出持续恢复、物理/双机仍待，未提交/推送。
+
+2026-11-28 临时分辨率恢复原生相关 **10/10 PASS，225.98 秒**，完整 host_parity 174.08 秒、新 display_mode 0.01 秒。新增测试直接编译生产模式代码、仅替换显示枚举/Win32读写边界，不改变物理输出；覆盖身份、外部模式/布局、竖屏、旧基准、驱动失败及读回失败，旧行为 21 条断言失败后修复为零失败。Windows Release **37.5 秒通过**；证据 `build/display-mode-ownership-native-tests-20261128.log`、`display-mode-ownership-complete-details-20261128.log`、`display-mode-ownership-flutter-release-20261128.log`，范围见[专题](display-mode-ownership-2026-11-28.md)。CTest/allowlist **123/80**，协议保持 v82。未重复 Flutter、未新增窗口或全量门禁，不以常规生产主机回归替代尚待的模式故障整链注入或物理/双机验收，未提交/推送。
+
+2026-11-28 手动选屏/关闭跟随顺序最终集成：最终源码 Flutter Release **41.0 秒通过**，`-Flutter -MultiWindowDisplay` **21.29 秒 PASS**，B 解码 **20→332**、十八个窗口布尔检查全部 true。证据 `build/native-runtime-20261128-155758-da767eb5/`。原生相关 **7/7 PASS，51.42 秒**；Flutter 八文件 **198/198，88 秒**，最后 mounted 补充后两项回执先后 **2/2**、analyze 无问题。跟随延迟/拒绝/超时由 Dart 和真实 loopback QUIC 原生专项覆盖；窗口项为逻辑双屏只读捕获，不代表物理显示或双机。协议保持 **v82**，CTest/allowlist 仍为 **122/79**，未运行全量门禁；失败过程及下一项模式恢复边界见[专题](display-follow-selection-order-2026-11-28.md)，未提交/推送。
+
+2026-11-28 v82 拓扑版本保护最终集成：配套主机/live probe/显示夹具重建及脚本内 Flutter Release **9.0 秒通过**，`-Flutter -MultiWindowDisplay` 实际窗口 **21.19 秒 PASS**；B 解码 **16→337**，父子隔离、全屏、拓扑/DPI、工作区和窗口状态十八个布尔检查全部 true。证据 `build/native-runtime-20261128-154026-35640e05/`。最终原生相关 **11/11 PASS，228.99 秒**（完整 host_parity 176.06 秒、新拓扑请求专项 1.90 秒），Flutter **162/162**、analyze 及最终独立 Release **314.3 秒通过**；CTest 注册 **122**、非破坏性 allowlist **79**，未运行全量门禁。**当前协议 v82，原生端及探针须成套更新，不能与 v79/v80/v81 混用**。窗口项为本机逻辑双屏只读捕获，旧请求/采集中重排另由原生/Dart 故障注入覆盖；不替代物理热插拔、真实分辨率或双机验收。失败分类与下一项跨命令顺序见[本轮专题](display-topology-request-boundaries-2026-11-28.md)，未提交/推送。以下 v81/v80 为历史记录。
+
+2026-11-28 v81 分辨率/模式列表/跟随关联切片最终集成：配套 host/探针重建及 Flutter Release **24.3 秒通过**，`-Flutter -MultiWindowDisplay` 实际窗口 **19.73 秒 PASS**，B 解码 **17→319**，父子隔离、全屏、拓扑/DPI、工作区和窗口状态字段全部 true。证据 `build/native-runtime-20261128-150440-ad95e5ae/`。相关原生首次 **10/10 PASS（224.37 秒）**；本地发送失败修复及处理屏障加强后重跑其中 **6/6 PASS（48.99 秒）**，不能合计为十六个独立用例。Flutter **154/154**、相关 analyze 通过；CTest 注册 **121**、非破坏性 allowlist **78**，未跑全量门禁。当前协议 **v81，原生主控/被控及探针须成套更新**。本机逻辑双屏只读捕获不代替物理分辨率/双机验收，完整证据与剩余事项见[本轮专题](display-mode-follow-correlation-2026-11-28.md)，未提交/推送。
+
+2026-11-28 v80 切屏切片实际窗口 **20.38 秒 PASS**：`build/native-runtime-20261128-142809-ebd9282b/`，B 解码 **21→351**，双标签独立窗口的父子隔离、全屏、拓扑/DPI、工作区及窗口状态字段均 true。脚本重建配套 host/探针后增量 Flutter Release **9.6 秒通过**，完整失败分类、回执专项与集成边界见[专题](display-switch-request-correlation-2026-11-28.md)。本机逻辑双屏只读捕获，不替代物理/双机，未运行全量门禁。
+
+2026-11-28 切屏回执关联：最终相关原生 **7/7 PASS，218.27 秒**，其中新 `viewer_display_switch_replies` **7.97 秒**，真实 pinned loopback QUIC 配合假解码器覆盖迟到/重复/未知/错目标、自动跟随及停止重连；生产 HostServer helper 断言成功/拒绝编号回传。Flutter 七文件 **146/146**，另一个新增成功场景 **1/1 PASS**，最终 Flutter analyze 与 Windows Release **306.9 秒通过**。协议升至 **v80，原生端须成套更新**；实际窗口及工具失败分类见[专题](display-switch-request-correlation-2026-11-28.md)。CTest **118**、非破坏性 allowlist **75**，未跑全量门禁。
+
+2026-11-28 显示边界最终窗口 **24.19 秒 PASS**：复验先出现普通位置丢失/最小化被恢复，经六条原生失败断言定位为可见性同步恢复窗口状态；修复后原生 **6/6 PASS，1.23 秒**，重建 Release 后窗口所有字段通过。产物 `build/native-runtime-20261128-135810-5aa19a0c/`，完整失败分类见[专题](display-control-session-boundaries-2026-11-28.md)。没有用额外等待掩盖失败，没有修改关闭路径；物理显示/双机与全量门禁仍待。
+
+2026-11-28 显示操作会话边界：有效 Flutter 基线 **9 PASS / 51 FAIL**，相关八文件 **182/182 PASS**；最后补齐订阅忙碌时新窗口/跟随两场景后，显示七文件 **142/142 PASS，50 秒**，analyze 无问题、最终 Release **41.5 秒通过**。第一轮实际双标签/独立窗口 **24.14 秒 PASS**，证据 `build/native-runtime-20261128-134751-81348a80/`，B 解码 **21→327**；最终窗口复验结果及完整失败分类见[显示边界专题](display-control-session-boundaries-2026-11-28.md)。模拟延迟方法通道覆盖旧请求，实际窗口覆盖编译/集成，两者不替代真实显示模式/虚拟驱动验收。未新增 CTest 注册/allowlist 项，未跑全量门禁。
+
+2026-11-28 普通独立窗口工作区最终回归：原生 **6/6 PASS，0.76 秒**（含 **861 个几何组合**），Release **13.5 秒通过**，实际双标签/独立窗口 **20.34 秒 PASS**。标题栏离屏经显示变化及工作区通知恢复、保留 640×480 和容器位置，最大化/最小化/还原状态保持；此前全屏及父子隔离字段均 true，B 解码 **20→326**。证据 `build/native-runtime-20261128-132938-67c81e7e/`，旧 Release **27.08 秒失败**及几何/脚本状态等待失败分别记录于[专题](display-workarea-recovery-2026-11-28.md)。未修改系统显示配置或任务栏；CTest 117、allowlist 74，未跑全量门禁。
+
+2026-11-28 全屏拓扑/DPI 最终回归：原生 **6/6 PASS，0.75 秒**，Release **41.6 秒通过**，实际双标签/独立屏幕 **20.05 秒 PASS** 后，同一构建追加两轮 **20.43/18.43 秒 PASS**，合计连续 **3/3 轮通过**。新增容器/独立窗口拓扑恢复及 DPI 保持四项字段均 true，原父断开/兄弟解码也通过。证据 `build/native-runtime-20261128-131643-7cb37aa6/`、`build/fullscreen-topology-window-repeat-20261128/`；8 条原生失败基线、实际 640×480 失败和自动化前置失败分开记录于[专题](fullscreen-topology-recovery-2026-11-28.md)。未改物理显示设置、系统缩放或关闭路径；CTest 117、allowlist 74，未跑全量门禁。
+
+2026-11-28 全屏窗口归属最终验证：原生 **5/5 PASS，0.59 秒**，Flutter **23/23 PASS**、analyze 无问题，Windows Release **72.1 秒通过**。旧 Release 全屏后容器保持原尺寸的 **22.79 秒失败**基线修复后，`-Flutter -MultiWindowDisplay` **17.34 秒 PASS**：跨标签全屏/退出/恢复位置、独立屏幕全屏隔离及原父连接断开/兄弟解码检查均通过，B 解码 **20→279**。证据 `build/native-runtime-20261128-125732-a21416cf/`，失败分类和范围见[全屏记录](fullscreen-window-ownership-2026-11-28.md)。CTest 117、allowlist 74；未修改关闭路径、未跑物理拓扑/DPI 或全量门禁。
+
+2026-11-28 共享采集恢复原生定向 **14/14 PASS，63.22 秒**。旧行为下 `audio` 2 条、`shared_loopback` 11 条断言失败；修复后代次发布、无新包时双订阅清理、取包恢复前/后两种竞态、短过期前缀及长过期队列有界排空通过，原有转发/媒体恢复/会话隔离继续通过。Windows Release **94.2 秒通过**、diff 检查通过；日志 `build/shared-capture-generation-final-tests-20261128.log`、`shared-capture-generation-final-details-20261128.log`、`shared-capture-generation-flutter-release-20261128.log`，详见[共享恢复记录](shared-audio-capture-recovery-2026-11-28.md)。使用真实共享层与内存采集源，实际 WASAPI 接线经编译；物理驱动恢复仍待。本轮无新增窗口专项或全量门禁。
+
+2026-11-28 采集恢复边界原生定向 **14/14 PASS，63.70 秒**。新增真实 libopus/合成 PCM 回归在旧行为下 20 条失败，修复后单/双声道、短/长/倒退时间边界、独立 payload 对照、队列计数和 flush 终态均通过；共享采集/转发及原媒体生命周期、设备恢复、语音/播放参考/会话隔离回归继续通过。Windows Release **92.7 秒通过**，diff 检查通过；日志 `build/capture-boundary-final-tests-20261128.log`、`capture-boundary-final-details-20261128.log`、`capture-boundary-flutter-release-20261128.log`，详见[恢复边界记录](audio-capture-boundaries-2026-11-28.md)。CTest 116、安全 allowlist 74，实际驱动中断/热插拔仍待；没有把下方此前的窗口结果计作本切片新验收。
+
+2026-11-28 采集时序修复后 `-Flutter -MultiWindowAudio` **11.19 秒 PASS**，静音/解码及 awake lease 隔离通过；证据 `build/native-runtime-20261128-120311-cd8dd562/`，脚本内增量 Release 构建 7.9 秒。与下述十二项原生时序/媒体测试分别证明集成和模拟故障范围，见[采集时间专题](audio-capture-timing-2026-11-28.md)。
+
+2026-11-28 C03 采集时序定向 **12/12 PASS，62.60 秒**，Windows Release **106.0 秒通过**。新增 `audio_capture_timing` 验实际 QPC 配对、错误标志回退、纯换算及真实 libswresample 44.1/96→48 kHz；DSP 延迟处理新增 7 条失败基线后通过逐样本 oracle/ERLE/双讲与不连续检查。日志 `build/capture-timing-final-tests-20261128.log`、`capture-timing-final-details-20261128.log`，详见[采集时间记录](audio-capture-timing-2026-11-28.md)。CTest 116 项、安全 allowlist 74；无实际音频端点/录音/播放，未跑全量门禁。
+
+2026-11-28 播放参考修复后 `-Flutter -MultiWindowAudio` **10.78 秒 PASS**，静音隔离/持续解码和 awake lease 首断/末断通过；证据 `build/native-runtime-20261128-114355-c3504c98/`，脚本内增量 Release 构建 7.9 秒。该项与下述原生参考/DSP 测试范围分开，完整记录见[播放参考专题](viewer-playback-reference-2026-11-28.md)。
+
+2026-11-28 C03 播放参考原生定向 **10/10 PASS，63.83 秒**：新增 `viewer_playback_reference` 五场景，检查实际播放才供给 AEC、双路混合、静音独立、失败/切换/停止及迟到回调；另补默认时序的短回声/双讲可失败回归。Windows Release **115.9 秒通过**；日志 `build/playback-reference-final-tests-20261128.log`、`playback-reference-final-details-20261128.log`。失败前 22 条参考断言及 2 条时序断言、修复后 ERLE 27.29 dB/双讲相关性 0.994 见[播放参考记录](viewer-playback-reference-2026-11-28.md)。CTest 115 项、安全 allowlist 74，使用合成信号/内存设备，不等于物理声学或全量发布验收。
+
+2026-11-28 C03 语音输出专项：新增 `viewer_voice_output` 九场景，修正两处异步即时断言后连续 **3/3 轮 PASS，28.98 秒**；五项既有会话/媒体/设备/音视频回归通过。原六项批次语音曾失败，不能写成同批 6/6 PASS，原日志和最终复验见[语音记录](voice-output-following-2026-11-28.md)。Flutter **123/123**、本地化 **7/7**、analyze 和 Windows Release（86.2 秒）通过；实际 `-Flutter -MultiWindowAudio` **10.90 秒 PASS**，证据 `build/native-runtime-20261128-112833-a187ab67/`。语音故障/切换用合成静音和内存端点，实际窗口项仅证明正常音频/租约隔离。CTest 114 项、安全 allowlist 74，未跑全量发布门禁或物理设备/双机验收。
+
+2026-11-28 设备恢复最终窗口复验：`-Flutter -MultiWindowAudio` **10.99 秒 PASS**，静音隔离、持续解码及 awake lease 首断/末断检查通过。证据 `build/native-runtime-20261128-111210-7835bb95/`，实际脚本内 Release 构建 52.6 秒通过。该项仍使用合成静音与丢弃输出 sink，九种设备更新/失败场景由下述原生专项独立验证。
+
+2026-11-28 C03 设备选择/输出恢复定向 **5/5 CTest PASS，38.56 秒**，新增 `viewer_media_device_updates` 四场景及 `viewer_audio_output_recovery` 五场景，使用内存端点/合成静音，不操作真实音频设备。Flutter **105/105 PASS**、analyze 无问题，Windows Release **78.3 秒通过**。日志 `build/media-device-final-tests-20261128.log`、`build/media-device-final-details-20261128.log`；失败基线见[恢复记录](audio-device-recovery-2026-11-28.md)。CTest 113 项，安全 allowlist 74，未跑全量门禁。
+
+2026-11-28 原生媒体修复后的实际双标签复验 **10.44 秒 PASS**：静音隔离、持续解码及 awake lease 首断/末断释放通过。证据 `build/native-runtime-20261128-105616-c1775f75/`；脚本首轮 PATH 缺少 Flutter 的环境失败已在进程内修正后重跑，未改系统 PATH。该 UI 专项与下述十二场景原生假端点测试分别证明集成及取消边界，不能替代真实麦克风/音质验收。
+
+2026-11-28 C03 原生媒体生命周期定向 **6/6 CTest PASS，36.37 秒**；新增 `viewer_media_lifecycle` 用内存采集器/播放器覆盖十二场景，检查旧设备不启动、正常新请求仍可用、重连保持关闭及 Stop 清理。传输层计数回归覆盖被最新权限合并的撤权历史。Windows Release **125.3 秒通过**，CTest 总数 111，安全 allowlist 仍为 74。证据 `build/media-lifecycle-final-tests-20261128.log`、`build/media-lifecycle-final-details-20261128.log` 和 `build/media-lifecycle-flutter-release-20261128.log`；失败基线和范围见[专项记录](native-media-lifecycle-2026-11-28.md)。未运行全量发布门禁。
+
+2026-11-28 C03 单项媒体设置补齐后，`viewer_session_isolation` 新增同引擎 64 轮并发单开关合并、成组更新期间 7,859 次一致快照、空更新/停止后拒绝和兄弟状态保持；与 `audio_dsp`、`display_window_access` **3/3 PASS**。Flutter 相关 **101/101**、analyze 通过，Release 构建 78.3 秒；`-Flutter -MultiWindowAudio` **10.83 秒 PASS**。证据 `build/media-patch-native-details-20261128.log` 与 `build/native-runtime-20261128-102809-41203fee/`；菜单、原生并发和实际静音生命周期分别验证，范围见[媒体专题](media-control-session-boundaries-2026-11-28.md)。真实声学/物理设备与双机仍待。
+
+2026-11-28 C03 媒体菜单归属修复后，`-Flutter -MultiWindowAudio` **11.11 秒 PASS**：A/B 静音互不串用、合成音频持续解码、首断保留兄弟 awake lease 和末断释放全部租约通过。主机/探针/音频夹具及 Flutter Release 构建通过（Flutter 35.4 秒）。证据 `build/native-runtime-20261128-101932-a9092710/acceptance.log`、`flutter-tab-audio-1020729040/`。菜单迟到/撤权/重连边界由 Flutter fault injection 验证，相关 **132/132** 加补充 **4/4**；范围见[媒体专题](media-control-session-boundaries-2026-11-28.md)。合成 audio sink 丢弃输出，真实声音/AEC/设备切换仍待。
+
+2026-11-28 UIA 焦点等待修正：`CHAST_NATIVE_HEADER_FOCUS_REPETITIONS=1..8`（默认 1）重复本地栏两入口/两方向检查；不改变既有 60 秒超时。仅 UIA 调用后允许目标子控件的短暂前台过渡，最终须连续两次确认宿主前台及精确焦点；模拟拒绝/超时回归 **11/11 PASS**。重复数 8 与 `-Flutter -MultiWindow -MultiWindowInput -LocalIme` 组合 **47.73 秒 PASS**，真实捕获一次瞬态并恢复，32 次快捷键零主机按键；Release 构建通过。失败基线、范围与复跑说明见[焦点记录](header-uia-focus-settling-2026-11-28.md)，最终证据 `build/native-runtime-20261128-100601-fcb6e8b8/`。主机 dry-run，未运行全量发布门禁。
+
+2026-11-28 C04 新增 `-SpecialKeys`：要求 `-Flutter -MultiWindow -MultiWindowInput`，点击实际菜单验证 Win、Alt+Tab、Alt+F4、Ctrl+Shift+Esc，不向本机注入这些 OS 组合。Go 按原始 host dry-run trace 独立核对四组 HID 按下/松开及修饰位。最终与 `-LocalIme -SendText` 组合 **53.84 秒 PASS**，Release 构建通过；证据 `build/native-runtime-20261128-095617-25cd80a4/acceptance.log`、`run-1855478973/`。前轮标签 UIA 前台异常仍未定位，新校验器 BOM 失败已修复并有 9 子项回归；详情见[特殊组合键记录](special-keys-session-boundaries-2026-11-28.md)。主机始终 dry-run，实际设备/应用和双机验收仍待。
+
+2026-11-28 C04 慢停止/聊天焦点修复后的组合：`-Flutter -MultiWindow -MultiWindowInput -LocalIme -SendText` **43.62 秒 PASS**，主机/探针与 Flutter Release 构建通过（Flutter 33.2 秒）。正常三模式、输入法/发送文本和多标签输入/录制隔离同次通过，布局/IME 状态恢复，主机 dry-run。证据 `build/native-runtime-20261128-093733-cd392f93/acceptance.log`、`run-1021632014/`。慢停止及聊天焦点由 widget 故障注入覆盖，详见[键盘边界记录](keyboard-mode-session-boundaries-2026-11-28.md)。未完成物理设备、应用互通和双机验收。
+
+2026-11-28 C04 键盘模式归属修复后的最新组合：`-Flutter -MultiWindow -MultiWindowInput -LocalIme -SendText` **47.79 秒 PASS**。主机/探针及 Flutter Release 构建通过（Flutter 33.2 秒）；正常模式切换、输入法/发送文本、多标签输入与录制隔离均通过，主机始终 dry-run。证据 `build/native-runtime-20261128-092655-53c16860/acceptance.log`、`run-1750023413/`。迟到回执/交叠请求由 widget 回归覆盖，详见[键盘模式归属记录](keyboard-mode-session-boundaries-2026-11-28.md)。物理设备、实际应用互通及双机验收仍待。
+
+2026-11-28 C04 设置归属修复后的实际窗口组合回归：`-Flutter -MultiWindow -MultiWindowInput -LocalIme -SendText` **42.46 秒 PASS**，同次验证输入法、发送文本、标签焦点/持键释放/后台输入拒绝和逐标签录制隔离。主机及探针 Release 构建通过，Flutter Windows Release **32.7 秒**。证据 `build/native-runtime-20261128-091548-1a89e3b9/acceptance.log`、`run-1917339859/`；主机始终 dry-run，未读写用户剪贴板。设置连接替换本身由 widget 回归覆盖，见[设置归属记录](session-view-preferences-2026-11-28.md)。不代表物理设备、实际应用剪贴板或双机验收。
+
+2026-11-28 C04 新增 `-SendText` 显式专项：`tools/test-native-runtime.ps1 -BuildDirectory build\root -Flutter -MultiWindow -MultiWindowInput -SendText`。真实发送文本对话框的预览/取消和 Unicode/换行/空白确认通过，正式入口 **36.96 秒 PASS**；Go 按事件区间独立核对主机 dry-run trace，同时通过既有多标签输入/录制隔离。系统剪贴板保持未读写，不执行主机 OS 输入。运行证据、会话边界修复及剩余应用互通范围见[发送文本验收](send-text-acceptance-2026-11-28.md)。
+
+2026-11-28 新增 C04 本地输入法专项入口：`tools/test-native-runtime.ps1 -BuildDirectory build\root -Flutter -MultiWindow -MultiWindowInput -LocalIme`。要求已有 US/German/中文布局及 Caps Lock 关闭，只切换隔离查看端线程并恢复原布局/IME 状态。真实 Flutter→QUIC→host dry-run 验证文字/Enter 顺序、中文/emoji、德语 AltGr/死键、中文确认和失焦取消；不执行主机 OS 输入注入。场景、通过/失败证据与边界见[本地输入法记录](local-keyboard-ime-2026-11-09.md)。未加 `-LocalIme` 时原输入验收不增加布局依赖。
+
 原记录日期：2026-11-17；补测日期：2026-11-18。原记录分支 `codex/s03-role-console-2026-11-17`、基线 `202a228`；Flutter 补测在 HEAD `f4e5d3b` 的当前工作区执行，未提交、推送或切换分支。
+
+2026-11-28 在当前工作区以 `tools/test-native-runtime.ps1 -BuildDirectory build\root -Browser` 复验。真实无头 Chrome 进入隔离内嵌管理台，按 connection ID 操作目标 QUIC 会话并确认断开；真实本机托盘主机/tunnel 完成断开，签名 `confirmed_absent` 回执被接受，另一 QUIC 会话仍 active。之后同一运行还通过控制面回执不可用时完成断开、代理重启上传持久回执、主机崩溃后的 runtime 隔离、受管 3/4 与策略撤回后本地 2/3 会话上限检查。`TestWindowsNativeRuntimeAcceptance` 155.42 秒 PASS。日志：`build/native-runtime-20261128-021744-fcfc4817/acceptance.log`；运行产物：`build/native-runtime-20261128-021744-fcfc4817/run-647202588/`。这是合成账号与 loopback QUIC/API 的一机验收，不证明 Flutter 视频会话、双机/跨网、真实 SCM/UAC 或桌面输入。
 
 ## 1. 结论与范围
 

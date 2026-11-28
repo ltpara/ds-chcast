@@ -687,6 +687,9 @@ class ViewerStatus {
     this.microphoneError = '',
     this.voiceAuthorized = false,
     this.voiceEnabled = false,
+    this.voicePlaybackEnabled = false,
+    this.voiceDevice = '',
+    this.voiceDeviceName = '',
     this.voicePending = false,
     this.voicePackets = 0,
     this.voiceDropped = 0,
@@ -742,14 +745,40 @@ class ViewerStatus {
     this.displaySwitches = 0,
     this.displaySwitchFailures = 0,
     this.displaySwitchError = '',
+    this.displaySwitchRequestId = 0,
+    this.displaySwitchIndex = kViewerDisplayAuto,
+    this.displaySwitchCode = 0,
     this.displayModes = const <ViewerDisplayMode>[],
     this.displayModesDisplay = 0,
     this.displayModesCode = 0,
     this.displayModesError = '',
+    this.displayTopologyRevision = 0,
+    this.displayModesTopologyRevision = 0,
+    this.displayModesRequestId = 0,
+    this.displayModeRequestId = 0,
+    this.displayModeIndex = 0,
+    this.displayModeCode = 0,
+    this.displayFollowRequestId = 0,
+    this.displayFollowRequestFlags = 0,
+    this.displayFollowRequestCode = 0,
+    this.displayFollowRequestError = '',
+    this.displayFollowNotifications = 0,
     this.displayModeLists = 0,
     this.displayModeChanges = 0,
     this.displayModeFailures = 0,
     this.displayModeError = '',
+    this.displayRecoveryReceived = false,
+    this.displayRecoveryPending = 0,
+    this.displayRecoveryRestored = 0,
+    this.displayRecoverySkipped = 0,
+    this.displayTopologyPending = 0,
+    this.displayTopologyRestored = 0,
+    this.displayTopologySkipped = 0,
+    this.displayTopologyError = '',
+    this.displayRecoveryError = '',
+    this.displayModesBusy = false,
+    this.displayTopologyBusy = false,
+    this.displayOccupancyKnown = false,
     this.displayFollowFlags = 0,
     this.displayFollowCode = 0,
     this.displayFollowError = '',
@@ -1135,11 +1164,14 @@ class ViewerStatus {
   final String microphoneError;
 
   /// Voice call with the host microphone. [voiceAuthorized] mirrors the host
-  /// permission; [voiceEnabled] means the call is up and the host's Opus
-  /// packets are being played; [voicePending] covers the request round trip.
+  /// permission; [voiceEnabled] means the call is established, while
+  /// [voicePlaybackEnabled] reports local playback. [voicePending] covers the request round trip.
   /// A refusal or a host-initiated close explains itself in [voiceError].
   final bool voiceAuthorized;
   final bool voiceEnabled;
+  final bool voicePlaybackEnabled;
+  final String voiceDevice;
+  final String voiceDeviceName;
   final bool voicePending;
   final int voicePackets;
   final int voiceDropped;
@@ -1254,14 +1286,20 @@ class ViewerStatus {
   final String chatError;
 
   /// Display switches the host accepted this session, and the refusals the
-  /// engine saw (including requests it could not send), with the host's reason
+  /// engine accepted as current (including requests it could not send), with the host's reason
   /// for the most recent refusal (cleared by an accepted switch). A refused
   /// switch leaves the current stream up; the page explains it and puts the
-  /// picker back on [streamedDisplayIndex]. The page compares both counters
-  /// with the previous poll so two identical reasons still read as two events.
+  /// picker back on [streamedDisplayIndex]. Completion is paired using
+  /// [displaySwitchRequestId] and [displaySwitchIndex], not these counters.
   final int displaySwitches;
   final int displaySwitchFailures;
   final String displaySwitchError;
+
+  /// Caller request tag and target of the latest completed explicit switch.
+  /// A host follow event or older request cannot acknowledge a newer choice.
+  final int displaySwitchRequestId;
+  final int displaySwitchIndex;
+  final int displaySwitchCode;
   final List<ViewerDisplay> displays;
 
   /// True when the host is streaming the union of [displays] as one picture.
@@ -1273,22 +1311,49 @@ class ViewerStatus {
   /// describes, and the host's DisplayModeCode (0 = Ok) with its reason. A new
   /// answer replaces the previous list even when it is a refusal, so the page
   /// checks [displayModesDisplay] against [streamedDisplayIndex] before using
-  /// it. [displayModeLists] counts answers, so the page can wait for its own
-  /// request.
+  /// it. [displayModesRequestId] identifies the caller's query;
+  /// [displayModeLists] counts accepted answers.
   final List<ViewerDisplayMode> displayModes;
   final int displayModesDisplay;
   final int displayModesCode;
   final String displayModesError;
+
+  /// Connection-scoped output identity/layout revision and mode-cache owner.
+  final int displayTopologyRevision;
+  final int displayModesTopologyRevision;
+  final int displayModesRequestId;
+  final int displayModeRequestId;
+  final int displayModeIndex;
+  final int displayModeCode;
+  final int displayFollowRequestId;
+  final int displayFollowRequestFlags;
+  final int displayFollowRequestCode;
+  final String displayFollowRequestError;
+  final int displayFollowNotifications;
   final int displayModeLists;
 
   /// Mode changes the host accepted, and the refusals the engine saw
   /// (including requests it could not send), with the host's reason for the
   /// most recent refusal (cleared by an accepted change). A refusal leaves the
-  /// picture as it was. The page compares both counters with the previous poll
-  /// so two identical reasons still read as two events.
+  /// picture as it was. [displayModeRequestId] and [displayModeIndex] identify
+  /// the completed request; the counters are observations.
   final int displayModeChanges;
   final int displayModeFailures;
   final String displayModeError;
+
+  /// Listener-wide recovery, not an acknowledgement of this page's request.
+  final bool displayRecoveryReceived;
+  final int displayRecoveryPending;
+  final int displayRecoveryRestored;
+  final int displayRecoverySkipped;
+  final int displayTopologyPending;
+  final int displayTopologyRestored;
+  final int displayTopologySkipped;
+  final String displayTopologyError;
+  final String displayRecoveryError;
+  final bool displayModesBusy;
+  final bool displayTopologyBusy;
+  final bool displayOccupancyKnown;
 
   /// Automatic display following. Bit 0 follows the host's pointer and bit 1
   /// its foreground window ([ViewerDisplayFollow]). The flags are what the
@@ -1447,8 +1512,10 @@ class ViewerStatus {
   double get downloadProgress => downloadSize <= 0
       ? 0.0
       : (downloadReceived / downloadSize).clamp(0.0, 1.0);
-  // The speaker button and the overlay's audio row need a live local pipeline.
-  bool get acceptsAudio => audioEnabled && isLive;
+  // A local endpoint failure must leave the controls needed to recover it.
+  // Muting remains a preference for the next successfully opened player.
+  bool get acceptsAudio => (audioAnnounced || audioEnabled) && isLive;
+  bool get acceptsAudioOutput => acceptsAudio || acceptsVoiceCall;
   // The microphone button needs a live session and the host's microphone bit.
   bool get acceptsMicrophone =>
       isLive && (permissions & ViewerPermission.microphone) != 0;
@@ -1783,6 +1850,10 @@ class ViewerStatus {
       microphoneError: asString(map['microphoneError']),
       voiceAuthorized: map['voiceAuthorized'] == true,
       voiceEnabled: map['voiceEnabled'] == true,
+      voicePlaybackEnabled:
+          (map['voicePlaybackEnabled'] ?? map['voiceEnabled']) == true,
+      voiceDevice: asString(map['voiceDevice']),
+      voiceDeviceName: asString(map['voiceDeviceName']),
       voicePending: map['voicePending'] == true,
       voicePackets: asInt(map['voicePackets']),
       voiceDropped: asInt(map['voiceDropped']),
@@ -1840,14 +1911,42 @@ class ViewerStatus {
       displaySwitches: asInt(map['displaySwitches']),
       displaySwitchFailures: asInt(map['displaySwitchFailures']),
       displaySwitchError: asString(map['displaySwitchError']),
+      displaySwitchRequestId: asInt(map['displaySwitchRequestId']),
+      displaySwitchIndex: map['displaySwitchIndex'] == null
+          ? kViewerDisplayAuto
+          : asInt(map['displaySwitchIndex']),
+      displaySwitchCode: asInt(map['displaySwitchCode']),
       displayModes: List<ViewerDisplayMode>.unmodifiable(displayModes),
       displayModesDisplay: asInt(map['displayModesDisplay']),
       displayModesCode: asInt(map['displayModesCode']),
       displayModesError: asString(map['displayModesError']),
+      displayTopologyRevision: asInt(map['displayTopologyRevision']),
+      displayModesTopologyRevision: asInt(map['displayModesTopologyRevision']),
+      displayModesRequestId: asInt(map['displayModesRequestId']),
+      displayModeRequestId: asInt(map['displayModeRequestId']),
+      displayModeIndex: asInt(map['displayModeIndex']),
+      displayModeCode: asInt(map['displayModeCode']),
+      displayFollowRequestId: asInt(map['displayFollowRequestId']),
+      displayFollowRequestFlags: asInt(map['displayFollowRequestFlags']),
+      displayFollowRequestCode: asInt(map['displayFollowRequestCode']),
+      displayFollowRequestError: asString(map['displayFollowRequestError']),
+      displayFollowNotifications: asInt(map['displayFollowNotifications']),
       displayModeLists: asInt(map['displayModeLists']),
       displayModeChanges: asInt(map['displayModeChanges']),
       displayModeFailures: asInt(map['displayModeFailures']),
       displayModeError: asString(map['displayModeError']),
+      displayRecoveryReceived: map['displayRecoveryReceived'] == true,
+      displayRecoveryPending: asInt(map['displayRecoveryPending']),
+      displayRecoveryRestored: asInt(map['displayRecoveryRestored']),
+      displayRecoverySkipped: asInt(map['displayRecoverySkipped']),
+      displayTopologyPending: asInt(map['displayTopologyPending']),
+      displayTopologyRestored: asInt(map['displayTopologyRestored']),
+      displayTopologySkipped: asInt(map['displayTopologySkipped']),
+      displayTopologyError: asString(map['displayTopologyError']),
+      displayRecoveryError: asString(map['displayRecoveryError']),
+      displayModesBusy: map['displayModesBusy'] == true,
+      displayTopologyBusy: map['displayTopologyBusy'] == true,
+      displayOccupancyKnown: map['displayOccupancyKnown'] == true,
       displayFollowFlags: asInt(map['displayFollowFlags']),
       displayFollowCode: asInt(map['displayFollowCode']),
       displayFollowError: asString(map['displayFollowError']),
@@ -2321,13 +2420,24 @@ class ViewerBridge {
   }
 
   /// Asks the running session to capture another announced display. False
-  /// means the request was not queued (no live session, view-only access, or
+  /// means the request was not queued (no live desktop session or
   /// an index outside the announced list); the host's answer then arrives in
-  /// [ViewerStatus.displaySwitches] / [ViewerStatus.displaySwitchError].
-  static Future<bool> switchDisplay(int display) async {
+  /// [ViewerStatus.displaySwitchRequestId] / [ViewerStatus.displaySwitchError].
+  /// Display selection remains available to a view-only session.
+  static Future<bool> switchDisplay(
+    int display, {
+    int? topologyRevision,
+    int requestId = 0,
+  }) async {
     final bool? queued = await _channel.invokeMethod<bool>(
       'switchDisplay',
-      display,
+      requestId == 0 && topologyRevision == null
+          ? display
+          : <String, int>{
+              'display': display,
+              'requestId': requestId,
+              'topologyRevision': ?topologyRevision,
+            },
     );
     return queued ?? false;
   }
@@ -2336,10 +2446,20 @@ class ViewerBridge {
   /// queued (no live session or an index outside the announced list). The
   /// answer replaces [ViewerStatus.displayModes] and is counted by
   /// [ViewerStatus.displayModeLists]. Listing needs no input permission.
-  static Future<bool> requestDisplayModes(int display) async {
+  static Future<bool> requestDisplayModes(
+    int display, {
+    int? topologyRevision,
+    int requestId = 0,
+  }) async {
     final bool? queued = await _channel.invokeMethod<bool>(
       'requestDisplayModes',
-      display,
+      requestId == 0 && topologyRevision == null
+          ? display
+          : <String, int>{
+              'display': display,
+              'requestId': requestId,
+              'topologyRevision': ?topologyRevision,
+            },
     );
     return queued ?? false;
   }
@@ -2355,16 +2475,18 @@ class ViewerBridge {
     required int width,
     required int height,
     required int refresh,
+    int? topologyRevision,
+    int requestId = 0,
   }) async {
-    final bool? queued = await _channel.invokeMethod<bool>(
-      'setDisplayMode',
-      <String, Object>{
-        'display': display,
-        'width': width,
-        'height': height,
-        'refresh': refresh,
-      },
-    );
+    final bool? queued = await _channel
+        .invokeMethod<bool>('setDisplayMode', <String, Object>{
+          if (requestId != 0) 'requestId': requestId,
+          'topologyRevision': ?topologyRevision,
+          'display': display,
+          'width': width,
+          'height': height,
+          'refresh': refresh,
+        });
     return queued ?? false;
   }
 
@@ -2372,15 +2494,21 @@ class ViewerBridge {
   /// moves its own capture to the display holding [cursor] (the host pointer)
   /// or [window] (the foreground window), reusing the normal switch path.
   /// False means the request was not queued (no live session or a view-only
-  /// session); the host's answer then arrives in
-  /// [ViewerStatus.displayFollowFlags] / [ViewerStatus.displayFollowError].
+  /// session). Match [ViewerStatus.displayFollowRequestId] and its request
+  /// flags/code to confirm application; [ViewerStatus.displayFollowFlags]
+  /// also reflects later unsolicited host state.
   static Future<bool> setDisplayFollow({
     required bool cursor,
     required bool window,
+    int requestId = 0,
   }) async {
     final bool? queued = await _channel.invokeMethod<bool>(
       'setDisplayFollow',
-      <String, Object>{'cursor': cursor, 'window': window},
+      <String, Object>{
+        'cursor': cursor,
+        'window': window,
+        if (requestId != 0) 'requestId': requestId,
+      },
     );
     return queued ?? false;
   }
@@ -3055,6 +3183,22 @@ class ViewerBridge {
     _installMethodHandler();
   }
 
+  static Future<bool> focusSessionHeader({required bool reverse}) async {
+    try {
+      return await _channel.invokeMethod<bool>('focusSessionHeader', reverse) ??
+          false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  static void setSessionHeaderFocusHandler(void Function(bool)? handler) {
+    _sessionHeaderFocusHandler = handler;
+    _installMethodHandler();
+  }
+
   /// Routes the native window's close button through [handler] so a session
   /// window can shut its session down before the window disappears. Passing
   /// null restores the default close behavior.
@@ -3079,7 +3223,8 @@ class ViewerBridge {
         _keyboardTextRejectedHandler == null &&
         _keyboardEscapeHandler == null &&
         _keyboardShortcutHandler == null &&
-        _sessionTabActivationHandler == null) {
+        _sessionTabActivationHandler == null &&
+        _sessionHeaderFocusHandler == null) {
       _channel.setMethodCallHandler(null);
       return;
     }
@@ -3101,6 +3246,11 @@ class ViewerBridge {
       }
       if (call.method == 'sessionTabActivated') {
         _sessionTabActivationHandler?.call();
+        return;
+      }
+      if (call.method == 'sessionHeaderContentFocus' &&
+          call.arguments is bool) {
+        _sessionHeaderFocusHandler?.call(call.arguments as bool);
         return;
       }
       if (call.method == 'windowCloseRequested') {
@@ -3125,6 +3275,7 @@ class ViewerBridge {
   static void Function(RemoteShortcutAction)? _keyboardShortcutHandler;
   static void Function()? _keyboardTextRejectedHandler;
   static void Function()? _sessionTabActivationHandler;
+  static void Function(bool)? _sessionHeaderFocusHandler;
 
   /// Picks up whatever pointer state the host sent and installs it as this
   /// window's cursor while [enabled]. [scale] is the size the video is drawn
@@ -3311,15 +3462,18 @@ class ViewerBridge {
     return applied ?? false;
   }
 
-  /// Switches microphone echo cancellation and noise suppression. The native
-  /// side reopens the capture on its next poll; the choices are kept.
+  /// Updates only the supplied microphone processing choices. Omitted values
+  /// are preserved by native code, including concurrent changes in other views.
   static Future<bool> setAudioProcessing({
-    required bool aec,
-    required bool noiseSuppression,
+    bool? aec,
+    bool? noiseSuppression,
   }) async {
+    if (aec == null && noiseSuppression == null) {
+      throw ArgumentError('At least one audio processing setting is required.');
+    }
     final bool? applied = await _channel.invokeMethod<bool>(
       'setAudioProcessing',
-      <String, bool>{'aec': aec, 'noiseSuppression': noiseSuppression},
+      <String, bool>{'aec': ?aec, 'noiseSuppression': ?noiseSuppression},
     );
     return applied ?? false;
   }

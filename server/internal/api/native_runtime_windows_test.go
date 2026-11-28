@@ -33,6 +33,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"github.com/ltpara/ds-chcast/server/internal/account"
@@ -289,7 +290,8 @@ func startNativeFlutterViewer(t *testing.T, dir, name, binary, serverURL, server
 		return protectedNativeProfileFile(filepath.Join(chastDir, "server.json")) &&
 			protectedNativeProfileFile(filepath.Join(chastDir, "account.json"))
 	})
-	runNativeFlutterHomeConnect(t, proc.cmd.Process.Pid, peer, "native-runtime-viewer-token", dir, 1, false)
+	runNativeFlutterHomeConnect(t, proc.cmd.Process.Pid, peer, "native-runtime-viewer-token", dir, 1, false,
+		os.Getenv("CHAST_NATIVE_MULTIWINDOW") == "1" && os.Getenv("CHAST_NATIVE_MULTIWINDOW_INPUT") != "1")
 	return proc
 }
 
@@ -396,7 +398,7 @@ func assertFlutterStatsChanged(t *testing.T, paths []string) {
 }
 
 func runNativeFlutterHomeConnect(t *testing.T, pid int, peer, token, artifacts string,
-	expectedSessions int, useExistingCredentials bool) {
+	expectedSessions int, useExistingCredentials bool, verifyTabNavigation ...bool) {
 	t.Helper()
 	script := filepath.Join("..", "..", "..", "tools", "native-flutter-home-connect.ps1")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -409,6 +411,12 @@ func runNativeFlutterHomeConnect(t *testing.T, pid int, peer, token, artifacts s
 	}
 	if token == "" {
 		cmd.Args = append(cmd.Args, "-AllowEmptyToken")
+	}
+	if len(verifyTabNavigation) > 0 && verifyTabNavigation[0] {
+		cmd.Args = append(cmd.Args, "-VerifyKeyboardNavigation")
+		if expectedSessions > 1 {
+			cmd.Args = append(cmd.Args, "-VerifyAccessibility")
+		}
 	}
 	cmd.Stdin = strings.NewReader(token + "\n")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
@@ -891,6 +899,113 @@ func verifyNativeFlutterTabRecordingIsolation(t *testing.T, artifacts, firstStat
 	t.Fatalf("per-session recording state was not isolated: A=%+v B=%+v; expected A streaming/not recording and B streaming/recording with samples >= %d", first, second, result.BackgroundRecordSamplesAfter)
 }
 
+func verifyNativeFlutterLocalIMEEvidence(t *testing.T, artifacts string) {
+	t.Helper()
+	path := filepath.Join(artifacts, "flutter-local-ime.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read Flutter local IME evidence: %v", err)
+	}
+	var result struct {
+		Passed         bool `json:"passed"`
+		LayoutRestored bool `json:"layout_restored"`
+		IMERestored    bool `json:"ime_settings_restored"`
+		LatinOrder     bool `json:"latin_order_verified"`
+		Unicode        bool `json:"unicode_verified"`
+		GermanLayout   bool `json:"german_layout_verified"`
+		ChineseIME     bool `json:"chinese_ime_verified"`
+		IMECancel      bool `json:"ime_cancel_verified"`
+	}
+	if err := json.Unmarshal(bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf}), &result); err != nil {
+		t.Fatalf("parse Flutter local IME evidence: %v", err)
+	}
+	if !result.Passed || !result.LayoutRestored || !result.IMERestored || !result.LatinOrder || !result.Unicode ||
+		!result.GermanLayout || !result.ChineseIME || !result.IMECancel {
+		t.Fatalf("Flutter local IME acceptance did not prove all requested scenarios: %+v", result)
+	}
+	t.Logf("PASS: local Latin/Enter order, Unicode, German AltGr/dead keys, Chinese IME confirmation/cancellation, and input layout restoration (%s)", path)
+}
+
+func verifyNativeFlutterSendTextEvidence(t *testing.T, artifacts, tracePath string) {
+	t.Helper()
+	path := filepath.Join(artifacts, "flutter-send-text.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read Flutter send-text evidence: %v", err)
+	}
+	var result struct {
+		Passed            bool `json:"passed"`
+		CancelVerified    bool `json:"cancel_verified"`
+		SendVerified      bool `json:"send_verified"`
+		CancelStart       int  `json:"cancel_trace_start"`
+		CancelEnd         int  `json:"cancel_trace_end"`
+		ConfirmStart      int  `json:"confirm_trace_start"`
+		ConfirmPreviewEnd int  `json:"confirm_preview_trace_end"`
+		ConfirmEnd        int  `json:"confirm_trace_end"`
+	}
+	if err := json.Unmarshal(bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf}), &result); err != nil {
+		t.Fatalf("parse Flutter send-text evidence: %v", err)
+	}
+	if !result.Passed || !result.CancelVerified || !result.SendVerified ||
+		result.CancelStart <= 0 || result.CancelEnd < result.CancelStart ||
+		result.ConfirmStart < result.CancelEnd || result.ConfirmPreviewEnd < result.ConfirmStart ||
+		result.ConfirmEnd <= result.ConfirmPreviewEnd {
+		t.Fatalf("Flutter send-text acceptance is incomplete: %+v", result)
+	}
+	traceData, err := os.ReadFile(tracePath)
+	if err != nil {
+		t.Fatalf("read send-text host input trace: %v", err)
+	}
+	type traceEvent struct {
+		Kind       string `json:"kind"`
+		InputType  uint32 `json:"input_type"`
+		VirtualKey uint32 `json:"virtual_key"`
+		ScanCode   uint32 `json:"scan_code"`
+		Flags      uint32 `json:"flags"`
+	}
+	var events []traceEvent
+	for _, line := range strings.Split(string(traceData), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var event traceEvent
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			t.Fatalf("parse send-text host input trace: %v", err)
+		}
+		events = append(events, event)
+	}
+	if result.ConfirmEnd > len(events) {
+		t.Fatalf("send-text boundary %d exceeds host trace length %d", result.ConfirmEnd, len(events))
+	}
+	for _, span := range [][2]int{{result.CancelStart, result.CancelEnd}, {result.ConfirmStart, result.ConfirmPreviewEnd}} {
+		for _, event := range events[span[0]:span[1]] {
+			if event.Kind == "key" || event.Kind == "legacy_key" || (event.Kind == "injected" && event.InputType == 1) {
+				t.Fatalf("send-text preview/cancel emitted keyboard input: %+v", event)
+			}
+		}
+	}
+	var actual, expected []string
+	for _, event := range events[result.ConfirmPreviewEnd:result.ConfirmEnd] {
+		if event.Kind == "key" || event.Kind == "legacy_key" {
+			t.Fatalf("send-text confirmation forwarded a physical/legacy key: %+v", event)
+		}
+		if event.Kind == "injected" && event.InputType == 1 {
+			actual = append(actual, fmt.Sprintf("%d:%d:%d", event.VirtualKey, event.ScanCode, event.Flags))
+		}
+	}
+	for _, unit := range utf16.Encode([]rune("  你好🙂\nZ  ")) {
+		if unit == '\n' {
+			expected = append(expected, "13:0:0", "13:0:2")
+		} else {
+			expected = append(expected, fmt.Sprintf("0:%d:4", unit), fmt.Sprintf("0:%d:6", unit))
+		}
+	}
+	if strings.Join(actual, "|") != strings.Join(expected, "|") {
+		t.Fatalf("send-text host trace changed or duplicated the draft: got %v, want %v", actual, expected)
+	}
+	t.Logf("PASS: send-text preview/cancel isolation and exact Unicode, newline and whitespace independently verified against host dry-run trace (%s)", path)
+}
+
 func verifyNativeFlutterTabInputEvidence(t *testing.T, artifacts, tracePath string) {
 	t.Helper()
 	resultData, err := os.ReadFile(filepath.Join(artifacts, "flutter-input-results.json"))
@@ -900,6 +1015,7 @@ func verifyNativeFlutterTabInputEvidence(t *testing.T, artifacts, tracePath stri
 	resultData = bytes.TrimPrefix(resultData, []byte{0xef, 0xbb, 0xbf})
 	var result struct {
 		ControlOnVerified                  bool   `json:"control_on_verified"`
+		HeaderNavigationInputIsolation     bool   `json:"header_navigation_input_isolation_verified"`
 		TabSwitchReleasedRemoteA           bool   `json:"tab_switch_released_remote_a"`
 		BackgroundPointerInjectionRejected bool   `json:"background_pointer_injection_rejected"`
 		InputReleaseReceived               bool   `json:"input_release_received"`
@@ -930,7 +1046,7 @@ func verifyNativeFlutterTabInputEvidence(t *testing.T, artifacts, tracePath stri
 	if err := json.Unmarshal(resultData, &result); err != nil {
 		t.Fatalf("parse Flutter multi-session input result: %v", err)
 	}
-	if !result.ControlOnVerified || !result.TabSwitchReleasedRemoteA ||
+	if !result.ControlOnVerified || !result.HeaderNavigationInputIsolation || !result.TabSwitchReleasedRemoteA ||
 		!result.BackgroundPointerInjectionRejected || !result.InputReleaseReceived ||
 		!result.ReleaseHeldQueued || !result.ReleaseAllStarted ||
 		!result.ReleaseAllCompleted || !result.InjectedAUpBeforePhysicalCleanup ||
@@ -971,10 +1087,12 @@ func verifyNativeFlutterTabInputEvidence(t *testing.T, artifacts, tracePath stri
 		}
 		events = append(events, event)
 	}
-	if result.TraceEventsBeforeBackgroundInput > len(events) {
-		t.Fatalf("background input trace boundary exceeds trace: boundary=%d total=%d", result.TraceEventsBeforeBackgroundInput, len(events))
+	if result.TraceEventsAfterBackgroundInput > len(events) {
+		t.Fatalf("background input trace boundary exceeds trace: before=%d after=%d total=%d", result.TraceEventsBeforeBackgroundInput, result.TraceEventsAfterBackgroundInput, len(events))
 	}
-	for _, event := range events[result.TraceEventsBeforeBackgroundInput:] {
+	// The later recording checks reactivate session A and may send valid mouse
+	// input. Only the hidden-view probe belongs to this rejection assertion.
+	for _, event := range events[result.TraceEventsBeforeBackgroundInput:result.TraceEventsAfterBackgroundInput] {
 		if event.Kind == "mouse" {
 			t.Fatalf("hidden Flutter view emitted a remote mouse event after tab switch: %+v", event)
 		}
@@ -1163,6 +1281,9 @@ func TestWindowsNativeRuntimeAcceptance(t *testing.T) {
 	dualFlutter := os.Getenv("CHAST_NATIVE_DUAL_FLUTTER") == "1"
 	multiWindowUI := os.Getenv("CHAST_NATIVE_MULTIWINDOW") == "1"
 	multiWindowInputUI := os.Getenv("CHAST_NATIVE_MULTIWINDOW_INPUT") == "1"
+	localIMEUI := os.Getenv("CHAST_NATIVE_LOCAL_IME") == "1"
+	sendTextUI := os.Getenv("CHAST_NATIVE_SEND_TEXT") == "1"
+	specialKeysUI := os.Getenv("CHAST_NATIVE_SPECIAL_KEYS") == "1"
 	fileTransferUI := os.Getenv("CHAST_NATIVE_FILE_TRANSFER") == "1"
 	viewerStrategyUI := os.Getenv("CHAST_NATIVE_VIEWER_STRATEGY") == "1"
 	inputInjectionUI := os.Getenv("CHAST_NATIVE_INPUT_INJECTION") == "1"
@@ -1178,6 +1299,15 @@ func TestWindowsNativeRuntimeAcceptance(t *testing.T) {
 	}
 	if multiWindowInputUI && (!multiWindowUI || !flutterUI || browserUI || dualFlutter || fileTransferUI || viewerStrategyUI || inputInjectionUI || keyboardShortcutsUI) {
 		t.Fatal("multi-window input acceptance requires Flutter multi-window mode only")
+	}
+	if localIMEUI && !multiWindowInputUI {
+		t.Fatal("local IME acceptance requires Flutter multi-window input mode")
+	}
+	if sendTextUI && !multiWindowInputUI {
+		t.Fatal("send-text acceptance requires Flutter multi-window input mode")
+	}
+	if specialKeysUI && !multiWindowInputUI {
+		t.Fatal("special-key acceptance requires Flutter multi-window input mode")
 	}
 	if fileTransferUI && !flutterUI {
 		t.Fatal("Flutter file transfer acceptance requires CHAST_NATIVE_FLUTTER_UI=1")
@@ -1514,7 +1644,7 @@ func TestWindowsNativeRuntimeAcceptance(t *testing.T) {
 			enableNativeFlutterAutoRecordForNextSession(t, dir)
 		}
 		runNativeFlutterHomeConnect(t, flutterViewer.cmd.Process.Pid, peer,
-			"native-runtime-viewer-token", dir, 2, true)
+			"native-runtime-viewer-token", dir, 2, true, !multiWindowInputUI)
 	}
 	if inputInjectionUI {
 		runNativeFlutterInputUI(t, flutterViewer.cmd.Process.Pid, dir, inputTracePath, false, "")
@@ -1716,6 +1846,15 @@ func TestWindowsNativeRuntimeAcceptance(t *testing.T) {
 			runNativeFlutterInputUI(t, flutterViewer.cmd.Process.Pid, dir,
 				inputTracePath, true, statusPath)
 			verifyNativeFlutterTabInputEvidence(t, dir, inputTracePath)
+			if localIMEUI {
+				verifyNativeFlutterLocalIMEEvidence(t, dir)
+			}
+			if sendTextUI {
+				verifyNativeFlutterSendTextEvidence(t, dir, inputTracePath)
+			}
+			if specialKeysUI {
+				verifyNativeFlutterSpecialKeysEvidence(t, dir, inputTracePath)
+			}
 			verifyNativeFlutterTabRecordingIsolation(t, dir, firstViewerStatusPath, statusPath,
 				filepath.Join(dir, "flutter-target-profile", "Videos"))
 			return
@@ -2202,13 +2341,14 @@ func TestWindowsNativeFlutterTabAudioAcceptance(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(profile) })
 
 	awakeTracePath := filepath.Join(dir, "awake-leases.tsv")
-	env := make([]string, 0, len(os.Environ())+7)
+	env := make([]string, 0, len(os.Environ())+8)
 	for _, entry := range os.Environ() {
 		key := strings.SplitN(entry, "=", 2)[0]
 		switch strings.ToUpper(key) {
 		case "APPDATA", "USERPROFILE", "CHAST_NATIVE_TESTING",
 			"CHAST_NATIVE_TEST_STATUS_DIR", "CHAST_NATIVE_TEST_AUDIO_SINK",
-			"CHAST_NATIVE_TEST_TABS_TRACE", "CHAST_NATIVE_TEST_AWAKE_TRACE":
+			"CHAST_NATIVE_TEST_TABS_TRACE", "CHAST_NATIVE_TEST_AWAKE_TRACE",
+			"CHAST_NATIVE_TEST_TAB_LABEL":
 			continue
 		}
 		env = append(env, entry)
@@ -2217,6 +2357,7 @@ func TestWindowsNativeFlutterTabAudioAcceptance(t *testing.T) {
 		"APPDATA="+profile,
 		"USERPROFILE="+profile,
 		"CHAST_NATIVE_TESTING=1",
+		"CHAST_NATIVE_TEST_TAB_LABEL=synthetic audio isolation label deliberately long for full tooltip acceptance 0123456789 abcdefghijklmnopqrstuvwxyz",
 		"CHAST_NATIVE_TEST_AUDIO_SINK=1",
 		"CHAST_NATIVE_TEST_STATUS_DIR="+statusDir,
 		"CHAST_NATIVE_TEST_TABS_TRACE="+filepath.Join(dir, "session-tabs.tsv"),
@@ -2457,12 +2598,13 @@ func TestWindowsNativeFlutterDisplayWindowLifecycleAcceptance(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(profile) })
 
-	env := make([]string, 0, len(os.Environ())+5)
+	env := make([]string, 0, len(os.Environ())+6)
 	for _, entry := range os.Environ() {
 		key := strings.SplitN(entry, "=", 2)[0]
 		switch strings.ToUpper(key) {
 		case "APPDATA", "USERPROFILE", "CHAST_NATIVE_TESTING",
-			"CHAST_NATIVE_TEST_STATUS_DIR", "CHAST_NATIVE_TEST_TABS_TRACE":
+			"CHAST_NATIVE_TEST_STATUS_DIR", "CHAST_NATIVE_TEST_TABS_TRACE",
+			"CHAST_NATIVE_TEST_TAB_LABEL":
 			continue
 		}
 		env = append(env, entry)
@@ -2471,6 +2613,7 @@ func TestWindowsNativeFlutterDisplayWindowLifecycleAcceptance(t *testing.T) {
 		"APPDATA="+profile,
 		"USERPROFILE="+profile,
 		"CHAST_NATIVE_TESTING=1",
+		"CHAST_NATIVE_TEST_TAB_LABEL=synthetic display lifecycle label deliberately long for full tooltip acceptance 0123456789 abcdefghijklmnopqrstuvwxyz",
 		"CHAST_NATIVE_TEST_STATUS_DIR="+statusDir,
 		"CHAST_NATIVE_TEST_TABS_TRACE="+filepath.Join(dir, "session-tabs.tsv"))
 	viewer := startNativeProcessWithEnv(t, dir, "flutter-display-viewer",
@@ -2518,13 +2661,30 @@ func TestWindowsNativeFlutterDisplayWindowLifecycleAcceptance(t *testing.T) {
 		DisplayBSurvivedParentDisconnect    bool  `json:"display_b_survived_parent_disconnect"`
 		SiblingTabSurvivedParentDisconnect  bool  `json:"sibling_tab_survived_parent_disconnect"`
 		LifecycleVerified                   bool  `json:"display_window_lifecycle_verified"`
+		FullscreenTargetsHost               bool  `json:"fullscreen_targets_tab_host"`
+		FullscreenShared                    bool  `json:"fullscreen_state_shared_across_tabs"`
+		FullscreenRestores                  bool  `json:"fullscreen_restores_host_bounds"`
+		FullscreenDisplayIsolation          bool  `json:"fullscreen_display_isolation"`
+		FullscreenHostTopology              bool  `json:"fullscreen_host_topology_recovered"`
+		FullscreenDisplayTopology           bool  `json:"fullscreen_display_topology_recovered"`
+		FullscreenHostDpi                   bool  `json:"fullscreen_host_dpi_preserved"`
+		FullscreenDisplayDpi                bool  `json:"fullscreen_display_dpi_preserved"`
+		NormalDisplayWorkArea               bool  `json:"normal_display_workarea_recovered"`
+		NormalDisplayWorkAreaNotification   bool  `json:"normal_display_workarea_notification_recovered"`
+		NormalDisplayWindowState            bool  `json:"normal_display_window_state_preserved"`
 		DisplayAHandle                      int64 `json:"display_a_window_handle"`
 		DisplayBHandle                      int64 `json:"display_b_window_handle"`
 	}
 	if err := json.Unmarshal(bytes.TrimPrefix(resultData, []byte{0xef, 0xbb, 0xbf}), &uiResult); err != nil {
 		t.Fatalf("parse Flutter display-window evidence: %v", err)
 	}
-	if !uiResult.LifecycleVerified || !uiResult.DisplayAVisibleWhenASelected ||
+	if !uiResult.FullscreenTargetsHost || !uiResult.FullscreenShared ||
+		!uiResult.FullscreenRestores || !uiResult.FullscreenDisplayIsolation ||
+		!uiResult.FullscreenHostTopology || !uiResult.FullscreenDisplayTopology ||
+		!uiResult.FullscreenHostDpi || !uiResult.FullscreenDisplayDpi ||
+		!uiResult.NormalDisplayWorkArea ||
+		!uiResult.NormalDisplayWorkAreaNotification || !uiResult.NormalDisplayWindowState ||
+		!uiResult.LifecycleVerified || !uiResult.DisplayAVisibleWhenASelected ||
 		!uiResult.DisplayBVisibleWhenBSelected || !uiResult.DisplayWindowsFollowParentTabs ||
 		!uiResult.DisplayAClosedAfterParentDisconnect ||
 		!uiResult.DisplayBSurvivedParentDisconnect ||

@@ -47,6 +47,8 @@ public:
     // destroyed.
     void Shutdown();
     void SetTabActive(bool active);
+    void NotifyHeaderContentFocus(bool reverse);
+    bool RemoteKeyboardOwnsFocus() const;
     const void* session_identity() const { return session_.get(); }
 
     // Set by the runner: starts another engine window for an encoded
@@ -54,6 +56,7 @@ public:
     // in-process page.
     std::function<bool(const std::string&, const std::string&,
                        const std::string&)> open_session_window;
+    std::function<bool(bool)> focus_session_header;
     // The peer and display identify saved placement; remote geometry supplies
     // the default placement on the matching local desktop layout.
     std::function<bool(std::shared_ptr<SharedViewerSession>, uint32_t,
@@ -183,9 +186,6 @@ private:
     // so a prompt that outlives the bridge still clears the flag.
     std::shared_ptr<std::atomic<bool>> security_key_busy_ =
         std::make_shared<std::atomic<bool>>(false);
-    bool fullscreen_ = false;
-    LONG_PTR saved_style_ = 0;
-    WINDOWPLACEMENT saved_placement_{};
     bool shutting_down_ = false;
     // With a page-installed close handler the window's X asks Dart to shut the
     // session down first; the second WM_CLOSE arrives after that and closes

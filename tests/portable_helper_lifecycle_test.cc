@@ -6,6 +6,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -329,6 +331,103 @@ void test_publisher_signature_requires_trusted_pinned_signer() {
   }
 }
 
+void test_staging_persists_recovery_before_copy_and_rolls_back_safely() {
+  std::string error;
+  std::vector<std::string> events;
+  const auto step = [&](const char* name) {
+    return [&, name](std::string*) {
+      events.emplace_back(name);
+      return true;
+    };
+  };
+  bool rollback_called = false;
+  bool rollback_had_record = false;
+  check(detail::run_portable_helper_staging_transaction(
+            step("intent"), step("directory"), step("recovery-record"), step("copy"),
+            step("validate"),
+            [&](bool record_written, std::string*) {
+              rollback_called = true;
+              rollback_had_record = record_written;
+              events.emplace_back("rollback");
+              return true;
+            },
+            &error) &&
+            events == std::vector<std::string>{
+                "intent", "directory", "recovery-record", "copy", "validate"} &&
+            !rollback_called,
+        "staging durably records root intent and instance owner before image copy");
+
+  events.clear();
+  rollback_called = false;
+  rollback_had_record = false;
+  check(!detail::run_portable_helper_staging_transaction(
+            step("intent"), step("directory"), step("recovery-record"),
+            [&](std::string* step_error) {
+              events.emplace_back("copy");
+              if (step_error) *step_error = "injected image copy failure";
+              return false;
+            },
+            step("validate"),
+            [&](bool record_written, std::string*) {
+              rollback_called = true;
+              rollback_had_record = record_written;
+              events.emplace_back("rollback");
+              return true;
+            },
+            &error) &&
+            rollback_called && rollback_had_record &&
+            events == std::vector<std::string>{
+                "intent", "directory", "recovery-record", "copy", "rollback"} &&
+            error == "injected image copy failure",
+        "copy failure rolls back only after a durable owner record is available");
+
+  events.clear();
+  rollback_called = false;
+  rollback_had_record = true;
+  check(!detail::run_portable_helper_staging_transaction(
+            step("intent"), step("directory"),
+            [&](std::string* step_error) {
+              events.emplace_back("recovery-record");
+              if (step_error) *step_error = "injected record persistence failure";
+              return false;
+            },
+            step("copy"), step("validate"),
+            [&](bool record_written, std::string*) {
+              rollback_called = true;
+              rollback_had_record = record_written;
+              events.emplace_back("rollback");
+              return false;
+            },
+            &error) &&
+            rollback_called && !rollback_had_record &&
+            events == std::vector<std::string>{
+                "intent", "directory", "recovery-record", "rollback"} &&
+            error.find("injected record persistence failure") != std::string::npos &&
+            error.find("rollback remains pending") != std::string::npos,
+        "failed instance-record persistence prevents image copy and reports incomplete rollback");
+
+  events.clear();
+  rollback_called = false;
+  check(!detail::run_portable_helper_staging_transaction(
+            step("intent"),
+            [&](std::string* step_error) {
+              events.emplace_back("directory");
+              if (step_error) *step_error = "injected directory collision";
+              return false;
+            },
+            step("recovery-record"), step("copy"), step("validate"),
+            [&](bool, std::string*) {
+              rollback_called = true;
+              events.emplace_back("rollback-intent");
+              return true;
+            },
+            &error) && rollback_called &&
+            events == std::vector<std::string>{
+                "intent", "directory", "rollback-intent"} &&
+            error == "injected directory collision",
+        "directory-creation failure rolls back the already durable root intent");
+}
+
 struct TempDirectory {
   std::filesystem::path path;
 
@@ -350,6 +449,322 @@ struct TempDirectory {
     std::filesystem::remove_all(path, ignored);
   }
 };
+
+void test_recovery_root_enumeration_uses_real_isolated_directory_entries() {
+  TempDirectory temp;
+  check(!temp.path.empty(), "create an isolated helper recovery root fixture");
+  if (temp.path.empty()) return;
+
+  const auto base = test_spec();
+  auto build_spec = [&](uint8_t id_byte, PortableHelperServiceSpec* result) {
+    auto instance = base.instance_id;
+    instance[0] = id_byte;
+    auto parent = base.parent;
+    parent.process_id = 400 + id_byte;
+    std::wstring directory, image;
+    std::string detail;
+    return portable_helper_staging_paths(instance, &directory, &image, &detail) &&
+        make_portable_helper_service_spec(instance, image, parent, result, &detail);
+  };
+  PortableHelperServiceSpec valid, malformed;
+  check(build_spec(0x71, &valid) && build_spec(0x72, &malformed),
+        "build isolated recovery specs for root enumeration");
+  if (valid.service_name.empty() || malformed.service_name.empty()) return;
+
+  const auto id_name = [](const PortableHelperInstanceId& instance) {
+    constexpr wchar_t digits[] = L"0123456789abcdef";
+    std::wstring name;
+    for (uint8_t byte : instance) {
+      name.push_back(digits[byte >> 4]);
+      name.push_back(digits[byte & 0x0f]);
+    }
+    return name;
+  };
+  const std::wstring valid_name = id_name(valid.instance_id);
+  const std::wstring malformed_name = id_name(malformed.instance_id);
+  auto orphan_temp_id = base.instance_id;
+  orphan_temp_id[0] = 0x73;
+  const std::wstring orphan_temp_name = id_name(orphan_temp_id);
+  std::error_code filesystem_error;
+  std::string error;
+  std::filesystem::create_directory(temp.path / valid_name, filesystem_error);
+  check(!filesystem_error, "create a canonical instance directory entry");
+  filesystem_error.clear();
+  std::filesystem::create_directory(temp.path / malformed_name,
+                                    filesystem_error);
+  check(!filesystem_error,
+        "create a canonical instance directory with a conflicting intent");
+  filesystem_error.clear();
+  std::filesystem::create_directory(
+      temp.path / (malformed_name + L".intent"), filesystem_error);
+  check(!filesystem_error, "create an invalid intent-shaped directory entry");
+  const auto intent_path =
+      (temp.path / (valid_name + L".intent")).wstring();
+  check(detail::persist_portable_helper_recovery_file(
+            valid, intent_path, intent_path + L".tmp",
+            [](const std::wstring&, void* file_handle, std::string*) {
+              return file_handle != nullptr && file_handle != INVALID_HANDLE_VALUE;
+            },
+            [](const std::wstring&, std::string*) { return true; }, &error),
+        "persist a real versioned intent file in the isolated recovery root");
+  const auto record_directory = temp.path / valid_name;
+  check(detail::persist_portable_helper_recovery_file(
+            valid, (record_directory / L"recovery.dat").wstring(),
+            (record_directory / L"recovery.tmp").wstring(),
+            [](const std::wstring&, void* file_handle, std::string*) {
+              return file_handle != nullptr && file_handle != INVALID_HANDLE_VALUE;
+            },
+            [](const std::wstring&, std::string*) { return true; }, &error),
+        "persist a real recovery.dat file under the isolated instance directory");
+  const auto malformed_record_directory = temp.path / malformed_name;
+  check(detail::persist_portable_helper_recovery_file(
+            malformed, (malformed_record_directory / L"recovery.dat").wstring(),
+            (malformed_record_directory / L"recovery.tmp").wstring(),
+            [](const std::wstring&, void* file_handle, std::string*) {
+              return file_handle != nullptr && file_handle != INVALID_HANDLE_VALUE;
+            },
+            [](const std::wstring&, std::string*) { return true; }, &error),
+        "persist a recovery record whose matching root intent is malformed");
+  {
+    std::ofstream temporary(temp.path / (malformed_name + L".intent.tmp"),
+                            std::ios::binary);
+    temporary << "interrupted-write";
+    check(static_cast<bool>(temporary), "create a stale intent temporary entry");
+  }
+  const auto orphan_temp_path =
+      temp.path / (orphan_temp_name + L".intent.tmp");
+  {
+    std::ofstream temporary(orphan_temp_path, std::ios::binary);
+    temporary << "orphaned-interrupted-write";
+    check(static_cast<bool>(temporary),
+          "create an unambiguous orphan intent temporary entry");
+  }
+  {
+    std::ofstream unexpected(temp.path / L"unexpected.bin", std::ios::binary);
+    unexpected << "unowned";
+  }
+  filesystem_error.clear();
+  std::filesystem::create_directory(temp.path / L"unexpected-directory",
+                                    filesystem_error);
+  check(!filesystem_error, "create an unexpected directory entry");
+
+  size_t intent_reads = 0;
+  detail::PortableHelperRecoveryRootEntries entries;
+  check(detail::enumerate_portable_helper_recovery_root(
+            temp.path.wstring(),
+            [&](const PortableHelperInstanceId& id,
+                PortableHelperServiceSpec* intent, std::string* read_error) {
+              ++intent_reads;
+              if (id != valid.instance_id || intent == nullptr) {
+                if (read_error) *read_error = "unexpected fixture intent identity";
+                return false;
+              }
+              const auto path = (temp.path / (id_name(id) + L".intent")).wstring();
+              if (!detail::load_portable_helper_recovery_file(
+                      path, intent,
+                      [](const std::wstring&, std::string*) { return true; },
+                      read_error))
+                return false;
+              if (intent->instance_id != id) {
+                if (read_error) *read_error = "fixture intent identity mismatch";
+                return false;
+              }
+              return true;
+            }, {}, &entries, &error),
+        "enumerate a real isolated root through the production entry classifier");
+  check(entries.directories.size() == 2 && entries.intents.size() == 1 &&
+            entries.intent_temporaries.size() == 2 &&
+            entries.invalid_intents.contains(malformed_name) &&
+            entries.report.invalid == 3 && intent_reads == 1 &&
+            !entries.report.interrupted,
+        "root enumeration classifies canonical dirs/intents/temps and fails closed on malformed entries");
+  PortableHelperRecoveryReport malformed_selection_report;
+  std::vector<PortableHelperServiceSpec> enumerated_records;
+  size_t record_reads = 0;
+  check(detail::select_portable_helper_recovery_records(
+            entries.directories, entries.intents, entries.invalid_intents,
+            [&](const PortableHelperInstanceId& id,
+               const PortableHelperServiceSpec* expected,
+               PortableHelperServiceSpec* actual, std::string* message) {
+               ++record_reads;
+              if (id != valid.instance_id || expected == nullptr || actual == nullptr)
+                return detail::PortableHelperRecoveryRecordState::Invalid;
+              const auto path =
+                  (temp.path / valid_name / L"recovery.dat").wstring();
+              if (!detail::load_portable_helper_recovery_file(
+                      path, actual,
+                      [](const std::wstring&, std::string*) { return true; }, message))
+                return detail::PortableHelperRecoveryRecordState::Invalid;
+              std::vector<uint8_t> expected_bytes, actual_bytes;
+              if (!encode_portable_helper_recovery_record(
+                      *expected, &expected_bytes, message) ||
+                  !encode_portable_helper_recovery_record(
+                      *actual, &actual_bytes, message) ||
+                  expected_bytes != actual_bytes)
+                return detail::PortableHelperRecoveryRecordState::Invalid;
+              return detail::PortableHelperRecoveryRecordState::Valid;
+            }, &enumerated_records, &malformed_selection_report, &error) &&
+            enumerated_records.size() == 1 &&
+             enumerated_records.front().instance_id == valid.instance_id &&
+             record_reads == 1,
+         "a malformed intent invalidates its matching recovery record without reading or selecting it");
+  std::set<std::wstring> enumerated_directory_keys;
+  for (const auto& [key, ignored] : entries.directories) {
+    (void)ignored;
+    enumerated_directory_keys.insert(key);
+  }
+  std::set<std::wstring> enumerated_intent_keys = entries.invalid_intents;
+  for (const auto& [key, ignored] : entries.intents) {
+    (void)ignored;
+    enumerated_intent_keys.insert(key);
+  }
+  size_t orphan_temp_hardens = 0;
+  size_t orphan_temp_verifications = 0;
+  size_t orphan_temp_removals = 0;
+  size_t removed_temporary_count = 0;
+  PortableHelperRecoveryReport temporary_conflict_report;
+  check(detail::cleanup_stale_portable_helper_intent_temporaries(
+            entries.intent_temporaries, enumerated_directory_keys,
+            enumerated_intent_keys,
+            [&](const std::wstring& path, std::string* cleanup_error) {
+              return detail::harden_and_remove_interrupted_recovery_file(
+                  path,
+                  [&](const std::wstring& candidate, std::string*) {
+                    ++orphan_temp_hardens;
+                    return candidate == orphan_temp_path.wstring() &&
+                        std::filesystem::is_regular_file(candidate);
+                  },
+                  [&](const std::wstring& candidate, std::string*) {
+                    ++orphan_temp_verifications;
+                    return candidate == orphan_temp_path.wstring() &&
+                        std::filesystem::is_regular_file(candidate);
+                  },
+                  [&](const std::wstring& candidate, std::string* detail) {
+                    ++orphan_temp_removals;
+                    std::error_code remove_error;
+                    const bool removed = std::filesystem::remove(
+                        candidate, remove_error);
+                    if (remove_error && detail)
+                      *detail = remove_error.message();
+                    return removed && !remove_error;
+                  }, cleanup_error);
+            }, &temporary_conflict_report, &removed_temporary_count, &error) &&
+            orphan_temp_hardens == 1 && orphan_temp_verifications == 1 &&
+            orphan_temp_removals == 1 && removed_temporary_count == 1 &&
+            !std::filesystem::exists(orphan_temp_path) &&
+            std::filesystem::exists(
+                temp.path / (malformed_name + L".intent.tmp")) &&
+            temporary_conflict_report.invalid == 1,
+        "an orphan temp is removed through harden/verify/remove while a temp sharing a malformed intent identity is preserved");
+
+  detail::PortableHelperRecoveryRootEntries cancelled_entries;
+  size_t cancelled_intent_reads = 0;
+  check(detail::enumerate_portable_helper_recovery_root(
+            temp.path.wstring(),
+            [&](const PortableHelperInstanceId&, PortableHelperServiceSpec*,
+                std::string*) {
+              ++cancelled_intent_reads;
+              return true;
+            }, [] { return false; }, &cancelled_entries, &error) &&
+            cancelled_entries.report.interrupted &&
+            cancelled_entries.directories.empty() &&
+            cancelled_intent_reads == 0,
+        "root enumeration stops before processing another entry when service shutdown is requested");
+}
+
+void test_recovery_file_transaction_persists_and_loads_in_isolated_directory() {
+  TempDirectory temp;
+  check(!temp.path.empty(), "create an isolated recovery file transaction directory");
+  if (temp.path.empty()) return;
+
+  const auto spec = test_spec();
+  const auto final_path = (temp.path / L"helper.intent").wstring();
+  const auto temporary_path = (temp.path / L"helper.intent.tmp").wstring();
+  std::vector<std::string> events;
+  std::string error;
+  DWORD competing_write_open_error = ERROR_SUCCESS;
+  const auto harden = [&](const std::wstring& path, void* file_handle,
+                          std::string*) {
+    events.emplace_back("harden-temp");
+    HANDLE competing_write = CreateFileW(
+        path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (competing_write == INVALID_HANDLE_VALUE) {
+      competing_write_open_error = GetLastError();
+    } else {
+      competing_write_open_error = ERROR_SUCCESS;
+      CloseHandle(competing_write);
+    }
+    return path == temporary_path && file_handle != nullptr &&
+        file_handle != INVALID_HANDLE_VALUE && std::filesystem::exists(path);
+  };
+  const auto verify_final = [&](const std::wstring& path, std::string*) {
+    events.emplace_back("verify-final");
+    return path == final_path && std::filesystem::exists(path);
+  };
+  check(detail::persist_portable_helper_recovery_file(
+            spec, final_path, temporary_path, harden, verify_final, &error) &&
+            events == std::vector<std::string>{"harden-temp", "verify-final"} &&
+            competing_write_open_error == ERROR_SHARING_VIOLATION &&
+            std::filesystem::exists(final_path) &&
+            !std::filesystem::exists(temporary_path),
+        "durable recovery writer flushes a temp file, validates it and atomically publishes the final path");
+
+  PortableHelperServiceSpec loaded;
+  events.clear();
+  check(detail::load_portable_helper_recovery_file(
+            final_path, &loaded,
+            [&](const std::wstring& path, std::string*) {
+              events.emplace_back("verify-before-read");
+              return path == final_path && std::filesystem::exists(path);
+            }, &error) &&
+            events == std::vector<std::string>{"verify-before-read"} &&
+            loaded.instance_id == spec.instance_id &&
+            loaded.service_name == spec.service_name &&
+            loaded.staging_directory == spec.staging_directory &&
+            loaded.executable_path == spec.executable_path &&
+            loaded.parent.process_id == spec.parent.process_id &&
+            loaded.parent.creation_time == spec.parent.creation_time &&
+            loaded.parent.session_id == spec.parent.session_id &&
+            loaded.parent.user_sid == spec.parent.user_sid &&
+            loaded.parent.logon_sid == spec.parent.logon_sid,
+        "the persisted recovery intent is decoded from disk with the complete owner scope intact");
+
+  const auto failed_final = (temp.path / L"failed.intent").wstring();
+  const auto failed_temporary = (temp.path / L"failed.intent.tmp").wstring();
+  check(!detail::persist_portable_helper_recovery_file(
+            spec, failed_final, failed_temporary,
+            [](const std::wstring&, void*, std::string* detail) {
+              if (detail) *detail = "injected ACL hardening failure";
+              return false;
+            },
+            [](const std::wstring&, std::string*) { return true; }, &error) &&
+            !std::filesystem::exists(failed_final) &&
+            !std::filesystem::exists(failed_temporary) &&
+            error == "injected ACL hardening failure",
+        "a hardening failure never publishes a final recovery intent and removes its transaction temp");
+
+  const auto collision_final = (temp.path / L"collision.intent").wstring();
+  const auto collision_temporary = (temp.path / L"collision.intent.tmp").wstring();
+  {
+    std::ofstream existing(collision_final, std::ios::binary);
+    existing << "pre-existing-owner";
+  }
+  check(!detail::persist_portable_helper_recovery_file(
+            spec, collision_final, collision_temporary,
+            [](const std::wstring&, void* file_handle, std::string*) {
+              return file_handle != nullptr && file_handle != INVALID_HANDLE_VALUE;
+            },
+            [](const std::wstring&, std::string*) { return true; }, &error) &&
+            std::filesystem::exists(collision_final) &&
+            !std::filesystem::exists(collision_temporary),
+        "the atomic recovery writer never replaces a pre-existing owner record");
+  std::ifstream existing(collision_final, std::ios::binary);
+  const auto contents = std::string(
+      std::istreambuf_iterator<char>{existing}, std::istreambuf_iterator<char>{});
+  check(contents == "pre-existing-owner",
+        "a recovery intent collision preserves the original file bytes");
+}
 
 bool files_are_equal(const std::filesystem::path& left,
                      const std::filesystem::path& right) {
@@ -644,6 +1059,240 @@ void test_recovery_record_is_restored_when_directory_removal_fails() {
         "an already absent staging directory is treated as completed cleanup");
 }
 
+void test_recovery_intent_scan_selection_and_cleanup_are_retryable() {
+  const auto base = test_spec();
+  auto make_candidate = [&](uint8_t id_byte) {
+    auto instance = base.instance_id;
+    instance[0] = id_byte;
+    auto parent = base.parent;
+    parent.process_id = 300 + id_byte;
+    std::wstring directory, image;
+    std::string error;
+    PortableHelperServiceSpec result;
+    const bool ok = portable_helper_staging_paths(
+            instance, &directory, &image, &error) &&
+        make_portable_helper_service_spec(instance, image, parent, &result, &error);
+    check(ok, "build a canonical recovery candidate without creating machine state");
+    return result;
+  };
+
+  const auto intent_only = make_candidate(0x61);
+  const auto record_missing = make_candidate(0x62);
+  const auto valid_record = make_candidate(0x63);
+  const auto orphan_record = make_candidate(0x64);
+  const auto conflicting_record = make_candidate(0x65);
+  const auto unavailable_record = make_candidate(0x66);
+  const auto invalid_intent = make_candidate(0x67);
+  std::map<std::wstring, PortableHelperInstanceId> directories{
+      {L"record-missing", record_missing.instance_id},
+      {L"valid-record", valid_record.instance_id},
+      {L"orphan-record", orphan_record.instance_id},
+      {L"conflicting-record", conflicting_record.instance_id},
+      {L"unavailable-record", unavailable_record.instance_id},
+      {L"invalid-intent", invalid_intent.instance_id},
+  };
+  std::map<std::wstring, PortableHelperServiceSpec> intents{
+      {L"intent-only", intent_only},
+      {L"record-missing", record_missing},
+      {L"conflicting-record", conflicting_record},
+      {L"unavailable-record", unavailable_record},
+      {L"invalid-intent", invalid_intent},
+  };
+  std::set<std::wstring> invalid_intents{L"invalid-intent"};
+  size_t record_checks = 0;
+  const auto record_check = [&](const PortableHelperInstanceId& id,
+                                const PortableHelperServiceSpec* expected,
+                                PortableHelperServiceSpec* actual,
+                                std::string* message) {
+    ++record_checks;
+    if (id == record_missing.instance_id || id == orphan_record.instance_id)
+      return detail::PortableHelperRecoveryRecordState::Missing;
+    if (id == conflicting_record.instance_id) {
+      if (message) *message = "injected intent/record mismatch";
+      return detail::PortableHelperRecoveryRecordState::Invalid;
+    }
+    if (id == unavailable_record.instance_id) {
+      if (message) *message = "injected record access failure";
+      return detail::PortableHelperRecoveryRecordState::Unavailable;
+    }
+    if (actual == nullptr)
+      return detail::PortableHelperRecoveryRecordState::Invalid;
+    if (expected != nullptr) {
+      *actual = *expected;
+    } else if (id == valid_record.instance_id) {
+      *actual = valid_record;
+    } else {
+      return detail::PortableHelperRecoveryRecordState::Invalid;
+    }
+    return detail::PortableHelperRecoveryRecordState::Valid;
+  };
+  std::vector<PortableHelperServiceSpec> records;
+  PortableHelperRecoveryReport report;
+  std::string error;
+  check(detail::select_portable_helper_recovery_records(
+            directories, intents, invalid_intents, record_check,
+            &records, &report, &error),
+        "select recovery work from isolated root-entry metadata");
+  check(records.size() == 3 && record_checks == 5 && report.invalid == 2 &&
+            report.pending == 1,
+        "intent-only and missing-record instances recover, while conflicts and uncertainty are retained");
+  check(std::any_of(records.begin(), records.end(), [&](const auto& value) {
+          return value.instance_id == intent_only.instance_id;
+        }) &&
+            std::any_of(records.begin(), records.end(), [&](const auto& value) {
+              return value.instance_id == record_missing.instance_id;
+            }) &&
+            std::any_of(records.begin(), records.end(), [&](const auto& value) {
+              return value.instance_id == valid_record.instance_id;
+            }),
+        "selected recovery specs are exactly the durable intent and validated legacy record owners");
+
+  size_t selection_continue_checks = 0;
+  size_t cancelled_selection_reads = 0;
+  PortableHelperRecoveryReport cancelled_selection_report;
+  std::vector<PortableHelperServiceSpec> cancelled_records;
+  check(detail::select_portable_helper_recovery_records(
+            directories, intents, {},
+            [&](const PortableHelperInstanceId&,
+                const PortableHelperServiceSpec* expected,
+                PortableHelperServiceSpec* actual, std::string*) {
+              ++cancelled_selection_reads;
+              if (expected && actual) *actual = *expected;
+              return detail::PortableHelperRecoveryRecordState::Valid;
+            }, &cancelled_records, &cancelled_selection_report, &error,
+            [&] { return ++selection_continue_checks < 2; }) &&
+            cancelled_selection_report.interrupted &&
+            cancelled_selection_reads == 1 && cancelled_records.size() == 1,
+        "recovery candidate selection honors stop after its current record read");
+
+  PortableHelperRecoveryReport temporary_report;
+  size_t removed = 0;
+  size_t cleanup_calls = 0;
+  bool fail_temporary_once = true;
+  std::set<std::wstring> temporary_files{
+      L"stale.intent.tmp", L"retry.intent.tmp"};
+  check(detail::cleanup_stale_portable_helper_intent_temporaries(
+            {{L"stale", L"stale.intent.tmp"},
+             {L"has-directory", L"has-directory.intent.tmp"},
+             {L"has-intent", L"has-intent.intent.tmp"},
+             {L"retry", L"retry.intent.tmp"}},
+            {L"has-directory"}, {L"has-intent"},
+            [&](const std::wstring& path, std::string* cleanup_error) {
+              ++cleanup_calls;
+              if (path == L"retry.intent.tmp" && fail_temporary_once) {
+                fail_temporary_once = false;
+                if (cleanup_error) *cleanup_error = "sharing violation";
+                return false;
+              }
+              return temporary_files.erase(path) == 1;
+            }, &temporary_report, &removed, &error),
+        "clean only non-conflicting interrupted intent writes");
+  check(removed == 1 && cleanup_calls == 2 && temporary_report.invalid == 2 &&
+            temporary_report.pending == 1,
+        "stale intent temp is removed, conflicts are preserved, and transient removal failure is retryable");
+  size_t cleanup_continue_checks = 0;
+  size_t cancelled_temp_cleanup_calls = 0;
+  PortableHelperRecoveryReport cancelled_temp_report;
+  check(detail::cleanup_stale_portable_helper_intent_temporaries(
+            {{L"first", L"first.intent.tmp"},
+             {L"second", L"second.intent.tmp"}}, {}, {},
+            [&](const std::wstring&, std::string*) {
+              ++cancelled_temp_cleanup_calls;
+              return true;
+            }, &cancelled_temp_report, &removed, &error,
+            [&] { return ++cleanup_continue_checks < 2; }) &&
+            cancelled_temp_report.interrupted && removed == 1 &&
+            cancelled_temp_cleanup_calls == 1,
+        "recovery temp cleanup honors stop after the current file operation");
+  PortableHelperRecoveryReport temporary_retry_report;
+  check(detail::cleanup_stale_portable_helper_intent_temporaries(
+            {{L"retry", L"retry.intent.tmp"}}, {}, {},
+            [&](const std::wstring& path, std::string*) {
+              return temporary_files.erase(path) == 1;
+            }, &temporary_retry_report, &removed, &error) &&
+            removed == 1 && temporary_retry_report.pending == 0 &&
+            temporary_files.empty(),
+        "a later recovery pass removes an intent temp after its transient sharing failure clears");
+
+  bool directory_absent = false;
+  bool intent_present = true;
+  bool fail_intent_remove_once = true;
+  size_t intent_removals = 0;
+  const auto absence_check = [&](const std::wstring&, bool* absent,
+                                 std::string*) {
+    if (absent) *absent = directory_absent;
+    return absent != nullptr;
+  };
+  const auto remove_intent = [&](std::string* remove_error) {
+    ++intent_removals;
+    if (fail_intent_remove_once) {
+      fail_intent_remove_once = false;
+      if (remove_error) *remove_error = "transient intent delete failure";
+      return false;
+    }
+    if (!directory_absent) {
+      if (remove_error) *remove_error = "directory is still present";
+      return false;
+    }
+    intent_present = false;
+    return true;
+  };
+  check(!detail::remove_recovery_intent_after_directory_absent(
+            L"isolated-helper", true, absence_check, remove_intent, &error) &&
+            intent_present && intent_removals == 0,
+        "a failed or incomplete directory deletion keeps the durable intent for retry");
+  directory_absent = true;
+  check(!detail::remove_recovery_intent_after_directory_absent(
+            L"isolated-helper", true, absence_check, remove_intent, &error) &&
+            intent_present && intent_removals == 1 &&
+            error.find("transient intent delete failure") != std::string::npos,
+        "intent deletion failure remains visible and retains the owner record");
+  check(detail::remove_recovery_intent_after_directory_absent(
+            L"isolated-helper", true, absence_check, remove_intent, &error) &&
+            !intent_present && intent_removals == 2,
+        "a later retry removes the root intent after directory absence is confirmed");
+}
+
+void test_interrupted_recovery_temporary_is_hardened_before_removal() {
+  std::vector<std::string> events;
+  std::string error;
+  const auto action = [&](const char* name) {
+    return [&, name](const std::wstring&, std::string*) {
+      events.emplace_back(name);
+      return true;
+    };
+  };
+  check(detail::harden_and_remove_interrupted_recovery_file(
+            L"isolated.intent.tmp", action("harden"), action("verify"),
+            action("remove"), &error) &&
+            events == std::vector<std::string>{"harden", "verify", "remove"},
+        "an interrupted recovery temp is hardened and revalidated before deletion");
+
+  events.clear();
+  check(!detail::harden_and_remove_interrupted_recovery_file(
+            L"isolated.intent.tmp",
+            [&](const std::wstring&, std::string* message) {
+              events.emplace_back("harden");
+              if (message) *message = "active writer sharing violation";
+              return false;
+            }, action("verify"), action("remove"), &error) &&
+            events == std::vector<std::string>{"harden"} &&
+            error == "active writer sharing violation",
+        "an in-flight writer prevents temp hardening and deletion until a later scan");
+
+  events.clear();
+  check(!detail::harden_and_remove_interrupted_recovery_file(
+            L"isolated.intent.tmp", action("harden"),
+            [&](const std::wstring&, std::string* message) {
+              events.emplace_back("verify");
+              if (message) *message = "file identity changed";
+              return false;
+            }, action("remove"), &error) &&
+            events == std::vector<std::string>{"harden", "verify"} &&
+            error == "file identity changed",
+        "an unverifiable interrupted temp is retained without deletion");
+}
+
 void test_recovery_scan_keeps_live_parent_and_cleans_only_stale_records() {
   const auto active = test_spec();
   auto build_spec = [&](uint8_t id_byte, uint32_t process_id,
@@ -782,6 +1431,9 @@ int main() {
   test_instance_names_and_spec_validation();
   test_service_start_arguments_are_exact_and_instance_bound();
   test_recovery_record_is_versioned_and_instance_bound();
+  test_staging_persists_recovery_before_copy_and_rolls_back_safely();
+  test_recovery_root_enumeration_uses_real_isolated_directory_entries();
+  test_recovery_file_transaction_persists_and_loads_in_isolated_directory();
   test_publisher_signature_requires_trusted_pinned_signer();
   test_helper_image_copy_is_validated_and_exclusive();
   test_successful_lifecycle_is_ordered_and_idempotent();
@@ -791,6 +1443,8 @@ int main() {
   test_delete_failure_is_visible_and_retryable();
   test_staged_image_cleanup_failure_is_visible_and_retryable();
   test_recovery_record_is_restored_when_directory_removal_fails();
+  test_recovery_intent_scan_selection_and_cleanup_are_retryable();
+  test_interrupted_recovery_temporary_is_hardened_before_removal();
   test_recovery_scan_keeps_live_parent_and_cleans_only_stale_records();
   test_recovery_stops_after_current_backend_operation_when_cancelled();
   test_create_failure_never_starts_or_deletes_a_collision();

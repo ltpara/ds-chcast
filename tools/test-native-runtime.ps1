@@ -1,7 +1,7 @@
 # Opt-in, loopback-only Windows tray/tunnel acceptance. Requires an existing
 # CMake build tree and Go. Does not install a service or alter host profiles.
 [CmdletBinding()]
-param([string]$BuildDirectory = 'build', [switch]$Browser, [switch]$Flutter, [switch]$DualFlutter, [switch]$MultiWindow, [switch]$MultiWindowInput, [switch]$MultiWindowAudio, [switch]$MultiWindowDisplay, [switch]$MultiWindowCloseFailure, [switch]$FileTransfer, [switch]$ViewerStrategy, [switch]$InputInjection, [switch]$KeyboardShortcuts)
+param([string]$BuildDirectory = 'build', [switch]$Browser, [switch]$Flutter, [switch]$DualFlutter, [switch]$MultiWindow, [switch]$MultiWindowInput, [switch]$MultiWindowAudio, [switch]$MultiWindowDisplay, [switch]$MultiWindowCloseFailure, [switch]$FileTransfer, [switch]$ViewerStrategy, [switch]$InputInjection, [switch]$KeyboardShortcuts, [switch]$LocalIme, [switch]$SendText, [switch]$SpecialKeys)
 
 $ErrorActionPreference = 'Stop'
 if ($Flutter -and -not $Browser -and -not $MultiWindow -and -not $MultiWindowAudio -and -not $MultiWindowDisplay -and -not $FileTransfer -and -not $ViewerStrategy -and -not $InputInjection -and -not $KeyboardShortcuts) {
@@ -18,6 +18,15 @@ if ($MultiWindowCloseFailure -and -not ($Flutter -and $MultiWindow)) {
 }
 if ($MultiWindowInput -and -not $MultiWindow) {
     throw '-MultiWindowInput requires -MultiWindow.'
+}
+if ($LocalIme -and -not ($Flutter -and $MultiWindow -and $MultiWindowInput)) {
+    throw '-LocalIme requires -Flutter -MultiWindow -MultiWindowInput and installed US/German/Chinese input layouts.'
+}
+if ($SendText -and -not ($Flutter -and $MultiWindow -and $MultiWindowInput)) {
+    throw '-SendText requires -Flutter -MultiWindow -MultiWindowInput.'
+}
+if ($SpecialKeys -and -not ($Flutter -and $MultiWindow -and $MultiWindowInput)) {
+    throw '-SpecialKeys requires -Flutter -MultiWindow -MultiWindowInput.'
 }
 if ($MultiWindowAudio -and -not $Flutter) {
     throw '-MultiWindowAudio requires -Flutter.'
@@ -74,6 +83,9 @@ $oldFlutterBin = [Environment]::GetEnvironmentVariable('CHAST_NATIVE_FLUTTER_BIN
 $oldDualFlutter = [Environment]::GetEnvironmentVariable('CHAST_NATIVE_DUAL_FLUTTER', 'Process')
 $oldMultiWindow = [Environment]::GetEnvironmentVariable('CHAST_NATIVE_MULTIWINDOW', 'Process')
 $oldMultiWindowInput = [Environment]::GetEnvironmentVariable('CHAST_NATIVE_MULTIWINDOW_INPUT', 'Process')
+$oldLocalIme = [Environment]::GetEnvironmentVariable('CHAST_NATIVE_LOCAL_IME', 'Process')
+$oldSendText = [Environment]::GetEnvironmentVariable('CHAST_NATIVE_SEND_TEXT', 'Process')
+$oldSpecialKeys = [Environment]::GetEnvironmentVariable('CHAST_NATIVE_SPECIAL_KEYS', 'Process')
 $oldMultiWindowAudio = [Environment]::GetEnvironmentVariable('CHAST_NATIVE_MULTIWINDOW_AUDIO', 'Process')
 $oldMultiWindowDisplay = [Environment]::GetEnvironmentVariable('CHAST_NATIVE_MULTIWINDOW_DISPLAY', 'Process')
 $oldClosePostFailure = [Environment]::GetEnvironmentVariable('CHAST_NATIVE_TEST_FAIL_TAB_CLOSE_POST_ONCE', 'Process')
@@ -84,6 +96,12 @@ $oldInputInjection = [Environment]::GetEnvironmentVariable('CHAST_NATIVE_INPUT_I
 $oldKeyboardShortcuts = [Environment]::GetEnvironmentVariable('CHAST_NATIVE_KEYBOARD_SHORTCUTS', 'Process')
 Push-Location $repoRoot
 try {
+    if ($LocalIme) { $env:CHAST_NATIVE_LOCAL_IME = '1' }
+    else { Remove-Item Env:CHAST_NATIVE_LOCAL_IME -ErrorAction SilentlyContinue }
+    if ($SendText) { $env:CHAST_NATIVE_SEND_TEXT = '1' }
+    else { Remove-Item Env:CHAST_NATIVE_SEND_TEXT -ErrorAction SilentlyContinue }
+    if ($SpecialKeys) { $env:CHAST_NATIVE_SPECIAL_KEYS = '1' }
+    else { Remove-Item Env:CHAST_NATIVE_SPECIAL_KEYS -ErrorAction SilentlyContinue }
     & cmake --build $buildRoot --config Release --target chast-host chast-live-viewer-probe -j 4 *> (Join-Path $runRoot 'build.log')
     if ($LASTEXITCODE -ne 0) { throw "Native build failed; see $runRoot\build.log" }
     if ($MultiWindowAudio -or $MultiWindowDisplay) {
@@ -201,6 +219,9 @@ try {
     [Environment]::SetEnvironmentVariable('CHAST_NATIVE_DUAL_FLUTTER', $oldDualFlutter, 'Process')
     [Environment]::SetEnvironmentVariable('CHAST_NATIVE_MULTIWINDOW', $oldMultiWindow, 'Process')
     [Environment]::SetEnvironmentVariable('CHAST_NATIVE_MULTIWINDOW_INPUT', $oldMultiWindowInput, 'Process')
+    [Environment]::SetEnvironmentVariable('CHAST_NATIVE_LOCAL_IME', $oldLocalIme, 'Process')
+    [Environment]::SetEnvironmentVariable('CHAST_NATIVE_SEND_TEXT', $oldSendText, 'Process')
+    [Environment]::SetEnvironmentVariable('CHAST_NATIVE_SPECIAL_KEYS', $oldSpecialKeys, 'Process')
     [Environment]::SetEnvironmentVariable('CHAST_NATIVE_MULTIWINDOW_AUDIO', $oldMultiWindowAudio, 'Process')
     [Environment]::SetEnvironmentVariable('CHAST_NATIVE_MULTIWINDOW_DISPLAY', $oldMultiWindowDisplay, 'Process')
     [Environment]::SetEnvironmentVariable('CHAST_NATIVE_TEST_FAIL_TAB_CLOSE_POST_ONCE', $oldClosePostFailure, 'Process')

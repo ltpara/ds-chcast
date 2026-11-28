@@ -829,6 +829,39 @@ bool validate_portable_helper_input_cleanup_request(
   return true;
 }
 
+bool detail::run_portable_helper_input_cleanup_worker_transaction(
+    PortableHelperPipe& channel,
+    const PortableHelperInputJournalScope& scope,
+    const std::function<bool(std::string*)>& recover,
+    std::string* error) {
+  if (error != nullptr) error->clear();
+  if (!recover)
+    return fail(error, "input cleanup worker has no recovery transaction");
+
+  PortableHelperMessage request;
+  if (!channel.Receive(&request, 10000, error) ||
+      !validate_portable_helper_input_cleanup_request(request, scope, error))
+    return false;
+
+  std::string recovery_error;
+  const bool recovered = recover(&recovery_error);
+  PortableHelperMessage response;
+  response.type = PortableHelperMessageType::Acknowledgement;
+  response.request_id = request.request_id;
+  response.payload = {static_cast<uint8_t>(recovered ? 1 : 0)};
+  std::string send_error;
+  const bool acknowledged = channel.Send(std::move(response), 3000, &send_error);
+  if (!recovered)
+    return fail(error, recovery_error.empty()
+                           ? "input cleanup worker could not release its journal state"
+                           : recovery_error);
+  if (!acknowledged)
+    return fail(error, send_error.empty()
+                           ? "input cleanup completed but its acknowledgement was lost"
+                           : send_error);
+  return true;
+}
+
 bool run_portable_helper_input_cleanup_worker(
     PortableHelperPipe& channel,
     const PortableHelperInputCleanupLaunchArguments& arguments,
@@ -852,39 +885,24 @@ bool run_portable_helper_input_cleanup_worker(
   scope.connection_id = arguments.connection_id;
   scope.windows_session_id = expected_worker.session_id;
   scope.generation = arguments.generation;
-  PortableHelperMessage request;
-  if (!channel.Receive(&request, 10000, error) ||
-      !validate_portable_helper_input_cleanup_request(request, scope, error))
-    return false;
-
-  auto store = PortableHelperInputJournalFileStore::OpenForInstance(scope, error);
-  if (!store) return false;
-  const bool recovered = recover_portable_helper_input_journal(
-      scope, *store,
-      [](const PortableHelperInputJournalScope& executor_scope,
-         const PortableHelperInputJournalImage& image,
-         std::string* executor_error) {
-        PortableHelperInputCleanupPlan plan;
-        return make_portable_helper_input_cleanup_plan(
-                   executor_scope, image, &plan, executor_error) &&
-            execute_portable_helper_input_cleanup_plan(plan, executor_error);
+  return detail::run_portable_helper_input_cleanup_worker_transaction(
+      channel, scope,
+      [&scope](std::string* recovery_error) {
+        auto store = PortableHelperInputJournalFileStore::OpenForInstance(
+            scope, recovery_error);
+        if (!store) return false;
+        return recover_portable_helper_input_journal(
+            scope, *store,
+            [](const PortableHelperInputJournalScope& executor_scope,
+               const PortableHelperInputJournalImage& image,
+               std::string* executor_error) {
+              PortableHelperInputCleanupPlan plan;
+              return make_portable_helper_input_cleanup_plan(
+                         executor_scope, image, &plan, executor_error) &&
+                  execute_portable_helper_input_cleanup_plan(plan,
+                                                             executor_error);
+            }, recovery_error);
       }, error);
-
-  PortableHelperMessage response;
-  response.type = PortableHelperMessageType::Acknowledgement;
-  response.request_id = request.request_id;
-  response.payload = {static_cast<uint8_t>(recovered ? 1 : 0)};
-  std::string send_error;
-  const bool acknowledged = channel.Send(std::move(response), 3000, &send_error);
-  if (!recovered)
-    return fail(error, error != nullptr && !error->empty()
-                           ? *error
-                           : "input cleanup worker could not release its journal state");
-  if (!acknowledged)
-    return fail(error, send_error.empty()
-                           ? "input cleanup completed but its acknowledgement was lost"
-                           : send_error);
-  return true;
 }
 
 bool accept_portable_helper_session_worker_grant(

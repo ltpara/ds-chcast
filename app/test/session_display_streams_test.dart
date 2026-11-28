@@ -204,6 +204,28 @@ void main() {
           tester.widget<RemoteToolbar>(find.byType(RemoteToolbar));
       toolbar().onToggleControl();
       await tester.pump();
+      final mainView = tester.widget<RemoteView>(find.byType(RemoteView));
+      mainView.onGesture!(const Offset(100, 50), false, 120, -240);
+      await tester.pump();
+      expect(inputs.last['x'], 120);
+      expect(inputs.last['y'], -240);
+      toolbar().onToggleReverseWheel!();
+      await tester.pump();
+      final reversedView = tester.widget<RemoteView>(find.byType(RemoteView));
+      reversedView.onGesture!(const Offset(100, 50), false, 120, -240);
+      reversedView.onGesture!(const Offset(100, 50), true, 0, 120);
+      await tester.pump();
+      expect(
+        inputs
+            .where((i) => i['kind'] == 5)
+            .map((i) => [i['action'], i['x'], i['y']]),
+        [
+          [0, 120, -240],
+          [0, -120, 240],
+          [1, 0, 120],
+        ],
+      );
+      inputs.clear();
       toolbar().onToggleRelativeMouse!();
       await tester.pump();
       final initialRelativeCall = relativeMouseCalls.last;
@@ -310,6 +332,20 @@ void main() {
       ]);
       expect(inputs.first['x'], -1180);
       expect(inputs.first['y'], -50);
+
+      inputs.clear();
+      left.onGesture!(const Offset(100, 50), false, 120, -240);
+      left.onGesture!(const Offset(100, 50), true, 0, 120);
+      await tester.pump();
+      expect(
+        inputs
+            .where((i) => i['kind'] == 5)
+            .map((i) => [i['action'], i['x'], i['y']]),
+        [
+          [0, -120, 240],
+          [1, 0, 120],
+        ],
+      );
 
       tester
           .widgetList<DisplayStreamView>(find.byType(DisplayStreamView))

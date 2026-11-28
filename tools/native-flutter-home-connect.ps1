@@ -6,7 +6,9 @@ param(
     [switch]$UseExistingCredentials,
     [switch]$AllowEmptyToken,
     [switch]$CloseSelectedTab,
-    [switch]$ExpectCloseFailure
+    [switch]$ExpectCloseFailure,
+    [switch]$VerifyKeyboardNavigation,
+    [switch]$VerifyAccessibility
 )
 
 $ErrorActionPreference = 'Stop'
@@ -29,6 +31,12 @@ public static class FlutterHomeInput {
     public struct Rect { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)]
     public struct Point { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GuiThreadInfo {
+        public uint Size, Flags;
+        public IntPtr Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+        public Rect CaretRect;
+    }
     public struct SessionTabState {
         public IntPtr Host;
         public IntPtr Tabs;
@@ -36,6 +44,7 @@ public static class FlutterHomeInput {
         public int Selected;
         public int SessionWindows;
         public int VisibleSessionWindows;
+        public IntPtr VisibleSessionWindow;
     }
     [StructLayout(LayoutKind.Sequential)]
     private struct TabItem {
@@ -64,6 +73,8 @@ public static class FlutterHomeInput {
     public static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")]
     public static extern IntPtr SendMessageW(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
+    [DllImport("user32.dll", EntryPoint = "PostMessageW")]
+    public static extern bool PostMessageW(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
     [DllImport("user32.dll", EntryPoint = "GetDlgItem")]
     public static extern IntPtr GetDlgItem(IntPtr window, int controlId);
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -98,9 +109,59 @@ public static class FlutterHomeInput {
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
     [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    private static extern bool GetGUIThreadInfo(uint threadId, ref GuiThreadInfo info);
+    [DllImport("user32.dll")]
+    public static extern bool IsChild(IntPtr parent, IntPtr child);
+    public static IntPtr FocusedWindow(IntPtr window) {
+        uint processId;
+        var threadId = GetWindowThreadProcessId(window, out processId);
+        var info = new GuiThreadInfo { Size = (uint)Marshal.SizeOf(typeof(GuiThreadInfo)) };
+        return threadId != 0 && GetGUIThreadInfo(threadId, ref info) ? info.Focus : IntPtr.Zero;
+    }
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")]
+    private static extern bool BringWindowToTop(IntPtr window);
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr window, int command);
+    [DllImport("user32.dll")]
+    private static extern bool AttachThreadInput(uint attachThread, uint attachToThread, bool attach);
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")]
+    public static extern void keybd_event(byte virtualKey, byte scanCode,
+        uint flags, UIntPtr extraInfo);
+    [DllImport("user32.dll")]
+    private static extern void SwitchToThisWindow(IntPtr window, bool altTab);
+    [DllImport("user32.dll")]
     private static extern IntPtr GetParent(IntPtr window);
     [DllImport("user32.dll")]
     public static extern bool IsWindowVisible(IntPtr window);
+    public static bool BringToForeground(IntPtr window) {
+        if (GetForegroundWindow() == window) return true;
+        ShowWindow(window, 9);
+        var foreground = GetForegroundWindow();
+        uint foregroundProcessId;
+        var foregroundThread = GetWindowThreadProcessId(foreground, out foregroundProcessId);
+        var currentThread = GetCurrentThreadId();
+        var attached = false;
+        try {
+            if (foregroundThread != 0 && foregroundThread != currentThread)
+                attached = AttachThreadInput(currentThread, foregroundThread, true);
+            BringWindowToTop(window);
+            var broughtForward = SetForegroundWindow(window);
+            if (!broughtForward && GetForegroundWindow() != window) {
+                keybd_event(0x12, 0, 0, UIntPtr.Zero);
+                try { SwitchToThisWindow(window, true); }
+                finally { keybd_event(0x12, 0, 2, UIntPtr.Zero); }
+            }
+            return GetForegroundWindow() == window;
+        } finally {
+            if (attached) AttachThreadInput(currentThread, foregroundThread, false);
+        }
+    }
     public static string DescribeProcessWindows(int ownerProcessId) {
         var result = new StringBuilder();
         EnumWindows((window, _) => {
@@ -313,7 +374,10 @@ public static class FlutterHomeInput {
                 GetClassName(child, className, className.Capacity);
                 if (className.ToString() == "FLUTTER_RUNNER_WIN32_WINDOW") {
                     state.SessionWindows++;
-                    if (IsWindowVisible(child)) state.VisibleSessionWindows++;
+                    if (IsWindowVisible(child)) {
+                        state.VisibleSessionWindows++;
+                        state.VisibleSessionWindow = child;
+                    }
                 }
                 return true;
             }, IntPtr.Zero);
@@ -438,6 +502,129 @@ function Get-SessionTabCount {
 
 function Get-SessionTabState {
     [FlutterHomeInput]::FindSessionTabs($ProcessId)
+}
+
+function Send-SessionTabShortcut([bool]$Previous) {
+    $controlDown = $false
+    $shiftDown = $false
+    $tabDown = $false
+    try {
+        [FlutterHomeInput]::keybd_event(0x11, 0, 0, [UIntPtr]::Zero)
+        $controlDown = $true
+        if ($Previous) {
+            [FlutterHomeInput]::keybd_event(0x10, 0, 0, [UIntPtr]::Zero)
+            $shiftDown = $true
+        }
+        [FlutterHomeInput]::keybd_event(0x09, 0, 0, [UIntPtr]::Zero)
+        $tabDown = $true
+        # Exercise the runner's WM_KEYDOWN previous-state bit while the chord
+        # is still held; a repeat must be consumed without cycling a second time.
+        Start-Sleep -Milliseconds 60
+        $hostWindow = (Get-SessionTabState).Host
+        if (-not [FlutterHomeInput]::PostMessageW($hostWindow, 0x0100,
+                [IntPtr]0x09, [IntPtr]::new(0x40000001))) {
+            throw 'Could not post the synthetic Ctrl+Tab auto-repeat message.'
+        }
+        Start-Sleep -Milliseconds 80
+    } finally {
+        if ($tabDown) {
+            [FlutterHomeInput]::keybd_event(0x09, 0, 2, [UIntPtr]::Zero)
+        }
+        if ($shiftDown) {
+            [FlutterHomeInput]::keybd_event(0x10, 0, 2, [UIntPtr]::Zero)
+        }
+        if ($controlDown) {
+            [FlutterHomeInput]::keybd_event(0x11, 0, 2, [UIntPtr]::Zero)
+        }
+    }
+}
+
+function Wait-ForSelectedSessionTab([int]$Index, [int]$ExpectedCount) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(3)
+    do {
+        Start-Sleep -Milliseconds 50
+        $state = Get-SessionTabState
+    } while (($state.Selected -ne $Index -or $state.Count -ne $ExpectedCount -or
+        $state.SessionWindows -ne $ExpectedCount -or
+        $state.VisibleSessionWindows -ne 1) -and
+        [DateTime]::UtcNow -lt $deadline)
+    if ($state.Selected -ne $Index -or $state.Count -ne $ExpectedCount -or
+        $state.SessionWindows -ne $ExpectedCount -or
+        $state.VisibleSessionWindows -ne 1) {
+        throw "Tab navigation expected selected=$Index, count=$ExpectedCount and one visible session; found selected=$($state.Selected), count=$($state.Count), windows=$($state.SessionWindows), visible=$($state.VisibleSessionWindows)."
+    }
+    return $state
+}
+
+function Assert-SessionTabShortcutKeyUpTrace {
+    $tracePath = Join-Path $ArtifactDirectory 'session-tabs.tsv'
+    if (-not (Test-Path -LiteralPath $tracePath -PathType Leaf)) {
+        throw 'The runner lifecycle trace is unavailable for shortcut key-up verification.'
+    }
+    $swallowed = @(
+        Get-Content -LiteralPath $tracePath | ForEach-Object {
+            $fields = $_.Split("`t")
+            if ($fields.Length -gt 6 -and $fields[0] -eq 'runner' -and
+                $fields[1] -eq 'session-tab-shortcut-keyup-swallowed') {
+                [pscustomobject]@{
+                    Message = [int]$fields[5]
+                    KeyBit = [int]$fields[6]
+                }
+            }
+        }
+    )
+    $tabUps = @($swallowed | Where-Object { $_.KeyBit -eq 1 }).Count
+    $controlUps = @($swallowed | Where-Object { $_.KeyBit -eq 2 }).Count
+    $shiftUps = @($swallowed | Where-Object { $_.KeyBit -eq 4 }).Count
+    if ($swallowed.Count -ne 5 -or $tabUps -ne 2 -or
+        $controlUps -ne 2 -or $shiftUps -ne 1 -or
+        @($swallowed | Where-Object { $_.Message -ne 0x0101 }).Count -ne 0) {
+        throw "Expected swallowed WM_KEYUP counts Tab=2/Ctrl=2/Shift=1; found total=$($swallowed.Count), Tab=$tabUps, Ctrl=$controlUps, Shift=$shiftUps."
+    }
+    return [ordered]@{
+        total = $swallowed.Count
+        tab = $tabUps
+        control = $controlUps
+        shift = $shiftUps
+        message = 'WM_KEYUP'
+    }
+}
+
+function Test-SessionTabKeyboardNavigation {
+    $before = Get-SessionTabState
+    if ($before.Count -ne 2 -or $before.SessionWindows -ne 2 -or
+        $before.VisibleSessionWindows -ne 1 -or $before.Selected -lt 0) {
+        throw 'Keyboard tab navigation verification requires two live tabs and one visible session.'
+    }
+    $previousForeground = [FlutterHomeInput]::GetForegroundWindow()
+    $nextIndex = ($before.Selected + 1) % $before.Count
+    try {
+        if (-not [FlutterHomeInput]::BringToForeground($before.Host)) {
+            throw 'Could not foreground the session host for keyboard tab navigation.'
+        }
+        Send-SessionTabShortcut $false
+        $afterNext = Wait-ForSelectedSessionTab $nextIndex $before.Count
+        Send-SessionTabShortcut $true
+        $afterPrevious = Wait-ForSelectedSessionTab $before.Selected $before.Count
+        Start-Sleep -Milliseconds 120
+        $keyUpEvidence = Assert-SessionTabShortcutKeyUpTrace
+    } finally {
+        if ($previousForeground -ne [IntPtr]::Zero -and
+            $previousForeground -ne $before.Host) {
+            [void][FlutterHomeInput]::BringToForeground($previousForeground)
+        }
+    }
+    $evidence = [ordered]@{
+        scope = 'Windows Flutter Release loopback; local Ctrl+Tab and Ctrl+Shift+Tab with a synthetic WM_KEYDOWN repeat'
+        before = $before
+        after_next = $afterNext
+        after_previous = $afterPrevious
+        shortcut_key_ups_swallowed = $keyUpEvidence
+        restored_foreground = $previousForeground.ToInt64()
+    }
+    $evidence | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath `
+        (Join-Path $ArtifactDirectory 'flutter-session-tab-keyboard-navigation.json') -Encoding UTF8
+    Write-Output "Verified Ctrl+Tab selected $nextIndex, its synthetic key-repeat did not switch again, and Ctrl+Shift+Tab restored $($before.Selected); runner trace confirms swallowed WM_KEYUP counts Tab=2/Ctrl=2/Shift=1. One of two session windows remained visible."
 }
 
 if ($CloseSelectedTab) {
@@ -606,9 +793,12 @@ if ($ExpectedSessionCount -gt 1) {
     $tabLabels = @([FlutterHomeInput]::GetTabLabels($state.Tabs))
     if ($tabLabels.Count -ne $ExpectedSessionCount -or
         @($tabLabels | Select-Object -Unique).Count -ne $ExpectedSessionCount) {
-        throw "Expected distinct accessible captions for all $ExpectedSessionCount session tabs; found: $($tabLabels -join ' | ')."
+        throw "Expected distinct native captions for all $ExpectedSessionCount session tabs; found: $($tabLabels -join ' | ')."
     }
-    Write-Output "Verified distinct accessible session tab captions: $($tabLabels -join ' | ')."
+    Write-Output "Verified distinct native session tab captions: $($tabLabels -join ' | ')."
+    if (-not [FlutterHomeInput]::BringToForeground($state.Host)) {
+        throw 'Could not bring the tab host to the foreground before its hover tooltip check.'
+    }
     $savedCursor = New-Object FlutterHomeInput+Point
     if (-not [FlutterHomeInput]::GetCursorPos([ref]$savedCursor)) {
         throw 'Could not save the cursor position before the tooltip check.'
@@ -639,6 +829,14 @@ if ($ExpectedSessionCount -gt 1) {
         $tooltipWindow = [IntPtr]::Zero
         $tooltipDeadline = [DateTime]::UtcNow.AddSeconds(3)
         do {
+            if ([FlutterHomeInput]::GetForegroundWindow() -ne $state.Host) {
+                if (-not [FlutterHomeInput]::BringToForeground($state.Host)) {
+                    throw 'The tab host lost foreground during its tooltip check.'
+                }
+                [void][FlutterHomeInput]::SetCursorPos($hoverPoint.X, $hoverPoint.Y)
+                [void][FlutterHomeInput]::SendMessageW(
+                    $state.Tabs, 0x0200, [IntPtr]::Zero, $packedPoint)
+            }
             Start-Sleep -Milliseconds 100
             $tooltipWindow = [FlutterHomeInput]::FindVisibleWindowHandle(
                 $ProcessId, $tabLabels[$hoverIndex], 'ChastSessionTabTooltip')
@@ -681,5 +879,18 @@ if ($ExpectedSessionCount -gt 1) {
     $state = Select-SessionTab $firstIndex
     Capture-Window $hostWindow (Join-Path $ArtifactDirectory 'flutter-session-tabs-after-switch-back.png')
     Write-Output "Verified session tab switching: selected $firstIndex -> $otherIndex -> $firstIndex; one of $($state.SessionWindows) session windows was visible at each step."
+    if ($VerifyKeyboardNavigation) {
+        Test-SessionTabKeyboardNavigation
+        & (Join-Path $PSScriptRoot 'native-flutter-tab-shortcut-boundaries.ps1') `
+            -ProcessId $ProcessId -HomeWindow $homeWindow -ArtifactDirectory $ArtifactDirectory
+    }
+    if ($VerifyAccessibility) {
+        & (Join-Path $PSScriptRoot 'native-flutter-tab-accessibility.ps1') `
+            -ProcessId $ProcessId -HomeWindow $homeWindow -ArtifactDirectory $ArtifactDirectory
+    }
+}
+if ($VerifyKeyboardNavigation -and $ExpectedSessionCount -eq 1) {
+    & (Join-Path $PSScriptRoot 'native-flutter-tab-shortcut-boundaries.ps1') `
+        -ProcessId $ProcessId -HomeWindow $homeWindow -ArtifactDirectory $ArtifactDirectory -SingleTab
 }
 Write-Output "Submitted Flutter connection for $PeerId through HWND $viewHandle; $ExpectedSessionCount session tab(s) are open."

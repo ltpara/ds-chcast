@@ -38,6 +38,7 @@ import '../view_prefs.dart';
 import '../view_scale.dart';
 import '../view_scroll.dart';
 import '../viewer_bridge.dart';
+import '../widgets/display_recovery_notice.dart';
 import '../viewer_strategy.dart';
 import '../widgets/camera_panel.dart';
 import '../widgets/display_stream_view.dart';
@@ -349,7 +350,10 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   String? _startError;
   int _textureId = -1;
   DisplayStreamController? _displayStreams;
-  bool _openingDisplayWindow = false;
+  // An old window response must not unlock an opening on the next session.
+  Object? _openingDisplayWindow;
+  // A newer display choice supersedes local continuations of an older one.
+  int _displaySelectionRequest = 0;
   List<int>? _displaySelection;
   _DisplayStreamLayout? _displayStreamLayout;
   bool get _independentDisplays => _displayStreams?.state.active == true;
@@ -379,6 +383,8 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   bool _keyboardChanging = false;
   int _keyCaptureGeneration = 0;
   int _shortcutCaptureGeneration = 0;
+  int _specialActionGeneration = 0;
+  bool _sendingSpecialAction = false;
   List<RemoteShortcutBinding> _remoteShortcuts =
       const <RemoteShortcutBinding>[];
   final Set<int> _shortcutKeysHeldLocally = <int>{};
@@ -418,6 +424,19 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   // toolbar marks it while the host works; a refusal drops it and leaves
   // [_display] pointing at the output that is still streaming.
   int? _pendingDisplay;
+  int? _pendingDisplayRequest;
+  int _modeRequestSerial = 0;
+  int? _pendingModeRequest;
+  int? _pendingModeDisplay;
+  int _followRequestSerial = 0;
+  int? _pendingFollowRequest;
+  int? _pendingFollowFlags;
+  Completer<bool>? _followCompletion;
+  Timer? _followTimer;
+  // A timeout/local failure cannot prove an earlier queued enable did not run.
+  bool _followNeedsConfirmation = false;
+  int _modesRequestSerial = 0;
+  int? _modesRequestId;
   // The output chosen by the host when this connection started in automatic
   // mode. Keep it stable while local multi-display layouts change focus.
   int? _serverDefaultDisplay;
@@ -515,6 +534,8 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   bool _fileReportBusy = false;
 
   bool get _inputActive =>
+      !_closing &&
+      !_reconnecting &&
       !_keyboardChanging &&
       !_annotationMode &&
       _controlEnabled &&
@@ -646,6 +667,9 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     }
     _account = widget.account;
     _resetViewerStrategyForIdentity();
+    _display = widget.initialDisplay;
+    _displaySelection = null;
+    _displayStreamLayout = null;
     unawaited(_restartForWidgetIdentity());
   }
 
@@ -1607,6 +1631,8 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
       defaultViewOnlySet: viewPrefs.defaultViewOnlyConfigured,
     );
     _syncInitClipboard = viewPrefs.syncInitClipboard;
+    _keyboardMode = viewerKeyboardModeFromName(viewPrefs.keyboardMode);
+    _localKeyboardUnavailable = false;
     _fit = viewPrefs.fit == 1 ? ViewFit.original : ViewFit.adaptive;
     _zoomPercent = viewPrefs.zoomPercent;
     _cursorZoomPercent = viewPrefs.cursorZoomPercent;
@@ -1619,6 +1645,11 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
 
   Future<void> _restartForWidgetIdentity() async {
     final int restart = ++_widgetRestartGeneration;
+    _reconnecting = true;
+    // Stop input before awaiting the old connection. This also invalidates a
+    // pending mode/capture response while native stop or startup is delayed.
+    _releaseRemoteInput();
+    _setKeyCapture(false);
     _cancelAutoReconnect();
     _stopPolling();
     _ticketTimer?.cancel();
@@ -1637,6 +1668,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     _sawFrame = false;
     _over = false;
     _controlEnabled = false;
+    _reconnecting = false;
     _startError = null;
     _starting = _start();
     await _starting;
@@ -2177,6 +2209,23 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     _pollTimer?.cancel();
     _pollTimer = null;
     ++_pollEpoch;
+    // A response from the old connection must neither keep the new one busy
+    // nor finish a keyboard-mode change started by the new connection.
+    _keyboardChanging = false;
+    // Display requests and mode-list retry state belong to this poll epoch.
+    _openingDisplayWindow = null;
+    _pendingDisplay = null;
+    _pendingDisplayRequest = null;
+    _serverDefaultDisplay = null;
+    _pendingModeRequest = null;
+    _pendingModeDisplay = null;
+    _finishPendingFollow(false);
+    _followNeedsConfirmation = false;
+    _modesRequestId = null;
+    _modesRequestedFor = null;
+    _modesRequestedLists = 0;
+    _modesRequestedAt = DateTime.fromMillisecondsSinceEpoch(0);
+    _modesRefreshPending = false;
   }
 
   void _startPolling() {
@@ -2400,7 +2449,10 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
           _displaySelection != null &&
           status.isLive) {
         _createDisplayStreams();
-        await _displayStreams!.select(_displaySelection!);
+        await _displayStreams!.select(
+          _displaySelection!,
+          topologyRevision: status.displayTopologyRevision,
+        );
       }
       await _displayStreams?.refresh();
       // Drain after the status update: the audit reference and route of the
@@ -2420,6 +2472,11 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     // Captured before the setState below replaces _status: the answer checks
     // further down need the snapshot this poll is being compared against.
     final ViewerStatus previous = _status;
+    if (wasLive &&
+        status.displayTopologyRevision != previous.displayTopologyRevision) {
+      // The remembered default was an index into the old output list.
+      _serverDefaultDisplay = null;
+    }
     if (_serverDefaultDisplay == null &&
         _display == kViewerDisplayAuto &&
         status.isLive &&
@@ -2532,29 +2589,57 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
       _controlEnabled = false;
       _disableRelativeMouse();
     }
-    // The host answers a switch with one result. Compare the counters with
-    // the previous poll rather than the error text: two identical refusals
-    // must still read as two answers, and a late answer for a request the
-    // picker has already replaced must not win.
+    // A result belongs to the caller tag and target, not just a counter
+    // increment: a newer choice can be made before an old snapshot arrives.
+    final topologyChanged =
+        status.displayTopologyRevision != _status.displayTopologyRevision;
+    if (topologyChanged) {
+      ++_displaySelectionRequest;
+      ++_modeRequestSerial;
+      _pendingDisplay = null;
+      _pendingDisplayRequest = null;
+      _pendingModeRequest = null;
+      _pendingModeDisplay = null;
+      _display = kViewerDisplayAuto;
+      _modesRequestId = null;
+      _modesRequestedFor = null;
+      _modesRefreshPending = true;
+      _modesRequestedAt = DateTime.fromMillisecondsSinceEpoch(0);
+    }
     final int? pendingDisplay = _pendingDisplay;
-    final bool switchRefused =
+    final bool switchAnswered =
         pendingDisplay != null &&
-        status.displaySwitchFailures > _status.displaySwitchFailures;
-    final bool switchAccepted =
-        pendingDisplay != null &&
-        !switchRefused &&
-        status.displaySwitches > _status.displaySwitches;
-    // A mode change is answered the same way: the counters say whether this
-    // poll carries a new answer, so an old reason cannot be read twice.
-    final bool modeChangeAccepted =
-        status.displayModeChanges > _status.displayModeChanges;
-    final bool modeChangeRefused =
-        status.displayModeFailures > _status.displayModeFailures;
-    // The host answers every follow request (and an input revocation) with a
-    // state message; only a refusal deserves a toast.
-    final bool followRefused =
-        status.displayFollowResults > _status.displayFollowResults &&
-        status.displayFollowCode != 0;
+        _pendingDisplayRequest != null &&
+        status.displaySwitchRequestId == _pendingDisplayRequest &&
+        status.displaySwitchIndex == pendingDisplay;
+    final bool switchRefused = switchAnswered && status.displaySwitchCode != 0;
+    final bool switchAccepted = switchAnswered && status.displaySwitchCode == 0;
+    final modeAnswered =
+        _pendingModeRequest != null &&
+        status.displayModeRequestId == _pendingModeRequest &&
+        status.displayModeIndex == _pendingModeDisplay;
+    final modeChangeAccepted = modeAnswered && status.displayModeCode == 0;
+    final modeChangeRefused =
+        modeAnswered &&
+        status.displayModeCode != 0 &&
+        _pendingModeDisplay == status.streamedDisplayIndex;
+    final followNotification =
+        status.displayFollowNotifications > _status.displayFollowNotifications;
+    final followAnswered =
+        _pendingFollowRequest != null &&
+        status.displayFollowRequestId == _pendingFollowRequest;
+    final followApplied =
+        followAnswered &&
+        status.displayFollowRequestCode == 0 &&
+        status.displayFollowRequestFlags == _pendingFollowFlags &&
+        status.displayFollowFlags == _pendingFollowFlags;
+    // A notification may predate a newer local command. It updates effective
+    // host state, but cannot acknowledge or cancel that command's intent.
+    final followRefused = followAnswered
+        ? !followApplied
+        : followNotification &&
+              _pendingFollowRequest == null &&
+              status.displayFollowCode != 0;
     // One upload reaches an end this poll. The counters survive the phase
     // reset, so a success and a failure can never both arrive; the name and
     // the reason stay in the status until the next upload starts.
@@ -2567,15 +2652,30 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     final bool chatArrived = status.chatReceived > _status.chatReceived;
     final bool chatFailed = status.chatFailures > _status.chatFailures;
     if (modeChangeAccepted) {
+      _modesRequestId = null;
       _modesRefreshPending = true;
       _modesRequestedFor = null;
     }
     setState(() {
+      if (modeAnswered || nowOver || !status.acceptsInput) {
+        _pendingModeRequest = null;
+        _pendingModeDisplay = null;
+      }
+      if (followApplied ||
+          (followNotification &&
+              !status.acceptsInput &&
+              status.displayFollowFlags == 0)) {
+        _followNeedsConfirmation = false;
+      }
+      if (followAnswered || nowOver || !status.acceptsInput) {
+        _finishPendingFollow(followApplied && !nowOver && status.acceptsInput);
+      }
       if (switchAccepted) {
         _display = pendingDisplay;
       }
       if (switchAccepted || switchRefused || nowOver) {
         _pendingDisplay = null;
+        _pendingDisplayRequest = null;
       }
       if (streamSettled) {
         if (streamRefused) {
@@ -2750,7 +2850,10 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
       );
     }
     if (followRefused) {
-      final String reason = status.displayFollowError;
+      final String reason =
+          followAnswered && status.displayFollowRequestCode != 0
+          ? status.displayFollowRequestError
+          : status.displayFollowError;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
@@ -2881,7 +2984,8 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
       );
     }
     // Every privacy answer is one event. A refusal or a host-initiated
-    // disable explains itself; a success just confirms the new state.
+    // disable explains itself. Successful release may preserve an external
+    // layout, so a host explanation must not become an invented restore claim.
     if (!nowOver && status.privacyUpdates > previous.privacyUpdates) {
       final String reason = status.privacyError;
       final String text;
@@ -2889,6 +2993,11 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
         text = reason.isEmpty
             ? _privacyCodeText(status.privacyCode)
             : '${_privacyCodeText(status.privacyCode)}：$reason';
+      } else if (reason.isNotEmpty) {
+        text = tr(
+          status.privacyEnabled ? '隐私模式已开启：{reason}' : '隐私模式已关闭：{reason}',
+          <String, Object?>{'reason': reason},
+        );
       } else {
         text = status.privacyEnabled
             ? tr('隐私模式已开启：主机本地画面已被遮挡')
@@ -2898,16 +3007,19 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
         SnackBar(content: Text(text), duration: const Duration(seconds: 4)),
       );
     }
-    // Display-management answers only interrupt the operator when something
-    // was refused; a success is visible in the menu itself.
+    // A successful release can still have an explanation (for example, an
+    // external layout was preserved), which the menu alone cannot communicate.
     if (!nowOver &&
         status.displayControlUpdates > previous.displayControlUpdates &&
-        status.displayControlCode != ViewerDisplayControlCode.ok.code) {
+        (status.displayControlCode != ViewerDisplayControlCode.ok.code ||
+            status.displayControlError.isNotEmpty)) {
       final String reason = status.displayControlError;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            reason.isEmpty
+            status.displayControlCode == ViewerDisplayControlCode.ok.code
+                ? tr('显示布局操作已结束：{reason}', <String, Object?>{'reason': reason})
+                : reason.isEmpty
                 ? tr('显示设置未应用')
                 : tr('显示设置未应用：{reason}', <String, Object?>{'reason': reason}),
           ),
@@ -3495,17 +3607,23 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   }
 
   Future<void> _editTrackpadSpeed() async {
+    if (_closing) return;
+    final String peerId = _prefsPeerId;
+    final int generation = _viewerGeneration;
+    final int initialValue = _trackpadSpeedPercent;
     final int? selected = await showDialog<int>(
       context: context,
       builder: (BuildContext context) =>
-          TrackpadSpeedDialog(initialValue: _trackpadSpeedPercent),
+          TrackpadSpeedDialog(initialValue: initialValue),
     );
-    if (selected == null || !mounted || _closing) return;
+    if (selected == null ||
+        !mounted ||
+        _closing ||
+        generation != _viewerGeneration) {
+      return;
+    }
     setState(() => _trackpadSpeedPercent = selected);
-    ViewPreferences.update(
-      peerId: _prefsPeerId,
-      trackpadSpeedPercent: selected,
-    );
+    ViewPreferences.update(peerId: peerId, trackpadSpeedPercent: selected);
   }
 
   void _toggleReverseWheel() {
@@ -3704,73 +3822,64 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
 
   Future<void> _toggleFullscreen() => _setFullscreen(!_fullscreen);
 
-  Future<void> _toggleAudioMute() async {
-    if (!_status.acceptsAudio) {
-      return;
-    }
+  bool _ownsMediaOperation(int generation, int epoch) =>
+      mounted &&
+      !_closing &&
+      !_reconnecting &&
+      _status.isLive &&
+      generation == _viewerGeneration &&
+      epoch == _pollEpoch;
+
+  Future<void> _runMediaCommand(
+    Future<bool> Function() command, {
+    required String rejected,
+    required String failure,
+  }) async {
+    final int generation = _viewerGeneration;
+    final int epoch = _pollEpoch;
+    if (!_ownsMediaOperation(generation, epoch)) return;
+    String? message;
     try {
-      await ViewerBridge.setAudioMuted(!_status.audioMuted);
-    } on PlatformException {
-      // The session is closing; the next poll reports the final state.
+      if (!await command()) message = rejected;
+    } on PlatformException catch (error) {
+      message = error.message ?? failure;
     } on MissingPluginException {
       // The native viewer is going away.
     }
+    if (mounted && message != null && _ownsMediaOperation(generation, epoch)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(message), duration: const Duration(seconds: 4)),
+      );
+    }
+  }
+
+  Future<void> _toggleAudioMute() async {
+    if (!_status.acceptsAudio) return;
+    await _runMediaCommand(
+      () => ViewerBridge.setAudioMuted(!_status.audioMuted),
+      rejected: tr('当前会话没有可用的音频输出'),
+      failure: tr('无法切换声音播放'),
+    );
   }
 
   Future<void> _toggleMicrophone() async {
-    if (!_status.acceptsMicrophone) {
-      return;
-    }
+    if (!_status.acceptsMicrophone) return;
     final bool turnOn = !_status.microphoneEnabled;
-    try {
-      final bool applied = await ViewerBridge.setMicrophone(turnOn);
-      if (!mounted || applied) {
-        return;
-      }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(tr('主机未授权麦克风，无法开启')),
-          duration: Duration(seconds: 4),
-        ),
-      );
-    } on PlatformException catch (error) {
-      if (!mounted) {
-        return;
-      }
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(error.message ?? tr('无法切换麦克风'))));
-    } on MissingPluginException {
-      // The native viewer is going away.
-    }
+    await _runMediaCommand(
+      () => ViewerBridge.setMicrophone(turnOn),
+      rejected: turnOn ? tr('主机未授权麦克风，无法开启') : tr('无法切换麦克风'),
+      failure: tr('无法切换麦克风'),
+    );
   }
 
   Future<void> _toggleVoiceCall() async {
-    if (!_status.acceptsVoiceCall) {
-      return;
-    }
+    if (!_status.acceptsVoiceCall || _status.voicePending) return;
     final bool turnOn = !_status.voiceEnabled;
-    try {
-      final bool applied = await ViewerBridge.setVoiceCall(turnOn);
-      if (!mounted || applied) {
-        return;
-      }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(tr('主机未授权麦克风，无法开启')),
-          duration: Duration(seconds: 4),
-        ),
-      );
-    } on PlatformException catch (error) {
-      if (!mounted) {
-        return;
-      }
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(error.message ?? tr('无法切换语音通话'))));
-    } on MissingPluginException {
-      // The native viewer is going away.
-    }
+    await _runMediaCommand(
+      () => ViewerBridge.setVoiceCall(turnOn),
+      rejected: turnOn ? tr('主机未授权麦克风，无法开启') : tr('无法切换语音通话'),
+      failure: tr('无法切换语音通话'),
+    );
   }
 
   Future<void> _togglePrivacy() async {
@@ -3802,19 +3911,47 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   }
 
   Future<void> _controlDisplays(int action, int value, {int target = 0}) async {
+    final generation = _viewerGeneration;
+    final epoch = _pollEpoch;
+    if (!_ownsDisplayOperation(generation, epoch) ||
+        _status.displayControlBusy) {
+      return;
+    }
+    // Recheck the menu's gates: it may remain open across a permission or
+    // layout change. Query and restore must remain available without input.
+    final canManage =
+        _status.acceptsInput &&
+        _status.acceptsPrivacy &&
+        _status.displayControlSupported &&
+        !_status.privacyEnabled;
+    final allowed = switch (action) {
+      0 => true,
+      1 => canManage && value >= 0 && value <= 4,
+      2 => _status.displayControlManaged,
+      3 =>
+        _status.acceptsPrivacy &&
+            !_status.privacyEnabled &&
+            !_status.displayControlManaged &&
+            (value == 0 || (value == 1 && _status.displayControlSupported)),
+      4 =>
+        canManage &&
+            _status.displayControlOutputs.any((output) => output.id == target),
+      _ => false,
+    };
+    if (!allowed) return;
     try {
       final bool queued = await ViewerBridge.controlDisplays(
         action,
         value,
         target: target,
       );
-      if (mounted && !queued) {
+      if (mounted && _ownsDisplayOperation(generation, epoch) && !queued) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text(tr('显示设置未应用'))));
       }
     } on PlatformException catch (error) {
-      if (mounted) {
+      if (mounted && _ownsDisplayOperation(generation, epoch)) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text(error.message ?? tr('显示设置未应用'))));
@@ -4525,10 +4662,16 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   /// Reads the live endpoint list for the toolbar's long-press menu, so a
   /// device plugged in mid-session is offered too.
   Future<List<ViewerMicrophoneDevice>> _loadMicrophones() async {
+    final int generation = _viewerGeneration;
+    final int epoch = _pollEpoch;
+    bool current() =>
+        _ownsMediaOperation(generation, epoch) && _status.acceptsMicrophone;
+    if (!current()) return const <ViewerMicrophoneDevice>[];
     try {
       final List<ViewerMicrophoneDevice> devices =
           await ViewerBridge.listMicrophones();
-      if (devices.isEmpty && mounted) {
+      if (!mounted || !current()) return const <ViewerMicrophoneDevice>[];
+      if (devices.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(tr('没有可用的麦克风设备')),
@@ -4538,7 +4681,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
       }
       return devices;
     } on PlatformException catch (error) {
-      if (mounted) {
+      if (mounted && current()) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(error.message ?? tr('无法列出麦克风设备'))),
         );
@@ -4550,22 +4693,27 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   }
 
   Future<void> _selectMicrophone(String deviceId) async {
-    try {
-      await ViewerBridge.selectMicrophone(deviceId);
-    } on PlatformException {
-      // The session is closing; the next poll reports the final state.
-    } on MissingPluginException {
-      // The native viewer is going away.
-    }
+    if (!_status.acceptsMicrophone) return;
+    await _runMediaCommand(
+      () => ViewerBridge.selectMicrophone(deviceId),
+      rejected: tr('无法切换麦克风'),
+      failure: tr('无法切换麦克风'),
+    );
   }
 
   /// Reads the live playback endpoints for the volume button's long-press
   /// menu, so a device plugged in mid-session is offered too.
   Future<List<ViewerAudioOutput>> _loadAudioOutputs() async {
+    final int generation = _viewerGeneration;
+    final int epoch = _pollEpoch;
+    bool current() =>
+        _ownsMediaOperation(generation, epoch) && _status.acceptsAudioOutput;
+    if (!current()) return const <ViewerAudioOutput>[];
     try {
       final List<ViewerAudioOutput> devices =
           await ViewerBridge.listAudioOutputs();
-      if (devices.isEmpty && mounted) {
+      if (!mounted || !current()) return const <ViewerAudioOutput>[];
+      if (devices.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(tr('没有可用的音频输出设备')),
@@ -4575,7 +4723,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
       }
       return devices;
     } on PlatformException catch (error) {
-      if (mounted) {
+      if (mounted && current()) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(error.message ?? tr('无法列出音频输出设备'))),
         );
@@ -4587,54 +4735,24 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   }
 
   Future<void> _selectAudioOutput(String deviceId) async {
-    try {
-      final bool applied = await ViewerBridge.selectAudioOutput(deviceId);
-      if (!mounted || applied) {
-        return;
-      }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(tr('当前会话无法切换输出设备')),
-          duration: Duration(seconds: 4),
-        ),
-      );
-    } on PlatformException catch (error) {
-      if (!mounted) {
-        return;
-      }
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(error.message ?? tr('无法切换音频输出'))));
-    } on MissingPluginException {
-      // The native viewer is going away.
-    }
+    if (!_status.acceptsAudioOutput) return;
+    await _runMediaCommand(
+      () => ViewerBridge.selectAudioOutput(deviceId),
+      rejected: tr('当前会话无法切换输出设备'),
+      failure: tr('无法切换音频输出'),
+    );
   }
 
-  Future<void> _setAudioProcessing(bool aec, bool noiseSuppression) async {
-    try {
-      final bool applied = await ViewerBridge.setAudioProcessing(
+  Future<void> _setAudioProcessing(bool? aec, bool? noiseSuppression) async {
+    if (!_status.acceptsMicrophone) return;
+    await _runMediaCommand(
+      () => ViewerBridge.setAudioProcessing(
         aec: aec,
         noiseSuppression: noiseSuppression,
-      );
-      if (!mounted || applied) {
-        return;
-      }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(tr('当前会话无法修改麦克风处理')),
-          duration: Duration(seconds: 4),
-        ),
-      );
-    } on PlatformException catch (error) {
-      if (!mounted) {
-        return;
-      }
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(error.message ?? tr('无法修改麦克风处理'))));
-    } on MissingPluginException {
-      // The native viewer is going away.
-    }
+      ),
+      rejected: tr('当前会话无法修改麦克风处理'),
+      failure: tr('无法修改麦克风处理'),
+    );
   }
 
   /// The output the toolbar should mark. A switch in flight is shown as
@@ -4669,36 +4787,114 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   }
 
   bool get _followCursor =>
-      _status.displayFollowFlags & ViewerDisplayFollow.cursor != 0;
+      (_pendingFollowFlags ?? _status.displayFollowFlags) &
+          ViewerDisplayFollow.cursor !=
+      0;
 
   bool get _followWindow =>
-      _status.displayFollowFlags & ViewerDisplayFollow.window != 0;
+      (_pendingFollowFlags ?? _status.displayFollowFlags) &
+          ViewerDisplayFollow.window !=
+      0;
+
+  bool _ownsDisplayOperation(int generation, int epoch) =>
+      mounted &&
+      !_closing &&
+      !_reconnecting &&
+      !_over &&
+      _status.isLive &&
+      !_status.filesOnly &&
+      generation == _viewerGeneration &&
+      epoch == _pollEpoch;
+
+  void _finishPendingFollow(bool applied) {
+    _followTimer?.cancel();
+    _followTimer = null;
+    final completion = _followCompletion;
+    _followCompletion = null;
+    _pendingFollowRequest = null;
+    _pendingFollowFlags = null;
+    if (completion != null && !completion.isCompleted) {
+      completion.complete(applied);
+    }
+  }
 
   /// Hands one or both follow modes to the host. With follow on, the output
   /// choice belongs to the host, so the local picker returns to "server
   /// chooses" and the active marker tracks whatever output starts streaming.
-  Future<bool> _setFollow({required bool cursor, required bool window}) async {
+  Future<bool> _setFollow({
+    required bool cursor,
+    required bool window,
+    int? selectionRequest,
+    bool waitForApplied = false,
+  }) async {
+    final generation = _viewerGeneration;
+    final epoch = _pollEpoch;
+    if (!_ownsDisplayOperation(generation, epoch) ||
+        !_status.acceptsInput ||
+        _displayStreams?.busy == true ||
+        ((cursor || window) &&
+            (_status.mergedLayout || _independentDisplays))) {
+      return false;
+    }
+    final request = selectionRequest ?? ++_displaySelectionRequest;
+    final followRequest = ++_followRequestSerial;
+    _finishPendingFollow(false);
+    final completion = Completer<bool>();
+    _followCompletion = completion;
+    _followNeedsConfirmation = true;
+    setState(() {
+      _pendingFollowRequest = followRequest;
+      _pendingFollowFlags =
+          (cursor ? ViewerDisplayFollow.cursor : 0) |
+          (window ? ViewerDisplayFollow.window : 0);
+    });
     bool queued = false;
     try {
       queued = await ViewerBridge.setDisplayFollow(
         cursor: cursor,
         window: window,
+        requestId: followRequest,
       );
     } on PlatformException {
       queued = false;
     } on MissingPluginException {
       queued = false;
     }
-    if (!mounted) {
+    if (!mounted ||
+        !_ownsDisplayOperation(generation, epoch) ||
+        request != _displaySelectionRequest ||
+        followRequest != _followRequestSerial ||
+        !_status.acceptsInput) {
+      if (_pendingFollowRequest == followRequest) {
+        if (mounted) {
+          setState(() => _finishPendingFollow(false));
+        } else {
+          _finishPendingFollow(false);
+        }
+      }
       return false;
+    }
+    // Polling may observe the host answer before the platform call returns.
+    // Queue admission must not undo an already observed refusal/cancellation.
+    if (completion.isCompleted) {
+      final applied = await completion.future;
+      if (!mounted ||
+          !applied ||
+          !_ownsDisplayOperation(generation, epoch) ||
+          request != _displaySelectionRequest ||
+          followRequest != _followRequestSerial) {
+        return false;
+      }
     }
     if (queued && (cursor || window)) {
       setState(() {
         _display = kViewerDisplayAuto;
         _pendingDisplay = null;
+        _pendingDisplayRequest = null;
       });
     }
     if (!queued) {
+      setState(() => _finishPendingFollow(false));
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(tr('无法设置跟随：会话未在串流，或主机未开放输入')),
@@ -4706,7 +4902,33 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
         ),
       );
     }
-    return queued;
+    if (queued && _pendingFollowRequest == followRequest) {
+      _followTimer = Timer(const Duration(seconds: 10), () {
+        if (_pendingFollowRequest != followRequest) return;
+        final current =
+            _ownsDisplayOperation(generation, epoch) &&
+            request == _displaySelectionRequest;
+        if (!mounted) {
+          _finishPendingFollow(false);
+          return;
+        }
+        setState(() => _finishPendingFollow(false));
+        if (current) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(tr('设置跟随超时，请重试')),
+              duration: const Duration(seconds: 3),
+            ),
+          );
+        }
+      });
+    }
+    if (!queued || !waitForApplied) return queued;
+    final applied = await completion.future;
+    return applied &&
+        _ownsDisplayOperation(generation, epoch) &&
+        request == _displaySelectionRequest &&
+        followRequest == _followRequestSerial;
   }
 
   void _toggleFollowCursor() {
@@ -4718,14 +4940,27 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   }
 
   Future<void> _switchDisplay(int display) async {
-    if (_reconnecting) {
+    final generation = _viewerGeneration;
+    final epoch = _pollEpoch;
+    final topology = _status.displayTopologyRevision;
+    if (!_ownsDisplayOperation(generation, epoch) ||
+        _displayStreams?.busy == true ||
+        (display != kViewerDisplayAll &&
+            display != kViewerDisplayAuto &&
+            !_status.displays.any((output) => output.index == display))) {
       return;
     }
+    final request = ++_displaySelectionRequest;
+    bool current() =>
+        _ownsDisplayOperation(generation, epoch) &&
+        request == _displaySelectionRequest &&
+        topology == _status.displayTopologyRevision;
     if (display == kViewerDisplayAll) {
       await _selectDisplayStreams(
         _status.displays.map((d) => d.index).toList(),
         layout: _DisplayStreamLayout.desktop,
         reconnectDisplay: kViewerDisplayAuto,
+        selectionRequest: request,
       );
       return;
     }
@@ -4738,15 +4973,26 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
           [selected],
           layout: _DisplayStreamLayout.single,
           reconnectDisplay: display,
+          selectionRequest: request,
         );
       }
       return;
     }
     // A manual choice takes the host's automatic following out of the loop;
     // otherwise the host would switch back on its next poll.
-    if (_followCursor || _followWindow) {
-      await _setFollow(cursor: false, window: false);
-      if (!mounted) {
+    // Without input permission the host disables following itself; display
+    // selection remains available to view-only clients.
+    if (_status.acceptsInput &&
+        (_followNeedsConfirmation ||
+            _pendingFollowRequest != null ||
+            _status.displayFollowFlags != 0)) {
+      if (!await _setFollow(
+            cursor: false,
+            window: false,
+            selectionRequest: request,
+            waitForApplied: true,
+          ) ||
+          !current()) {
         return;
       }
     }
@@ -4756,22 +5002,32 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     }
     // Selecting this connection's display also works for view-only sessions.
     if (_status.isLive && !_over) {
-      setState(() => _pendingDisplay = display);
+      setState(() {
+        _pendingDisplay = display;
+        _pendingDisplayRequest = request;
+      });
       bool queued = false;
       try {
-        queued = await ViewerBridge.switchDisplay(display);
+        queued = await ViewerBridge.switchDisplay(
+          display,
+          requestId: request,
+          topologyRevision: topology,
+        );
       } on PlatformException {
         queued = false;
       } on MissingPluginException {
         queued = false;
       }
-      if (!mounted) {
+      if (!current()) {
         return;
       }
       if (queued) {
         return;
       }
-      setState(() => _pendingDisplay = null);
+      setState(() {
+        _pendingDisplay = null;
+        _pendingDisplayRequest = null;
+      });
     }
     if (display == _display) {
       return;
@@ -4813,37 +5069,65 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     return _status.displays.isEmpty ? -1 : _status.displays.first.index;
   }
 
-  Future<void> _selectDisplayStreams(
+  Future<bool> _selectDisplayStreams(
     List<int> displays, {
     required _DisplayStreamLayout layout,
     int? reconnectDisplay,
+    int? selectionRequest,
   }) async {
-    if (!_status.isLive || _reconnecting || _closing) return;
-    if (_followCursor || _followWindow) {
-      if (!await _setFollow(cursor: false, window: false)) return;
+    final generation = _viewerGeneration;
+    final epoch = _pollEpoch;
+    final topology = _status.displayTopologyRevision;
+    if (!_ownsDisplayOperation(generation, epoch) ||
+        _displayStreams?.busy == true) {
+      return false;
     }
-    if (!mounted || _closing || _reconnecting) return;
+    final request = selectionRequest ?? ++_displaySelectionRequest;
+    bool current() =>
+        _ownsDisplayOperation(generation, epoch) &&
+        request == _displaySelectionRequest &&
+        topology == _status.displayTopologyRevision;
+    // Without input permission the host disables following itself; display
+    // selection remains available to view-only clients.
+    if (_status.acceptsInput &&
+        (_followNeedsConfirmation ||
+            _pendingFollowRequest != null ||
+            _status.displayFollowFlags != 0)) {
+      if (!await _setFollow(
+        cursor: false,
+        window: false,
+        selectionRequest: request,
+        waitForApplied: true,
+      )) {
+        return false;
+      }
+    }
+    if (!current()) return false;
     if (_relativeMouse) _toggleRelativeMouse();
     if (_displayStreams == null) _createDisplayStreams();
     final controller = _displayStreams!;
     final available = _status.displays.map((display) => display.index).toSet();
     final normalized = displays.where(available.contains).toSet().toList()
       ..sort();
-    final current = controller.state.streams
+    final selectedDisplays = controller.state.streams
         .map((stream) => stream.displayIndex)
         .toSet();
     if (controller.state.active &&
-        current.length == normalized.length &&
-        current.containsAll(normalized)) {
+        selectedDisplays.length == normalized.length &&
+        selectedDisplays.containsAll(normalized)) {
       setState(() {
         _displayStreamLayout = layout;
         _displaySelection = normalized;
         if (reconnectDisplay != null) _display = reconnectDisplay;
       });
-      return;
+      return true;
     }
-    final accepted = await controller.select(normalized);
-    if (accepted && mounted && controller == _displayStreams) {
+    final accepted = await controller.select(
+      normalized,
+      topologyRevision: topology,
+    );
+    if (!current() || controller != _displayStreams) return false;
+    if (accepted) {
       setState(() {
         _displayStreamLayout = layout;
         _displaySelection = normalized;
@@ -4851,6 +5135,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
       });
     }
     await controller.refresh();
+    if (!current() || controller != _displayStreams) return false;
     if (!accepted &&
         mounted &&
         !_closing &&
@@ -4861,6 +5146,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
         context,
       ).showSnackBar(SnackBar(content: Text(controller.error)));
     }
+    return accepted;
   }
 
   void _focusDisplay(int id) {
@@ -5110,10 +5396,23 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   /// Adds the display to this connection and opens a view of its existing
   /// decoder. The runner shares the native session without connection secrets.
   Future<void> _openDisplayWindow(int display) async {
-    if (_openingDisplayWindow || !_status.isLive || _closing || _reconnecting) {
+    final generation = _viewerGeneration;
+    final epoch = _pollEpoch;
+    final topology = _status.displayTopologyRevision;
+    if (_openingDisplayWindow != null ||
+        !_ownsDisplayOperation(generation, epoch) ||
+        _displayStreams?.busy == true ||
+        !_status.displays.any((output) => output.index == display)) {
       return;
     }
-    _openingDisplayWindow = true;
+    final opening = Object();
+    _openingDisplayWindow = opening;
+    final request = ++_displaySelectionRequest;
+    bool current() =>
+        _ownsDisplayOperation(generation, epoch) &&
+        request == _displaySelectionRequest &&
+        topology == _status.displayTopologyRevision;
+    final peerId = _prefsPeerId;
     try {
       final AccountSession? account = _account;
       final String hostId = widget.target.hostId.trim();
@@ -5134,22 +5433,18 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
         if (primary >= 0) selected.add(primary);
       }
       selected.add(display);
-      await _selectDisplayStreams(
+      final selectedStreams = await _selectDisplayStreams(
         selected.toList(),
         layout: _displayStreamLayout ?? _DisplayStreamLayout.single,
+        selectionRequest: request,
       );
+      if (!current() || !selectedStreams) return;
       final controller = _displayStreams;
       if (controller == null) return;
       final deadline = DateTime.now().add(const Duration(seconds: 10));
-      while (mounted &&
-          !_closing &&
-          !_reconnecting &&
-          controller == _displayStreams) {
+      while (current() && controller == _displayStreams) {
         await controller.refresh();
-        if (!mounted ||
-            _closing ||
-            _reconnecting ||
-            controller != _displayStreams) {
+        if (!current() || controller != _displayStreams) {
           return;
         }
         final stream = controller.state.streams
@@ -5158,11 +5453,13 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
         if (stream != null &&
             await DisplayStreamBridge.openWindow(
               stream.streamId,
-              peerId: _prefsPeerId,
+              peerId: peerId,
+              topologyRevision: topology,
               recordingUploadContext: uploadContext,
             )) {
           return;
         }
+        if (!current() || controller != _displayStreams) return;
         if (!controller.busy || DateTime.now().isAfter(deadline)) break;
         await Future<void>.delayed(const Duration(milliseconds: 100));
       }
@@ -5171,9 +5468,11 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     } on MissingPluginException {
       // Older runners do not support shared display windows.
     } finally {
-      _openingDisplayWindow = false;
+      if (identical(_openingDisplayWindow, opening)) {
+        _openingDisplayWindow = null;
+      }
     }
-    if (!mounted || _closing || _reconnecting) return;
+    if (!mounted || !current()) return;
     ScaffoldMessenger.of(
       context,
     ).showSnackBar(SnackBar(content: Text(tr('无法打开会话窗口'))));
@@ -5191,13 +5490,20 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
       return;
     }
     if (_modesRefreshPending &&
+        status.displayModesTopologyRevision == status.displayTopologyRevision &&
+        _modesRequestId != null &&
+        status.displayModesRequestId == _modesRequestId &&
+        status.displayModesDisplay == streamed &&
         status.displayModeLists > _modesRequestedLists) {
       _modesRefreshPending = false;
     }
     // The display fields start at display 0 with an empty list, which would
     // otherwise look like a loaded answer for the common single-display case.
-    if (status.displayModesDisplay == streamed &&
+    if (status.displayModesTopologyRevision == status.displayTopologyRevision &&
+        status.displayModesDisplay == streamed &&
         status.displayModeLists > 0 &&
+        (_modesRequestId == null ||
+            status.displayModesRequestId == _modesRequestId) &&
         !_modesRefreshPending) {
       return;
     }
@@ -5212,12 +5518,17 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     _modesRequestedFor = streamed;
     _modesRequestedLists = status.displayModeLists;
     _modesRequestedAt = now;
-    unawaited(_requestModes(streamed));
+    _modesRequestId = ++_modesRequestSerial;
+    unawaited(_requestModes(streamed, _modesRequestId!));
   }
 
-  Future<void> _requestModes(int display) async {
+  Future<void> _requestModes(int display, int requestId) async {
     try {
-      await ViewerBridge.requestDisplayModes(display);
+      await ViewerBridge.requestDisplayModes(
+        display,
+        requestId: requestId,
+        topologyRevision: _status.displayTopologyRevision,
+      );
     } on PlatformException {
       // The next poll retries while the stream stays live.
     } on MissingPluginException {
@@ -5225,11 +5536,30 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _changeDisplayMode(ViewerDisplayMode mode) async {
-    final int? display = _status.streamedDisplayIndex;
-    if (display == null || !_status.acceptsInput || _over) {
+  Future<void> _changeDisplayMode(ViewerDisplayMode mode, int? display) async {
+    final generation = _viewerGeneration;
+    final epoch = _pollEpoch;
+    final topology = _status.displayTopologyRevision;
+    if (!_ownsDisplayOperation(generation, epoch) ||
+        display == null ||
+        display != _status.streamedDisplayIndex ||
+        !_status.acceptsInput ||
+        _status.mergedLayout ||
+        _independentDisplays ||
+        _status.displayModesDisplay != display ||
+        _status.displayModesTopologyRevision != topology ||
+        _status.displayModesCode != 0 ||
+        !_status.displayModes.any(
+          (item) =>
+              item.width == mode.width &&
+              item.height == mode.height &&
+              item.refresh == mode.refresh,
+        )) {
       return;
     }
+    final request = ++_modeRequestSerial;
+    _pendingModeRequest = request;
+    _pendingModeDisplay = display;
     bool queued = false;
     try {
       queued = await ViewerBridge.setDisplayMode(
@@ -5237,16 +5567,24 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
         width: mode.width,
         height: mode.height,
         refresh: mode.refresh,
+        requestId: request,
+        topologyRevision: topology,
       );
     } on PlatformException {
       queued = false;
     } on MissingPluginException {
       queued = false;
     }
-    if (!mounted) {
+    if (!mounted ||
+        !_ownsDisplayOperation(generation, epoch) ||
+        display != _status.streamedDisplayIndex ||
+        request != _modeRequestSerial ||
+        topology != _status.displayTopologyRevision) {
       return;
     }
     if (!queued) {
+      _pendingModeRequest = null;
+      _pendingModeDisplay = null;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(tr('无法切换分辨率：会话未在串流，或主机未开放输入')),
@@ -5616,6 +5954,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
       // so the short window before Stop() does not leave a key down.
       _releaseRemoteInput();
     }
+    _setKeyCapture(false);
     await _starting;
     _teardown = null;
     // A manual reconnect ends a live session; report it before the teardown.
@@ -5641,6 +5980,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
       _reconnecting = false;
       _controlEnabled = false;
       _pendingDisplay = null;
+      _pendingDisplayRequest = null;
       _serverDefaultDisplay = null;
       _wheelX = 0;
       _wheelY = 0;
@@ -6038,6 +6378,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   }
 
   void _releaseRemoteInput() {
+    _cancelSpecialActions();
     _swallowEscapeChordUp = false;
     for (final int usage in _heldKeys.toList().reversed) {
       unawaited(_sendKey(usage, false));
@@ -6440,10 +6781,26 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   }
 
   Future<void> _openSendTextDialog() async {
+    if (!mounted || _closing || _reconnecting || !_inputActive) return;
+    final int generation = _viewerGeneration;
+    final int epoch = _pollEpoch;
     await showDialog<bool>(
       context: context,
-      builder: (BuildContext context) =>
-          SendTextDialog(onSend: (String text) => ViewerBridge.sendText(text)),
+      builder: (BuildContext context) => SendTextDialog(
+        onSend: (String text) async {
+          // A draft belongs to the connection that opened it. Recheck at
+          // confirmation because the dialog can outlive control or reconnect.
+          if (!mounted ||
+              _closing ||
+              _reconnecting ||
+              !_inputActive ||
+              generation != _viewerGeneration ||
+              epoch != _pollEpoch) {
+            return false;
+          }
+          return ViewerBridge.sendText(text);
+        },
+      ),
     );
   }
 
@@ -6551,27 +6908,44 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     ViewerKeyboardMode mode, {
     bool persist = true,
   }) async {
-    if (_keyboardChanging || mode == _keyboardMode) return;
-    _keyboardChanging = true;
+    if (!mounted ||
+        _closing ||
+        _reconnecting ||
+        _keyboardChanging ||
+        mode == _keyboardMode) {
+      return;
+    }
+    final String peerId = _prefsPeerId;
+    final int generation = _viewerGeneration;
+    final int epoch = _pollEpoch;
+    bool isCurrent() =>
+        mounted &&
+        !_closing &&
+        !_reconnecting &&
+        generation == _viewerGeneration &&
+        epoch == _pollEpoch;
+    setState(() => _keyboardChanging = true);
     _releaseRemoteInput();
     _setKeyCapture(false);
+    // Return from the mode menu now. A later reply must not steal focus from
+    // a chat field, dialog or local control chosen while the call was pending.
+    _focus.requestFocus();
     try {
       await ViewerBridge.setKeyboardMode(mode);
-      if (!mounted || _closing) return;
+      if (!isCurrent()) return;
       setState(() => _keyboardMode = mode);
       if (persist) {
-        ViewPreferences.update(peerId: _prefsPeerId, keyboardMode: mode.name);
+        ViewPreferences.update(peerId: peerId, keyboardMode: mode.name);
       }
     } on PlatformException catch (error) {
-      if (mounted) {
+      if (mounted && isCurrent()) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(error.message ?? tr('无法切换键盘模式'))),
         );
       }
     } finally {
-      _keyboardChanging = false;
-      if (mounted && !_closing) {
-        _focus.requestFocus();
+      if (isCurrent()) {
+        setState(() => _keyboardChanging = false);
         _setKeyCapture(_inputActive);
       }
     }
@@ -6581,6 +6955,9 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     _setKeyboardShortcutCapture();
     final AppLifecycleState? lifecycle = WidgetsBinding.instance.lifecycleState;
     final bool wanted =
+        mounted &&
+        !_closing &&
+        !_reconnecting &&
         enable &&
         _focus.hasPrimaryFocus &&
         !_editingShortcuts &&
@@ -6588,6 +6965,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
         !_terminalTyping &&
         (lifecycle == null || lifecycle == AppLifecycleState.resumed);
     if (!wanted) {
+      _cancelSpecialActions();
       _disableRelativeMouse();
     }
     final int generation = ++_keyCaptureGeneration;
@@ -6869,86 +7247,107 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     );
   }
 
-  /// Like [_sendKey], but with an explicit bitmap so a synthetic chord can
-  /// describe the modifiers it is holding instead of what this machine's
-  /// keyboard happens to have down.
-  Future<void> _sendKeyWithBits(int usage, bool down, int modifiers) {
-    return _guardSend(
-      ViewerBridge.sendKey(usage: usage, down: down, modifiers: modifiers),
-    );
-  }
-
-  /// Sends one toolbar shortcut as a press chord: modifiers down, the key
-  /// down and up, then the modifiers up in reverse order. Every event carries
-  /// the bitmap at that instant, matching a physical chord on the host.
-  Future<void> _sendChord(List<int> modifierUsages, int keyUsage) async {
-    final int modifiers = await ViewerBridge.keyboardState(
-      fallback: _inputState(),
-    );
-    for (final RemoteKeyEvent event in buildRemoteChord(
-      modifierUsages,
-      keyUsage,
-      modifiers,
-    )) {
-      await _sendKeyWithBits(event.usage, event.down, event.modifiers);
-    }
-  }
-
-  /// Win is itself a modifier, so a tap clears its bit before the key-up event
-  /// rather than sending a second, duplicate down.
-  Future<void> _sendWinTap() async {
-    final int modifiers = await ViewerBridge.keyboardState(
-      fallback: _inputState(),
-    );
-    for (final RemoteKeyEvent event in buildRemoteWinTap(
-      modifiers,
-      ViewerModifier.leftGui,
-    )) {
-      await _sendKeyWithBits(event.usage, event.down, event.modifiers);
-    }
+  void _cancelSpecialActions() {
+    ++_specialActionGeneration;
+    _sendingSpecialAction = false;
   }
 
   Future<void> _sendSpecialAction(RemoteSpecialAction action) async {
-    if (!_inputActive) {
+    final AppLifecycleState? lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (!_inputActive ||
+        _sendingSpecialAction ||
+        (lifecycle != null && lifecycle != AppLifecycleState.resumed)) {
       return;
     }
+    final int generation = _specialActionGeneration;
+    final int viewerGeneration = _viewerGeneration;
+    final int epoch = _pollEpoch;
+    bool ownsInput() =>
+        mounted &&
+        !_closing &&
+        generation == _specialActionGeneration &&
+        viewerGeneration == _viewerGeneration &&
+        epoch == _pollEpoch;
+    bool canSend() {
+      final state = WidgetsBinding.instance.lifecycleState;
+      return ownsInput() &&
+          _inputActive &&
+          _focus.hasPrimaryFocus &&
+          (state == null || state == AppLifecycleState.resumed);
+    }
+
+    setState(() => _sendingSpecialAction = true);
     // The menu may have taken primary focus. Return key ownership so real
     // modifier releases following this shortcut still reach the host.
     _focus.requestFocus();
-    if (action == RemoteSpecialAction.sas) {
-      bool queued = false;
-      try {
-        queued = await ViewerBridge.sendSas();
-      } on PlatformException {
-        queued = false;
-      } on MissingPluginException {
-        queued = false;
+    bool attemptedKey = false;
+    bool completed = false;
+    try {
+      if (action == RemoteSpecialAction.sas) {
+        bool queued = false;
+        try {
+          queued = await ViewerBridge.sendSas();
+        } on PlatformException {
+          queued = false;
+        } on MissingPluginException {
+          queued = false;
+        }
+        if (!queued && mounted && ownsInput()) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(tr('Ctrl+Alt+Del 未能排队：远程键鼠尚未就绪')),
+              duration: Duration(seconds: 3),
+            ),
+          );
+        }
+        return;
       }
-      if (!queued && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(tr('Ctrl+Alt+Del 未能排队：远程键鼠尚未就绪')),
-            duration: Duration(seconds: 3),
-          ),
-        );
+      final int modifiers = await ViewerBridge.keyboardState(
+        fallback: _inputState(),
+      );
+      final events = switch (action) {
+        RemoteSpecialAction.win => buildRemoteWinTap(
+          modifiers,
+          ViewerModifier.leftGui,
+        ),
+        RemoteSpecialAction.altTab => buildRemoteChord(
+          <int>[0xE2],
+          0x2B,
+          modifiers,
+        ),
+        RemoteSpecialAction.altF4 => buildRemoteChord(
+          <int>[0xE2],
+          0x3D,
+          modifiers,
+        ),
+        RemoteSpecialAction.taskManager => buildRemoteChord(
+          <int>[0xE0, 0xE1],
+          0x29,
+          modifiers,
+        ),
+        RemoteSpecialAction.sas => const <RemoteKeyEvent>[],
+      };
+      for (final event in events) {
+        if (!canSend()) return;
+        attemptedKey = true;
+        if (!await ViewerBridge.sendKey(
+          usage: event.usage,
+          down: event.down,
+          modifiers: event.modifiers,
+        )) {
+          return;
+        }
       }
-      return;
-    }
-    switch (action) {
-      case RemoteSpecialAction.win:
-        await _sendWinTap();
-        return;
-      case RemoteSpecialAction.altTab:
-        await _sendChord(<int>[0xE2], 0x2B);
-        return;
-      case RemoteSpecialAction.altF4:
-        await _sendChord(<int>[0xE2], 0x3D);
-        return;
-      case RemoteSpecialAction.taskManager:
-        await _sendChord(<int>[0xE0, 0xE1], 0x29);
-        return;
-      case RemoteSpecialAction.sas:
-        return;
+      completed = true;
+    } on PlatformException {
+      // A partial chord needs release, not the remaining key transitions.
+    } on MissingPluginException {
+      // The native viewer is going away.
+    } finally {
+      if (ownsInput()) {
+        if (attemptedKey && !completed) _releaseRemoteInput();
+        setState(() => _sendingSpecialAction = false);
+      }
     }
   }
 
@@ -7080,8 +7479,8 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
       _guardSend(
         ViewerBridge.sendGesture(
           zoom: zoom,
-          x: deltaX,
-          y: deltaY,
+          x: zoom ? deltaX : _mouse.wheelX(deltaX),
+          y: zoom ? deltaY : _mouse.wheelY(deltaY),
           modifiers: _inputState(),
         ),
       ),
@@ -7297,6 +7696,16 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     if (widget.fileTransferOnly || _status.filesOnly) {
       return _buildFilesOnly();
     }
+    // An open menu/callback belongs to the connection that rendered it,
+    // including a reconnect to the same host while its old stop is pending.
+    final int mediaGeneration = _viewerGeneration;
+    final int mediaEpoch = _pollEpoch;
+    bool mediaCurrent() => _ownsMediaOperation(mediaGeneration, mediaEpoch);
+    final displayTopology = _status.displayTopologyRevision;
+    bool displayCurrent() =>
+        _ownsDisplayOperation(mediaGeneration, mediaEpoch) &&
+        displayTopology == _status.displayTopologyRevision;
+    final modeDisplay = _status.streamedDisplayIndex;
     // Terminal, camera and port-forward sessions carry no screen stream: the
     // page is the mode's panel with a small header. The widget field drives
     // the layout before the HelloAck; the status echo confirms it afterwards.
@@ -7388,6 +7797,9 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                     right: 0,
                     child: Center(
                       child: RemoteToolbar(
+                        // Invalidate pending toolbar dialogs as soon as the
+                        // connection identity changes, even before stop ends.
+                        key: ValueKey((_viewerGeneration, _pollEpoch)),
                         collapsed: _collapsed,
                         pinned: _pinned,
                         fullscreen: _fullscreen,
@@ -7417,20 +7829,42 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                         audioAvailable: _status.acceptsAudio,
                         audioMuted: _status.audioMuted,
                         audioDevice: _status.audioDevice,
-                        onLoadAudioOutputs: _loadAudioOutputs,
-                        onSelectAudioOutput: _selectAudioOutput,
+                        audioPlaybackFailed:
+                            _status.audioAnnounced && !_status.audioEnabled,
+                        onLoadAudioOutputs: () async => mediaCurrent()
+                            ? await _loadAudioOutputs()
+                            : const <ViewerAudioOutput>[],
+                        onSelectAudioOutput: (deviceId) async {
+                          if (mediaCurrent()) {
+                            await _selectAudioOutput(deviceId);
+                          }
+                        },
                         microphoneAvailable: _status.acceptsMicrophone,
                         microphoneEnabled: _status.microphoneEnabled,
                         microphoneDevice: _status.microphoneDevice,
                         audioAec: _status.audioAec,
                         audioNoiseSuppression: _status.audioNoiseSuppression,
-                        onLoadMicrophones: _loadMicrophones,
-                        onSelectMicrophone: _selectMicrophone,
-                        onSetAudioProcessing: _setAudioProcessing,
+                        onLoadMicrophones: () async => mediaCurrent()
+                            ? await _loadMicrophones()
+                            : const <ViewerMicrophoneDevice>[],
+                        onSelectMicrophone: (deviceId) async {
+                          if (mediaCurrent()) await _selectMicrophone(deviceId);
+                        },
+                        onSetAudioProcessing: (aec, noiseSuppression) async {
+                          if (mediaCurrent()) {
+                            await _setAudioProcessing(aec, noiseSuppression);
+                          }
+                        },
                         voiceAvailable: _status.acceptsVoiceCall,
                         voiceEnabled: _status.voiceEnabled,
+                        voiceDevice: _status.voiceDevice,
+                        voicePlaybackFailed:
+                            _status.voiceEnabled &&
+                            !_status.voicePlaybackEnabled,
                         voicePending: _status.voicePending,
-                        onToggleVoiceCall: () => unawaited(_toggleVoiceCall()),
+                        onToggleVoiceCall: () {
+                          if (mediaCurrent()) unawaited(_toggleVoiceCall());
+                        },
                         privacyAvailable: _status.acceptsPrivacy,
                         privacyEnabled: _status.privacyEnabled,
                         osLoginAvailable: _status.acceptsOsLogin,
@@ -7463,26 +7897,44 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                         activeDisplay: _activeDisplay,
                         independentDisplays: _independentDisplays,
                         onIndependentDisplays: _status.isLive
-                            ? () => unawaited(
-                                _selectDisplayStreams(
-                                  _status.displays.map((d) => d.index).toList(),
-                                  layout: _DisplayStreamLayout.grid,
-                                  reconnectDisplay: kViewerDisplayAuto,
-                                ),
-                              )
+                            ? () {
+                                if (displayCurrent()) {
+                                  unawaited(
+                                    _selectDisplayStreams(
+                                      _status.displays
+                                          .map((d) => d.index)
+                                          .toList(),
+                                      layout: _DisplayStreamLayout.grid,
+                                      reconnectDisplay: kViewerDisplayAuto,
+                                    ),
+                                  );
+                                }
+                              }
                             : null,
                         followCursor: _followCursor,
                         followWindow: _followWindow,
-                        onToggleFollowCursor: _toggleFollowCursor,
-                        onToggleFollowWindow: _toggleFollowWindow,
-                        onSelectDisplay: (int index) =>
-                            unawaited(_switchDisplay(index)),
+                        onToggleFollowCursor: () {
+                          if (displayCurrent()) _toggleFollowCursor();
+                        },
+                        onToggleFollowWindow: () {
+                          if (displayCurrent()) _toggleFollowWindow();
+                        },
+                        onSelectDisplay: (int index) {
+                          if (displayCurrent()) {
+                            unawaited(_switchDisplay(index));
+                          }
+                        },
                         onOpenDisplayWindow: _status.isLive
-                            ? (int index) =>
-                                  unawaited(_openDisplayWindow(index))
+                            ? (int index) {
+                                if (displayCurrent()) {
+                                  unawaited(_openDisplayWindow(index));
+                                }
+                              }
                             : null,
                         modes:
-                            _status.displayModesDisplay ==
+                            _status.displayModesTopologyRevision ==
+                                    _status.displayTopologyRevision &&
+                                _status.displayModesDisplay ==
                                     _status.streamedDisplayIndex &&
                                 _status.displayModesCode == 0
                             ? _status.displayModes
@@ -7491,8 +7943,12 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                             _status.acceptsInput &&
                             !_status.mergedLayout &&
                             !_independentDisplays,
-                        onSelectMode: (ViewerDisplayMode mode) =>
-                            unawaited(_changeDisplayMode(mode)),
+                        modesDisplay: modeDisplay,
+                        onSelectMode: (ViewerDisplayMode mode) {
+                          if (displayCurrent()) {
+                            unawaited(_changeDisplayMode(mode, modeDisplay));
+                          }
+                        },
                         streamOptionsAvailable: _status.isLive,
                         streamCodec: _streamCodec,
                         streamFullColor: _streamFullColor,
@@ -7530,7 +7986,8 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                         onToggleRelativeMouse: _independentDisplays
                             ? null
                             : _toggleRelativeMouse,
-                        specialKeysAvailable: _inputActive,
+                        specialKeysAvailable:
+                            _inputActive && !_sendingSpecialAction,
                         onSpecialAction: (RemoteSpecialAction action) =>
                             unawaited(_sendSpecialAction(action)),
                         onEditShortcuts: () => unawaited(_editShortcuts()),
@@ -7551,9 +8008,12 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                         cameraAvailable: _status.acceptsCamera,
                         cameraOpen: _cameraOpen,
                         onToggleCamera: _toggleCamera,
-                        onToggleAudio: () => unawaited(_toggleAudioMute()),
-                        onToggleMicrophone: () =>
-                            unawaited(_toggleMicrophone()),
+                        onToggleAudio: () {
+                          if (mediaCurrent()) unawaited(_toggleAudioMute());
+                        },
+                        onToggleMicrophone: () {
+                          if (mediaCurrent()) unawaited(_toggleMicrophone());
+                        },
                         displayControlAvailable:
                             _status.isLive && !_status.filesOnly,
                         displayControlSupported:
@@ -7562,16 +8022,23 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                         displayControlBusy: _status.displayControlBusy,
                         displayControlCount: _status.displayControlCount,
                         displayControlPrivacy: _status.displayControlPrivacy,
-                        onControlDisplays: _controlDisplays,
+                        onControlDisplays: (int action, int value) {
+                          if (displayCurrent()) {
+                            unawaited(_controlDisplays(action, value));
+                          }
+                        },
                         displayControlOutputs: _status.displayControlOutputs,
-                        onToggleVirtualDisplay: (int target, bool enabled) =>
+                        onToggleVirtualDisplay: (int target, bool enabled) {
+                          if (displayCurrent()) {
                             unawaited(
                               _controlDisplays(
                                 4,
                                 enabled ? 1 : 0,
                                 target: target,
                               ),
-                            ),
+                            );
+                          }
+                        },
                         onTogglePrivacy: () => unawaited(_togglePrivacy()),
                         recordingAvailable:
                             (_status.acceptsRecording &&
@@ -7721,21 +8188,30 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                       ),
                     ),
                   ),
-                if (hasFrame &&
-                    !showOverlay &&
-                    (_status.fileActive || _status.downloadActive))
+                if (!showOverlay && _status.isLive)
                   Positioned(
-                    left: 0,
-                    right: 0,
+                    left: 12,
+                    right: 12,
                     bottom: 46,
                     child: Center(
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: <Widget>[
-                          if (_status.downloadActive) _buildDownloadProgress(),
-                          if (_status.downloadActive && _status.fileActive)
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: DisplayRecoveryNotice(status: _status),
+                          ),
+                          if (hasFrame &&
+                              (_status.downloadActive || _status.fileActive))
                             const SizedBox(height: 6),
-                          if (_status.fileActive) _buildFileProgress(),
+                          if (hasFrame && _status.downloadActive)
+                            _buildDownloadProgress(),
+                          if (hasFrame &&
+                              _status.downloadActive &&
+                              _status.fileActive)
+                            const SizedBox(height: 6),
+                          if (hasFrame && _status.fileActive)
+                            _buildFileProgress(),
                         ],
                       ),
                     ),

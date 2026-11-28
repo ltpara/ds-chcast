@@ -12,6 +12,7 @@
 #include <array>
 #include <cctype>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <limits>
 #include <string>
@@ -69,6 +70,8 @@ std::string win32_error(const char* operation, DWORD code) {
       std::to_string(code) + ")";
 }
 
+void append_cleanup_error(std::string* error, const std::string& cleanup);
+
 bool plain_directory(const std::wstring& path, bool* exists,
                      std::string* error) {
   if (exists == nullptr) return fail(error, "missing directory state output");
@@ -120,7 +123,11 @@ bool create_machine_state_directory(const std::wstring& path,
 }
 
 bool create_exclusive_instance_directory(const std::wstring& path,
+                                         bool* created_out,
                                          std::string* error) {
+  if (created_out == nullptr)
+    return fail(error, "missing helper instance directory creation output");
+  *created_out = false;
   PSECURITY_DESCRIPTOR descriptor = nullptr;
   constexpr wchar_t kDirectoryDacl[] =
       L"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
@@ -136,8 +143,13 @@ bool create_exclusive_instance_directory(const std::wstring& path,
         ? "portable helper instance directory already exists"
         : win32_error("CreateDirectory(helper instance)", create_error));
   }
+  *created_out = true;
   if (!chast::harden_machine_state_directory(path, error)) {
-    RemoveDirectoryW(path.c_str());
+    if (!RemoveDirectoryW(path.c_str()))
+      append_cleanup_error(error,
+          win32_error("RemoveDirectory(helper instance rollback)", GetLastError()));
+    else
+      *created_out = false;
     return false;
   }
   return chast::machine_state_directory_trusted(path, error);
@@ -149,27 +161,65 @@ void append_cleanup_error(std::string* error, const std::string& cleanup) {
   *error += cleanup;
 }
 
-bool remove_created_instance(const std::wstring& executable_path,
-                             const std::wstring& staging_directory,
-                             bool file_was_created, bool directory_was_created,
+bool remove_created_instance(const PortableHelperServiceSpec& spec,
+                             bool recovery_record_was_created,
+                             bool directory_was_created,
                              std::string* error) {
-  bool ok = true;
-  if (file_was_created && !DeleteFileW(executable_path.c_str())) {
+  if (!directory_was_created) return true;
+  if (!DeleteFileW(spec.executable_path.c_str())) {
     const DWORD code = GetLastError();
     if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND) {
       append_cleanup_error(error, win32_error("DeleteFile(helper image)", code));
-      ok = false;
+      // Keep the durable record and directory so service recovery can retry.
+      return false;
     }
   }
-  if (directory_was_created && !RemoveDirectoryW(staging_directory.c_str())) {
-    const DWORD code = GetLastError();
-    if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND) {
-      append_cleanup_error(error,
-                           win32_error("RemoveDirectory(helper instance)", code));
-      ok = false;
+
+  const auto remove_directory = [&spec](std::string* action_error) {
+    const DWORD attributes = GetFileAttributesW(spec.staging_directory.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+      const DWORD code = GetLastError();
+      if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) return true;
+      return fail(action_error, win32_error("GetFileAttributes(helper instance)", code));
     }
-  }
-  return ok;
+    if ((attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) !=
+        FILE_ATTRIBUTE_DIRECTORY)
+      return fail(action_error, "helper staging directory changed before rollback");
+    if (!chast::machine_state_directory_trusted(spec.staging_directory,
+                                                 action_error))
+      return false;
+    if (!RemoveDirectoryW(spec.staging_directory.c_str()))
+      return fail(action_error,
+                  win32_error("RemoveDirectory(helper instance)", GetLastError()));
+    return true;
+  };
+
+  if (!recovery_record_was_created) return remove_directory(error);
+  return detail::remove_recovery_record_then_directory(
+      spec.staging_directory,
+      [&spec](std::string* action_error) {
+        return remove_portable_helper_recovery_record(spec, action_error);
+      },
+      remove_directory,
+      [](const std::wstring& directory, bool* absent,
+         std::string* action_error) {
+        if (absent == nullptr)
+          return fail(action_error, "missing helper staging absence output");
+        *absent = false;
+        const DWORD attributes = GetFileAttributesW(directory.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES) return true;
+        const DWORD code = GetLastError();
+        if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) {
+          *absent = true;
+          return true;
+        }
+        return fail(action_error,
+                    win32_error("GetFileAttributes(helper instance)", code));
+      },
+      [&spec](std::string* action_error) {
+        return write_portable_helper_recovery_record(spec, action_error);
+      },
+      error);
 }
 
 bool read_exact_at(HANDLE file, uint64_t offset, void* buffer, DWORD length,
@@ -414,6 +464,81 @@ bool copy_helper_image_file(const std::wstring& source_path,
 
 namespace detail {
 
+bool run_portable_helper_staging_transaction(
+    const PortableHelperStagingStep& write_recovery_intent,
+    const PortableHelperStagingStep& create_directory,
+    const PortableHelperStagingStep& write_recovery_record,
+    const PortableHelperStagingStep& copy_image,
+    const PortableHelperStagingStep& validate_image,
+    const PortableHelperStagingRollback& rollback,
+    std::string* error) {
+  if (error != nullptr) error->clear();
+  if (!write_recovery_intent || !create_directory || !write_recovery_record || !copy_image ||
+      !validate_image || !rollback)
+    return fail(error, "portable helper staging transaction callbacks are incomplete");
+
+  const auto rollback_after_failure = [&](bool recovery_record_written,
+                                          const std::string& primary_error) {
+    std::string cleanup_error;
+    bool cleaned = false;
+    try {
+      cleaned = rollback(recovery_record_written, &cleanup_error);
+    } catch (const std::exception& failure) {
+      cleanup_error = failure.what();
+    } catch (...) {
+      cleanup_error = "portable helper staging rollback raised an exception";
+    }
+    if (error != nullptr) {
+      *error = primary_error.empty()
+          ? "portable helper staging transaction failed"
+          : primary_error;
+      if (!cleaned) {
+        append_cleanup_error(error, cleanup_error.empty()
+            ? "portable helper staging rollback remains pending"
+            : cleanup_error);
+      }
+    }
+    return false;
+  };
+
+  std::string step_error;
+  bool directory_created = false;
+  bool recovery_record_written = false;
+  try {
+    if (!write_recovery_intent(&step_error))
+      return fail(error, step_error.empty()
+          ? "cannot persist the portable helper staging intent"
+          : step_error);
+    step_error.clear();
+    if (!create_directory(&step_error))
+      return rollback_after_failure(false, step_error.empty()
+          ? "cannot create the exclusive helper staging directory"
+          : step_error);
+    directory_created = true;
+    step_error.clear();
+    if (!write_recovery_record(&step_error))
+      return rollback_after_failure(false, step_error);
+    recovery_record_written = true;
+    step_error.clear();
+    if (!copy_image(&step_error))
+      return rollback_after_failure(true, step_error);
+    step_error.clear();
+    if (!validate_image(&step_error))
+      return rollback_after_failure(true, step_error);
+  } catch (const std::exception& failure) {
+    if (!directory_created) return rollback_after_failure(false, failure.what());
+    return rollback_after_failure(recovery_record_written, failure.what());
+  } catch (...) {
+    if (!directory_created)
+      return rollback_after_failure(
+          false, "portable helper staging transaction raised an exception");
+    return rollback_after_failure(
+        recovery_record_written,
+        "portable helper staging transaction raised an exception");
+  }
+  return true;
+}
+
 bool copy_portable_helper_image_file(const std::wstring& source_path,
                                     const std::wstring& target_path,
                                     std::string* error) {
@@ -484,42 +609,60 @@ bool stage_portable_helper_service_image_for_instance(
 
   if (!ensure_staging_roots(staging_directory, error)) return false;
 
-  if (!create_exclusive_instance_directory(staging_directory, error)) return false;
-  bool directory_created = true;
-  const auto cleanup = [&](bool file_created) {
-    const bool removed = remove_created_instance(executable_path,
-        staging_directory, file_created, directory_created, error);
-    directory_created = false;
-    return removed;
-  };
-
-  if (!copy_helper_image_file(parent.image_path, executable_path,
-                              &expected_publisher, error)) {
-    cleanup(false);
-    return false;
-  }
-  const bool file_created = true;
-  if (!chast::harden_machine_state_file(executable_path, error) ||
-      !chast::machine_state_file_trusted(executable_path, error)) {
-    cleanup(file_created);
-    return false;
-  }
-  if (!verify_authenticode_publisher(executable_path, expected_publisher,
-                                     error)) {
-    cleanup(file_created);
-    return false;
-  }
   if (!make_portable_helper_service_spec(instance_id, executable_path, parent,
-                                         spec, error)) {
-    cleanup(file_created);
+                                         spec, error))
     return false;
-  }
-  if (!write_portable_helper_recovery_record(*spec, error)) {
-    cleanup(file_created);
-    *spec = {};
-    return false;
-  }
-  return true;
+
+  const DWORD existing_attributes = GetFileAttributesW(staging_directory.c_str());
+  if (existing_attributes != INVALID_FILE_ATTRIBUTES)
+    return fail(error, "portable helper instance directory already exists");
+  const DWORD existing_error = GetLastError();
+  if (existing_error != ERROR_FILE_NOT_FOUND &&
+      existing_error != ERROR_PATH_NOT_FOUND)
+    return fail(error, win32_error("GetFileAttributes(helper instance)", existing_error));
+
+  bool directory_created = false;
+  bool recovery_record_created = false;
+  const auto persist_recovery_intent = [&](std::string* step_error) {
+    return write_portable_helper_recovery_intent(*spec, step_error);
+  };
+  const auto create_directory = [&](std::string* step_error) {
+    const bool created = create_exclusive_instance_directory(
+        staging_directory, &directory_created, step_error);
+    return created;
+  };
+  const auto persist_recovery_record = [&](std::string* step_error) {
+    const bool written = write_portable_helper_recovery_record(*spec,
+                                                                step_error);
+    recovery_record_created = written;
+    return written;
+  };
+  const auto copy_image = [&](std::string* step_error) {
+    return copy_helper_image_file(parent.image_path, executable_path,
+                                  &expected_publisher, step_error);
+  };
+  const auto validate_image = [&](std::string* step_error) {
+    return chast::harden_machine_state_file(executable_path, step_error) &&
+        chast::machine_state_file_trusted(executable_path, step_error) &&
+        verify_authenticode_publisher(executable_path, expected_publisher,
+                                      step_error);
+  };
+  const auto rollback = [&](bool recovery_record_written,
+                            std::string* cleanup_error) {
+    if (directory_created) {
+      const bool removed = remove_created_instance(*spec,
+          recovery_record_written && recovery_record_created,
+          directory_created, cleanup_error);
+      if (!removed) return false;
+      directory_created = false;
+    }
+    return remove_portable_helper_recovery_intent(*spec, cleanup_error);
+  };
+  const bool staged = detail::run_portable_helper_staging_transaction(
+      persist_recovery_intent, create_directory, persist_recovery_record,
+      copy_image, validate_image, rollback, error);
+  if (!staged) *spec = {};
+  return staged;
 }
 
 }  // namespace chast::host
