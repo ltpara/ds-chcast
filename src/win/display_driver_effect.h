@@ -17,6 +17,10 @@ struct DisplayDriverEffectRequest {
     // Internal caller-selected path. Production supplies the fixed protected
     // ProgramData path; isolated memory-only tests leave it empty.
     std::wstring durable_path;
+    // A matching protected uninstall journal authorizes stop/remove to cross
+    // the otherwise-blocking lifecycle pending marker. The guardian inherits it.
+    HANDLE lifecycle_store = nullptr;
+    std::string lifecycle_operation_id;
     // Present only for a CLI install that must recover package ownership.
     DisplayDriverInstallMetadata install_metadata;
 };

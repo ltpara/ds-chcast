@@ -1007,14 +1007,47 @@ void test_vdisplay_cli() {
       check(command.action == chast::VdisplayAction::Recover &&
                 command.acknowledge_unchanged_install && command.error.empty(),
             "recover exposes the explicit unchanged-install acknowledgment");
+      command = chast::parse_vdisplay_command(
+          {L"recover", L"--acknowledge-abandoned-uninstall"});
+      check(command.action == chast::VdisplayAction::Recover &&
+                command.acknowledge_abandoned_uninstall && command.error.empty(),
+            "recover exposes the explicit audited partial-uninstall acknowledgment");
       check(!chast::parse_vdisplay_command(
                 {L"recover", L"--acknowledge-unchanged-install",
                  L"--acknowledge-unchanged-install"}).error.empty(),
             "recover rejects a duplicated acknowledgment decision");
+      check(!chast::parse_vdisplay_command(
+                {L"recover", L"--acknowledge-abandoned-uninstall",
+                 L"--acknowledge-abandoned-uninstall"}).error.empty(),
+            "recover rejects a duplicated uninstall acknowledgment decision");
+      check(!chast::parse_vdisplay_command(
+                {L"recover", L"--acknowledge-unchanged-install",
+                 L"--acknowledge-abandoned-uninstall"}).error.empty(),
+            "recover rejects combining distinct administrator acknowledgment decisions");
       check(!chast::parse_vdisplay_command({L"recover", L"--package", L"C:\\pkg"}).error.empty(),
             "recover cannot be redirected to a caller-supplied package");
     command = chast::parse_vdisplay_command({L"bogus"});
     check(!command.error.empty(), "an unknown action is a usage error");
+    const std::wstring operation(32, L'a');
+    command = chast::parse_vdisplay_command({L"compensate", L"--operation", operation, L"--approve-rollback"});
+    check(command.error.empty() && command.action == chast::VdisplayAction::Compensate && command.approve_rollback &&
+        command.operation_id == std::string(32, 'a'), "explicit rollback binds approval to exactly one original operation");
+    command = chast::parse_vdisplay_command({L"finalize-compensation", L"--operation", operation});
+    check(command.error.empty() && command.action == chast::VdisplayAction::FinalizeCompensation && !command.approve_rollback,
+        "metadata completion has a distinct command without device-action approval");
+    for (const auto& args : std::vector<std::vector<std::wstring>>{
+        {L"compensate"}, {L"compensate", L"--operation", operation}, {L"compensate", L"--approve-rollback"},
+        {L"compensate", L"--operation", operation, L"--approve-rollback", L"--approve-rollback"},
+        {L"compensate", L"--operation", operation, L"--operation", operation, L"--approve-rollback"},
+        {L"compensate", L"--operation", L"../other", L"--approve-rollback"},
+        {L"compensate", L"--operation", std::wstring(32, L'A'), L"--approve-rollback"},
+        {L"compensate", L"--operation", std::wstring(31, L'a'), L"--approve-rollback"},
+        {L"compensate", L"--operation", operation, L"--approve-rollback", L"--package", L"C:\\pkg"},
+        {L"compensate", L"--operation", operation, L"--approve-rollback", L"--count", L"1"},
+        {L"compensate", L"--operation", operation, L"--approve-rollback", L"--acknowledge-abandoned-uninstall"},
+        {L"recover", L"--operation", operation}, {L"recover", L"--approve-rollback"},
+        {L"finalize-compensation"}, {L"finalize-compensation", L"--operation", operation, L"--approve-rollback"}})
+        check(!chast::parse_vdisplay_command(args).error.empty(), "rollback parsing rejects missing/duplicate approval, ambiguous identity and mixed action semantics");
 }
 
 void test_vdisplay_status_command() {
@@ -1150,8 +1183,71 @@ void test_driver_lifecycle() {
         check(!chast::run_usbmmidd_driver_lifecycle(installing,
             [&](const auto&, uint32_t, uint32_t* code, std::string*) { ++calls; *code = 0; return true; },
             [](std::string* detail) { *detail = "device effect remains unknown"; return false; }, &error) &&
-            calls == commands && error == "device effect remains unknown",
+            calls == commands && (installing ? error == "device effect remains unknown" :
+                contains(error, "final uninstall verification failed") && contains(error, "device effect remains unknown")),
             "zero process exit cannot replace confirmation of the driver effect");
+        ++cases;
+    }
+
+    {
+        std::vector<std::wstring> called;
+        std::string error;
+        const bool result = chast::run_usbmmidd_driver_lifecycle(false,
+            [&](const auto& args, uint32_t, uint32_t* code, std::string* detail) {
+                called.push_back(args[0]);
+                if (args[0] == L"stop") { *code = 0; return true; }
+                *detail = "remove effect remains pending";
+                return false;
+            }, [](std::string*) { return true; }, &error);
+        check(!result && called == std::vector<std::wstring>{L"stop", L"remove"} &&
+            contains(error, "stop was confirmed") && contains(error, "remove effect is not confirmed") &&
+            contains(error, "do not start another lifecycle while it remains pending") &&
+            contains(error, "remove effect remains pending"),
+            "remove uncertainty after a confirmed stop is reported as a partial uninstall without compensation");
+        ++cases;
+    }
+    {
+        std::vector<std::wstring> called;
+        std::string error;
+        const bool result = chast::run_usbmmidd_driver_lifecycle(false,
+            [&](const auto& args, uint32_t, uint32_t*, std::string* detail) {
+                called.push_back(args[0]);
+                *detail = "stop effect remains pending";
+                return false;
+            }, [](std::string*) { return true; }, &error);
+        check(!result && called == std::vector<std::wstring>{L"stop"} &&
+            contains(error, "stop effect is not confirmed") && contains(error, "remove was not attempted") &&
+            contains(error, "stop effect remains pending"),
+            "uncertain stop clearly prevents remove and reports that the adapter state may still change");
+        ++cases;
+    }
+    {
+        std::vector<std::wstring> called;
+        std::string error;
+        const bool result = chast::run_usbmmidd_driver_lifecycle(false,
+            [&](const auto& args, uint32_t, uint32_t* code, std::string*) {
+                called.push_back(args[0]);
+                *code = 17;
+                return true; // The requested effect is confirmed despite the tool's exit status.
+            }, [](std::string*) { return true; }, &error);
+        check(!result && called == std::vector<std::wstring>{L"stop"} &&
+            contains(error, "stop effect was confirmed") && contains(error, "remove was not attempted") &&
+            contains(error, "exited with code 17"),
+            "nonzero stop with confirmed effect reports the stopped-but-not-removed state");
+        ++cases;
+    }
+    {
+        std::vector<std::wstring> called;
+        std::string error;
+        const bool result = chast::run_usbmmidd_driver_lifecycle(false,
+            [&](const auto& args, uint32_t, uint32_t* code, std::string*) {
+                called.push_back(args[0]);
+                *code = args[0] == L"stop" ? 0 : 17;
+                return true;
+            }, [](std::string*) { return true; }, &error);
+        check(!result && called == std::vector<std::wstring>{L"stop", L"remove"} &&
+            contains(error, "uninstall effect was confirmed") && contains(error, "remove exited with code 17"),
+            "nonzero remove with confirmed effect is distinguished from an unknown partial uninstall");
         ++cases;
     }
     check(!chast::run_usbmmidd_driver_lifecycle(false,

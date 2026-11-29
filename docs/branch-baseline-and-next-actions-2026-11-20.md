@@ -1,6 +1,18 @@
+2026-11-29 当前执行入口（下文保留历史阶段记录）：分支 `codex/complete-workspace-2026-11-20`，基线 HEAD `7398695`，本轮未提交/推送。新增 **CRI1 桌面事务持久身份**，新模式/拓扑日志在任何快照或设备写入前保存事务 ID、类型、原启动和登录；守护及磁盘恢复核对归属，旧日志仍明确无身份。终结元数据归档继续允许后续登录收尾，错误身份不得归档。身份专项 **40/40 PASS**，最终关联 **9/9 PASS，214.05 秒**；Release host/service/display-guard 及六个测试目标构建通过，前轮协调 **25/25**、命令/会话 **34/34** 保持通过。CTest 清单/allowlist **135/92**。详见[持久身份与上下文](display-uninstall-compensation-design-2026-11-29.md#2026-11-29-桌面事务持久身份与恢复上下文)。依赖编排、部分移除精确重建及图形批准仍待；完整 host_parity 与发布门禁未运行。
+
+最近执行顺序：以新 CRI1 为基础，持久绑定原桌面事务 ID、文件身份和已验证记录位置，核验其与卸载快照/原决定的关系，再定义恢复顺序、排他能力交接及中断重开；不能直接解除另一 pending 的阻塞。旧记录缺失归属的处置需单独设计。部分移除/已删输出的精确重建后端、持久映射和图形批准继续保留；固定哈希包说明与 RustDesk Amyuni 数量接口不足以证明原实例重建。CCF1 仍是历史结果，CDC2 内部能力保留，新完整 CLI 拒绝旧格式，CDC1 只读。未知请求及重启义务不能重发或猜测确认。活动配置恢复不含持久显示数据库；外部竞态、真实 PnP/服务/签名包/ACL、跨登录/重启/休眠/断电仍待可回滚环境。H01/账号安全及原生标签关闭路径保持原分工，双机后置。CRI1 扩展了日志记录类型，旧程序会拒绝读取；运行/部署前必须配套构建主机、服务与 helper。C02/H02、W5 与完整回滚未完成。
+
 2026-11-29 Windows 虚拟显示缩容恢复推进：`enableidd 0` 使用独立 **CDD1** 删除日志，逐步保存完整 PnP 清单和安装器进程树结束证据；只有恰好一个 PnP 实例消失且相应 CCD 活动目标不再出现，删除才算确认。扫描不完整、执行结果未知或活动目标仍在时保留 pending；恢复重试再次核验 CCD，避免已删设备的旧确认过期。拓扑记录升级为 **CVD6**，保存有界有符号输出数量变化，继续读取旧 CVD5。缩容接入拓扑守护；由于 usbmmidd 数量接口不能重建已删除的 PnP 实例，失败恢复只恢复仍可用的布局，不宣称完整回滚。定向 CTest **3/3 PASS，79.64 秒**（display_installer、virtual_display_probe、display_topology_recovery），四个 Windows Release 目标及完整 `build/root` Release 构建通过；Flutter analyze 无问题、Flutter 测试 **1154 项通过**，Go `./...` 全通过；详见[精确删除恢复记录](display-removal-recovery-2026-11-29.md)。真实驱动/显示、stop/remove 包级部分失败回滚、跨会话与系统重启验收仍待；C02/H02 未整体完成。以下为此前阶段记录。
 
+2026-11-29 驱动卸载共同事务再推进：未知 stop/remove 命令经稳定完整清单管理员审计裁决后，CDP4 现把 CDL1 operation ID 持久写入每条命令帧，并在创建、追加、恢复、裁决重试时核对 ID 与阶段；新 durable stop/remove 必须绑定生命周期。CDP1–CDP3 的普通历史结果继续兼容；旧 CDP3 未知卸载若对应 CDL1 pending 因没有绑定 ID 将 fail-closed，并已有拒绝迁移回归。Release 三目标构建成功，定向 `display_installer`、`virtual_display` **2/2 PASS，17.17 秒**。下一步为真实可回滚驱动/服务及跨会话/重启/ACL 验收，并设计 stop 成功、remove 失败补偿；未提交/推送。详见[卸载生命周期专题](display-driver-lifecycle-2026-11-28.md)。
+
+2026-11-29 未知 stop/remove 命令现可经 CDP3 审计类型 2 单独裁决：要求匹配 CDL1 当前阶段和捕获设备身份、两次完整扫描稳定；日志记录决策 ID/管理员 SID/UTC 时间，不重放命令；生命周期仍需独立恢复或放弃。Release `display_installer`、`virtual_display` **2/2 PASS，23.79 秒**，覆盖两种动作、执行状态及裁决改名失败后的无重复决策重试。此前“未知命令无裁决接口”的记录由此更新。下一项复核命令日志持久绑定 CDL1 operation ID，并继续保留真实驱动/服务、ACL、跨会话/重启、stop/remove 安全补偿验收；不宣称自动回滚。详见[卸载生命周期专题](display-driver-lifecycle-2026-11-28.md)。未提交/推送。
+
 # 分支基线与下一步执行计划
+
+2026-11-29 虚拟显示 stop/remove 现已用 CDL1 共同生命周期 ID 与受保护机器状态 gate 协调，pending 跨命令阶段保留；只允许匹配 lifecycle 能力启动其 stop/remove，未知/部分状态不重放命令，需稳定扫描后显式审计放弃。Release 定向 CTest `display_installer`、`virtual_display` **2/2 PASS，16.15 秒**。单条命令 pending 若仍为未知执行，生命周期 ack 也不能越过；未知 stop/remove 命令的安全人工裁决接口待设计。真实驱动、服务、重启、ProgramData ACL 与完整回滚仍未验收；未提交/推送。详见[卸载共同事务与跨阶段恢复](display-driver-lifecycle-2026-11-28.md#2026-11-29-后续卸载共同事务与跨阶段恢复)。
+
+2026-11-29 卸载失败路径推进：stop 未确认时诊断说明 remove 未执行及适配器状态不确定；stop 已确认、remove 未确认时保留 pending 并禁止盲目开启下一生命周期。进程故障注入验证 stop 终结记录与 remove pending 并存、helper 被杀后的新进程接管；仍安装时不清除，确认完全移除后才退役且不重放命令。定向 `display_installer`、`virtual_display` **2/2 PASS，16.95 秒**。日志仍按命令而非共同 operation ID 分段，stop→remove 间跨登录会话互斥及完整补偿回滚仍是下一步；真实驱动/显示后置。详见[卸载失败与恢复补充](display-driver-lifecycle-2026-11-28.md#2026-11-29-后续部分卸载状态诊断)。
 
 2026-11-29 未知驱动安装意图新增受限管理员裁决：只有原始无驱动基线经两次完整扫描保持一致，才记录带 SID/时间/随机 ID 的“未变化”裁决；扫描失败、设备变化及未知 stop/remove 继续 pending，改名失败的重试复用原裁决。磁盘记录升级为 CDP3，同时补上 CDP1/CDP2 按原格式读取和追加普通恢复结果；旧格式未知执行会在扫描前拒绝新审计裁决。Windows Release 四目标构建通过，`display_installer` 与 `virtual_display` **2/2 PASS，12.99 秒**；详情见[持久驱动恢复记录](display-driver-durable-recovery-2026-11-28.md)。下一步处理 CVD/CDG/CPM 拓扑、增长和模式事务持久化；真实驱动/服务、跨会话和系统重启验收仍待，C02/H02 未整体完成，未提交/推送。
 
@@ -289,3 +301,9 @@ W3 的加密密码同步/共享地址簿/治理能力，以及 W4 的多实例�
 - [功能状态与阶段路线](feature-status-and-plan-2026-11-16.md)
 - [W1 验收明细及 C03 最新证据](w1-status-and-next-plan-2026-11-19.md)
 - [RustDesk 对照审核执行方案](rustdesk-execution-plan-2026-11-16.md)
+
+### 2026-11-29 显示卸载补偿当前检查点
+
+本分支现有工作继续完成 CRI1→CRR1→CDB1 的桌面恢复身份、文件前缀及原卸载 operation/管理员 decision 绑定，相关 Windows Release 回归 9/9（220.63 秒）通过。下一切片不是直接执行另一事务恢复，而是定义并验证依赖语义/顺序，再设计原日志与显示占用的排他交接和进程中断续接。真实双机不是本轮验收内容；真实驱动/显示/SCM/ProgramData、跨登录/重启及完整 W5 门禁仍待。当前改动留在工作区，未提交或推送；详细证据见[补偿设计记录](display-uninstall-compensation-design-2026-11-29.md#2026-11-29-cdb1-桌面恢复引用绑定)。
+
+2026-11-30 已按计划明确多事务冲突矩阵并用测试证实：CDB1 绑定不代表事务因果关系；两个有效的活动拓扑/模式引用仍被 Terminal-only 门槛拒绝，六份隔离日志/绑定字节不变，`display_compensation_run` 1/1 PASS（8.92 秒）。下一工程项转为私有联合 topology lease 的竞争与进程交接/崩溃边界测试，之后增加 CCO1 持久决定/进度日志；在完成这些前不放开活动恢复。细节见[补偿设计记录](display-uninstall-compensation-design-2026-11-29.md#2026-11-30-多事务依赖语义与冲突矩阵)。

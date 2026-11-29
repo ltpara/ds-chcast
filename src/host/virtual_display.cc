@@ -13,6 +13,8 @@
 #include "win/virtual_display_probe.h"
 #include "host/virtual_display_driver.h"
 #include "win/display_driver_store.h"
+#include "win/display_driver_lifecycle_store.h"
+#include "win/display_driver_compensation_run.h"
 #include "win/display_topology_store.h"
 #include <aclapi.h>
 #include <bcrypt.h>
@@ -901,8 +903,9 @@ class UsbmmiddProvider final : public VirtualDisplayProvider {
         }
         VirtualDisplayPackageGuard guard;
         std::string detail;
+        std::string package_sha256;
         const VirtualDisplayPackageStatus check =
-            verify_virtual_display_package(package_dir_, &detail, nullptr, nullptr, &guard);
+            verify_virtual_display_package(package_dir_, &detail, nullptr, &package_sha256, &guard);
         if (check != VirtualDisplayPackageStatus::Ok) {
             if (error != nullptr) {
                 *error = "the usbmmidd package directory is missing or untrusted; cannot "
@@ -911,7 +914,7 @@ class UsbmmiddProvider final : public VirtualDisplayProvider {
             }
             return false;
         }
-        return run_driver_lifecycle(false, *lease, guard, nullptr, error);
+        return run_driver_lifecycle(false, *lease, guard, nullptr, error, package_sha256);
     }
 
   private:
@@ -949,14 +952,40 @@ class UsbmmiddProvider final : public VirtualDisplayProvider {
     bool run_driver_lifecycle(bool installing, const DisplayChangeLease& lease,
                               const VirtualDisplayPackageGuard& guard,
                               const VirtualDisplayInstallTransaction* transaction,
-                              std::string* error) {
+                              std::string* error, const std::string& verified_package_sha256 = {}) {
         const auto packages = guard.native_handles();
-        return run_usbmmidd_driver_lifecycle(installing,
+        HANDLE lifecycle_file = INVALID_HANDLE_VALUE;
+        struct LifecycleClose {
+            HANDLE& file;
+            ~LifecycleClose() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); }
+        } lifecycle_close{lifecycle_file};
+        std::string lifecycle_id;
+        if (!installing) {
+            VirtualDisplayProbe baseline;
+            DisplayDriverRestoreBaseline restore;
+            if (!capture_display_driver_restore_baseline(verified_package_sha256, baseline, restore, error)) return false;
+            lifecycle_id = new_display_driver_lifecycle_id(error);
+            if (lifecycle_id.empty()) return false;
+            lifecycle_file = create_display_driver_lifecycle_store(display_driver_lifecycle_pending_path(),
+                lifecycle_id, baseline, error, &restore);
+            if (lifecycle_file == INVALID_HANDLE_VALUE) return false;
+        }
+        const bool completed = run_usbmmidd_driver_lifecycle(installing,
             [&](const std::vector<std::wstring>& args, uint32_t timeout, uint32_t* code, std::string* detail) {
+                const auto action = args[0] == L"install" ? DisplayDriverAction::Install :
+                    args[0] == L"stop" ? DisplayDriverAction::Stop : DisplayDriverAction::Remove;
+                if (!installing && action == DisplayDriverAction::Remove) {
+                    const auto before_remove = probe_virtual_display();
+                    if (!append_display_driver_lifecycle_store(lifecycle_file,
+                            DisplayDriverLifecyclePhase::RemoveIntent, before_remove, detail)) return false;
+                }
                 DWORD result = 1;
-                DisplayDriverEffectRequest effect{args[0] == L"install" ? DisplayDriverAction::Install :
-                    args[0] == L"stop" ? DisplayDriverAction::Stop : DisplayDriverAction::Remove, probe_virtual_display()};
+                DisplayDriverEffectRequest effect{action, probe_virtual_display()};
                 effect.durable_path = display_driver_pending_path();
+                if (!installing) {
+                    effect.lifecycle_store = lifecycle_file;
+                    effect.lifecycle_operation_id = lifecycle_id;
+                }
                 if (effect.action == DisplayDriverAction::Install && transaction) {
                     effect.install_metadata.transaction_id = transaction->resulting.transaction_id;
                     effect.install_metadata.package_sha256 = transaction->resulting.package_sha256;
@@ -968,6 +997,13 @@ class UsbmmiddProvider final : public VirtualDisplayProvider {
                 const bool done = run_display_installer(installer_path(), args, package_dir_, timeout,
                     &result, detail, lease, packages, {}, nullptr, &effect);
                 *code = result;
+                if (!installing && done) {
+                    const auto observed = probe_virtual_display();
+                    const auto phase = action == DisplayDriverAction::Stop
+                        ? DisplayDriverLifecyclePhase::StopConfirmed
+                        : DisplayDriverLifecyclePhase::RemoveConfirmed;
+                    if (!append_display_driver_lifecycle_store(lifecycle_file, phase, observed, detail)) return false;
+                }
                 return done;
             },
             [&](std::string* detail) {
@@ -976,6 +1012,16 @@ class UsbmmiddProvider final : public VirtualDisplayProvider {
                     return installing ? present : !present;
                 }, 60000, detail);
             }, error);
+        if (installing) return completed;
+        DisplayDriverLifecycleState lifecycle_state;
+        if (!load_display_driver_lifecycle_store(lifecycle_file, lifecycle_state, error)) return false;
+        if (lifecycle_state.phase == DisplayDriverLifecyclePhase::RemoveConfirmed) {
+            if (!retire_display_driver_lifecycle_store(lifecycle_file, error)) return false;
+        } else if (completed) {
+            if (error) *error = "uninstall reported success without a durable remove confirmation; lifecycle remains pending";
+            return false;
+        }
+        return completed;
     }
 
   public:
@@ -2163,21 +2209,47 @@ VdisplayCommand parse_vdisplay_command(const std::vector<std::wstring>& args) {
         command.action = VdisplayAction::Status;
     } else if (action == L"recover") {
         command.action = VdisplayAction::Recover;
+    } else if (action == L"compensate") {
+        command.action = VdisplayAction::Compensate;
+    } else if (action == L"finalize-compensation") {
+        command.action = VdisplayAction::FinalizeCompensation;
     } else {
-        command.error = "unknown vdisplay action; use install, uninstall, set-count, status or recover";
+        command.error = "unknown vdisplay action; use install, uninstall, set-count, status, recover, compensate or finalize-compensation";
         return command;
     }
     bool count_seen = false;
     bool package_seen = false;
     for (size_t index = 1; index < rest.size(); ++index) {
         const std::wstring& argument = rest[index];
-        if (command.action == VdisplayAction::Recover &&
+        if ((command.action == VdisplayAction::Compensate || command.action == VdisplayAction::FinalizeCompensation) &&
+            argument == L"--operation" && index + 1 < rest.size()) {
+            const auto& id = rest[++index];
+            if (!command.operation_id.empty() || id.size() != 32 || !std::all_of(id.begin(), id.end(), [](wchar_t c) {
+                    return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f');
+                })) {
+                command.error = "specify exactly one operation ID as 32 lowercase hexadecimal digits";
+                return command;
+            }
+            for (const auto c : id) command.operation_id.push_back(static_cast<char>(c));
+        } else if (command.action == VdisplayAction::Compensate && argument == L"--approve-rollback") {
+            if (command.approve_rollback) {
+                command.error = "rollback approval may be specified only once"; return command;
+            }
+            command.approve_rollback = true;
+        } else if (command.action == VdisplayAction::Recover &&
             argument == L"--acknowledge-unchanged-install") {
             if (command.acknowledge_unchanged_install) {
                 command.error = "the recovery acknowledgment option may be specified only once";
                 return command;
             }
             command.acknowledge_unchanged_install = true;
+        } else if (command.action == VdisplayAction::Recover &&
+                   argument == L"--acknowledge-abandoned-uninstall") {
+            if (command.acknowledge_abandoned_uninstall) {
+                command.error = "the uninstall recovery acknowledgment option may be specified only once";
+                return command;
+            }
+            command.acknowledge_abandoned_uninstall = true;
         } else if (argument == L"--package" && index + 1 < rest.size()) {
             command.package_dir = rest[++index];
             package_seen = true;
@@ -2221,6 +2293,13 @@ VdisplayCommand parse_vdisplay_command(const std::vector<std::wstring>& args) {
         command.error = "this vdisplay action takes neither --package nor --count";
         return command;
     }
+    if (command.acknowledge_unchanged_install && command.acknowledge_abandoned_uninstall) {
+        command.error = "choose only one explicit recovery acknowledgment per invocation";
+        return command;
+    }
+    if ((command.action == VdisplayAction::Compensate || command.action == VdisplayAction::FinalizeCompensation) &&
+        (command.operation_id.empty() || (command.action == VdisplayAction::Compensate && !command.approve_rollback)))
+        command.error = "compensate requires --operation <id> --approve-rollback; finalize-compensation requires --operation <id>";
     return command;
 }
 
@@ -2291,30 +2370,102 @@ int run_vdisplay_command(const std::vector<std::wstring>& args) {
         else if (!pending.empty()) log(pending);
         return kVdisplayExitOk;
     }
+    if (command.action == VdisplayAction::Compensate || command.action == VdisplayAction::FinalizeCompensation) {
+        return execute_display_driver_compensation_command(command, log);
+    }
     if (command.action == VdisplayAction::Recover) {
         if (!process_elevated()) { log("administrator privileges are required to reconcile the driver journal"); return kVdisplayExitUsage; }
         std::string error;
+        if (!display_driver_compensation_disk_idle(&error)) {
+            log("uninstall compensation recovery remains pending: " + error);
+            return kVdisplayExitInstall;
+        }
         DisplayDriverRecoveryAcknowledgment acknowledgment;
         const auto driver_path = display_driver_pending_path();
+        const auto lifecycle_path = display_driver_lifecycle_pending_path();
+        const auto log_uninstall_diagnostic = [&] {
+            const auto attributes = GetFileAttributesW(lifecycle_path.c_str());
+            const DWORD code = attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+            if (attributes == INVALID_FILE_ATTRIBUTES &&
+                (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND)) return;
+            DisplayDriverCompensationAssessment assessment;
+            std::string diagnostic_error, operation_id;
+            if (!diagnose_display_driver_lifecycle_store(lifecycle_path, assessment, &diagnostic_error, {}, {}, {}, {}, {}, {}, &operation_id)) {
+                log("uninstall diagnostic unavailable: " + diagnostic_error);
+                return;
+            }
+            log(std::string("uninstall diagnostic class=") +
+                display_driver_compensation_class_name(assessment.classification) +
+                " operation=" + operation_id +
+                " originally_running_now_stopped=" + std::to_string(assessment.stopped_originally_running.size()) +
+                " desktop=" + display_uninstall_desktop_check_name(assessment.desktop.classification) +
+                " missing_original_outputs=" + std::to_string(assessment.desktop.missing_original_virtual_outputs.size()) +
+                " compensation_authorized=false detail=" + assessment.detail);
+        };
         const DWORD driver_attributes = GetFileAttributesW(driver_path.c_str());
         const bool driver_absent = driver_attributes == INVALID_FILE_ATTRIBUTES &&
             (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND);
+        if (driver_attributes == INVALID_FILE_ATTRIBUTES && !driver_absent) {
+            log("driver recovery remains pending: cannot inspect the durable driver journal");
+            return kVdisplayExitInstall;
+        }
         if (driver_attributes != INVALID_FILE_ATTRIBUTES || !driver_absent) {
-            const bool recovered = command.acknowledge_unchanged_install
+            bool command_acknowledged = false;
+            bool recovered = command.acknowledge_unchanged_install
                 ? acknowledge_unchanged_unknown_display_driver_store(driver_path, &error, {}, &acknowledgment)
                 : recover_display_driver_store(driver_path, &error);
+            if (!recovered && command.acknowledge_abandoned_uninstall) {
+                error.clear();
+                recovered = acknowledge_unknown_uninstall_driver_store(
+                    driver_path, &error, {}, &acknowledgment);
+                command_acknowledged = recovered;
+            }
             if (!recovered) {
-                log("driver recovery remains pending: " + error); return kVdisplayExitInstall;
+                log("driver recovery remains pending: " + error);
+                log_uninstall_diagnostic();
+                return kVdisplayExitInstall;
             }
             if (command.acknowledge_unchanged_install) {
                 log("administrator acknowledged unchanged install; decision_id=" +
                     acknowledgment.decision_id + " actor_sid=" + acknowledgment.actor_sid +
                     " acknowledged_at=" + acknowledgment.acknowledged_at);
+            } else if (command_acknowledged) {
+                log("administrator reviewed the unknown uninstall command; action=" +
+                    std::string(acknowledgment.kind == 2 ? "stop/remove" : "unknown") +
+                    " decision_id=" + acknowledgment.decision_id + " actor_sid=" +
+                    acknowledgment.actor_sid + " acknowledged_at=" + acknowledgment.acknowledged_at);
             } else {
                 log("driver transaction reconciled; no driver command was replayed");
             }
         } else if (command.acknowledge_unchanged_install) {
             log("driver recovery remains pending: there is no driver transaction to acknowledge");
+            return kVdisplayExitInstall;
+        }
+        const DWORD lifecycle_attributes = GetFileAttributesW(lifecycle_path.c_str());
+        const bool lifecycle_absent = lifecycle_attributes == INVALID_FILE_ATTRIBUTES &&
+            (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND);
+        if (lifecycle_attributes == INVALID_FILE_ATTRIBUTES && !lifecycle_absent) {
+            log("uninstall lifecycle recovery remains pending: cannot inspect its durable journal");
+            return kVdisplayExitInstall;
+        }
+        if (!lifecycle_absent) {
+            DisplayDriverLifecycleAcknowledgment lifecycle_acknowledgment;
+            if (!recover_display_driver_lifecycle_store(lifecycle_path, &error,
+                    command.acknowledge_abandoned_uninstall, {}, &lifecycle_acknowledgment)) {
+                log("uninstall lifecycle recovery remains pending: " + error);
+                log_uninstall_diagnostic();
+                return kVdisplayExitInstall;
+            }
+            if (!lifecycle_acknowledgment.decision_id.empty()) {
+                log("administrator abandoned the partial uninstall; decision_id=" +
+                    lifecycle_acknowledgment.decision_id + " actor_sid=" +
+                    lifecycle_acknowledgment.actor_sid + " acknowledged_at=" +
+                    lifecycle_acknowledgment.acknowledged_at);
+            } else {
+                log("uninstall lifecycle reconciled from complete device inventory; no driver command was replayed");
+            }
+        } else if (command.acknowledge_abandoned_uninstall) {
+            log("uninstall lifecycle recovery remains pending: there is no uninstall transaction to acknowledge");
             return kVdisplayExitInstall;
         }
         const auto mode_recovery = recover_persistent_display_mode_state(&error);
@@ -2335,7 +2486,7 @@ int run_vdisplay_command(const std::vector<std::wstring>& args) {
             log("topology recovery was skipped to preserve an external display change: " + error);
         else if (topology == DisplayTopologyRestore::Restored)
             log("topology recovery restored the saved display layout");
-        else if (driver_absent && mode_recovery == PersistentModeRecoveryResult::Unchanged)
+        else if (driver_absent && lifecycle_absent && mode_recovery == PersistentModeRecoveryResult::Unchanged)
             log("no topology, persistent mode or driver recovery was pending");
         return kVdisplayExitOk;
     }
@@ -2475,9 +2626,13 @@ int run_vdisplay_command(const std::vector<std::wstring>& args) {
             VirtualDisplayProviderKind::Usbmmidd, default_virtual_display_package_dir());
         std::string error;
         if (!provider->uninstall(&error, lease.get())) {
+            const auto original_record = virtual_display_install_json(record);
             record.last_error = error;
             std::string ignored;
-            write_install_record(record, &ignored);
+            // An unsuccessful uninstall must not overwrite a replacement
+            // installation's ownership while saving its own diagnostic.
+            commit_virtual_display_install_transaction(true, original_record,
+                virtual_display_install_json(record), &ignored);
             log("uninstall failed: " + error);
             return kVdisplayExitUninstall;
         }

@@ -184,6 +184,75 @@ VirtualDisplayProbe scan_virtual_display_devices() {
     return result;
 }
 namespace {
+bool resolve_display_interface(const wchar_t* path, const GUID* expected_class, std::wstring& instance, std::string* error) {
+    instance.clear();
+    DeviceSet set; set.value = SetupDiCreateDeviceInfoList(nullptr, nullptr);
+    if (set.value == INVALID_HANDLE_VALUE) return fail(error, "cannot resolve display target identities");
+    SP_DEVICE_INTERFACE_DATA iface{}; iface.cbSize = sizeof(iface);
+    SP_DEVINFO_DATA device{}; device.cbSize = sizeof(device);
+    if (!SetupDiOpenDeviceInterfaceW(set.value, path, 0, &iface))
+        return fail(error, "cannot open a display interface");
+    DWORD bytes = 0;
+    const BOOL measured = SetupDiGetDeviceInterfaceDetailW(set.value, &iface, nullptr, 0, &bytes, nullptr);
+    if (measured || GetLastError() != ERROR_INSUFFICIENT_BUFFER ||
+        bytes < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W) || bytes > 65536)
+        return fail(error, "cannot measure a display interface");
+    std::vector<BYTE> storage(bytes);
+    auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(storage.data());
+    detail->cbSize = sizeof(*detail);
+    if (!SetupDiGetDeviceInterfaceDetailW(set.value, &iface, detail, bytes, nullptr, &device))
+        return fail(error, "cannot resolve a display interface");
+    std::wstring id;
+    if (!instance_id(set.value, device, id, error)) return false;
+    if (expected_class) {
+        DEVINST current = 0;
+        if (device.ClassGuid != *expected_class || !device.DevInst ||
+            CM_Locate_DevNodeW(&current, id.data(), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS || current != device.DevInst)
+            return fail(error, "display interface no longer resolves to its expected present device class and devnode");
+    }
+    instance = std::move(id);
+    return true;
+}
+bool target_identity(const DISPLAYCONFIG_PATH_INFO& path, bool require_active,
+    std::wstring& interface_path, std::wstring& instance, std::string* error) {
+    interface_path.clear(); instance.clear();
+    DISPLAYCONFIG_TARGET_DEVICE_NAME name{};
+    name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+    name.header.size = sizeof(name); name.header.adapterId = path.targetInfo.adapterId;
+    name.header.id = path.targetInfo.id;
+    if (!path.targetInfo.targetAvailable || (require_active && !(path.flags & DISPLAYCONFIG_PATH_ACTIVE)) ||
+        DisplayConfigGetDeviceInfo(&name.header) != ERROR_SUCCESS || !name.monitorDevicePath[0] ||
+        std::find(std::begin(name.monitorDevicePath), std::end(name.monitorDevicePath), L'\0') == std::end(name.monitorDevicePath))
+        return fail(error, "cannot identify the required available display target");
+    std::wstring id;
+    if (!resolve_display_interface(name.monitorDevicePath, require_active ? nullptr : &GUID_DEVCLASS_MONITOR, id, error)) return false;
+    interface_path = name.monitorDevicePath;
+    std::transform(interface_path.begin(), interface_path.end(), interface_path.begin(), [](wchar_t c) {
+        return c >= L'A' && c <= L'Z' ? wchar_t(c + L'a' - L'A') : c;
+    });
+    instance = std::move(id);
+    return true;
+}
+} // namespace
+bool read_display_target_identity(const DISPLAYCONFIG_PATH_INFO& path,
+    std::wstring& interface_path, std::wstring& instance, std::string* error) {
+    return target_identity(path, true, interface_path, instance, error);
+}
+bool read_available_display_target_identity(const DISPLAYCONFIG_PATH_INFO& path,
+    std::wstring& interface_path, std::wstring& instance, std::string* error) {
+    return target_identity(path, false, interface_path, instance, error);
+}
+bool read_display_adapter_instance(LUID adapter, std::wstring& instance, std::string* error) {
+    instance.clear();
+    DISPLAYCONFIG_ADAPTER_NAME name{};
+    name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
+    name.header.size = sizeof(name); name.header.adapterId = adapter;
+    if (DisplayConfigGetDeviceInfo(&name.header) != ERROR_SUCCESS || !name.adapterDevicePath[0] ||
+        std::find(std::begin(name.adapterDevicePath), std::end(name.adapterDevicePath), L'\0') == std::end(name.adapterDevicePath))
+        return fail(error, "cannot identify the display adapter interface");
+    return resolve_display_interface(name.adapterDevicePath, &GUID_DEVCLASS_DISPLAY, instance, error);
+}
+namespace {
 bool active_virtual_display_instances(std::set<std::wstring>& found, std::string* error) {
     // Resolve each CCD interface through SetupAPI; never infer a PnP instance
     // by parsing the interface string or by matching a friendly display name.
@@ -199,33 +268,9 @@ bool active_virtual_display_instances(std::set<std::wstring>& found, std::string
         if (code != ERROR_SUCCESS || paths > path.size() || modes > mode.size())
             return fail(error, "cannot query active targets for pending display growth");
         std::set<std::wstring> observed;
-        DeviceSet set; set.value = SetupDiCreateDeviceInfoList(nullptr, nullptr);
-        if (set.value == INVALID_HANDLE_VALUE) return fail(error, "cannot resolve pending display target identities");
         for (UINT i = 0; i < paths; ++i) {
-            DISPLAYCONFIG_TARGET_DEVICE_NAME name{};
-            name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
-            name.header.size = sizeof(name); name.header.adapterId = path[i].targetInfo.adapterId;
-            name.header.id = path[i].targetInfo.id;
-            if (!path[i].targetInfo.targetAvailable || !(path[i].flags & DISPLAYCONFIG_PATH_ACTIVE) ||
-                DisplayConfigGetDeviceInfo(&name.header) != ERROR_SUCCESS || !name.monitorDevicePath[0] ||
-                std::find(std::begin(name.monitorDevicePath), std::end(name.monitorDevicePath), L'\0') == std::end(name.monitorDevicePath))
-                return fail(error, "cannot identify a pending active display target");
-            SP_DEVICE_INTERFACE_DATA iface{}; iface.cbSize = sizeof(iface);
-            SP_DEVINFO_DATA device{}; device.cbSize = sizeof(device);
-            if (!SetupDiOpenDeviceInterfaceW(set.value, name.monitorDevicePath, 0, &iface))
-                return fail(error, "cannot open a pending display interface");
-            DWORD bytes = 0;
-            const BOOL measured = SetupDiGetDeviceInterfaceDetailW(set.value, &iface, nullptr, 0, &bytes, nullptr);
-            if (measured || GetLastError() != ERROR_INSUFFICIENT_BUFFER ||
-                bytes < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W) || bytes > 65536)
-                return fail(error, "cannot measure a pending display interface");
-            std::vector<BYTE> storage(bytes);
-            auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(storage.data());
-            detail->cbSize = sizeof(*detail);
-            if (!SetupDiGetDeviceInterfaceDetailW(set.value, &iface, detail, bytes, nullptr, &device))
-                return fail(error, "cannot resolve a pending display interface");
-            std::wstring id;
-            if (!instance_id(set.value, device, id, error)) return false;
+            std::wstring interface_path, id;
+            if (!read_display_target_identity(path[i], interface_path, id, error)) return false;
             observed.insert(std::move(id));
         }
         found = std::move(observed);
@@ -265,6 +310,30 @@ bool virtual_display_adapters_stopped(const std::vector<std::wstring>& instances
             return fail(error, "cannot inspect the virtual display adapter's stopped state");
         if (status & DN_STARTED) return fail(error, "virtual display adapter is still started");
     }
+    if (error) error->clear();
+    return true;
+}
+bool read_virtual_display_adapter_runtime(const std::vector<std::wstring>& instances,
+    std::vector<VirtualDisplayAdapterRuntime>& runtime, std::string* error) {
+    runtime.clear();
+    if (instances.empty() || instances.size() > 16 ||
+        !std::is_sorted(instances.begin(), instances.end()) ||
+        std::adjacent_find(instances.begin(), instances.end()) != instances.end())
+        return fail(error, "adapter runtime requires a bounded exact instance list");
+    std::vector<VirtualDisplayAdapterRuntime> observed;
+    for (const auto& instance : instances) {
+        if (instance.empty() || instance.size() >= MAX_DEVICE_ID_LEN ||
+            instance.find(L'\0') != std::wstring::npos || instance != lower(instance))
+            return fail(error, "adapter runtime instance identity is invalid");
+        auto id = instance;
+        DEVINST node = 0;
+        ULONG status = 0, problem = 0;
+        if (CM_Locate_DevNodeW(&node, id.data(), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS ||
+            CM_Get_DevNode_Status(&status, &problem, node, 0) != CR_SUCCESS)
+            return fail(error, "cannot read the original adapter runtime state");
+        observed.push_back({instance, status, (status & DN_HAS_PROBLEM) ? problem : 0});
+    }
+    runtime = std::move(observed);
     if (error) error->clear();
     return true;
 }

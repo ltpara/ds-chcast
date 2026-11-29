@@ -2,6 +2,7 @@
 #include "win/display_growth.h"
 #include "win/display_topology_store.h"
 #include "win/display_driver_store.h"
+#include "win/display_driver_lifecycle_store.h"
 #include <algorithm>
 #include <filesystem>
 #include <limits>
@@ -76,9 +77,15 @@ bool run_display_installer(const std::wstring& executable, const std::vector<std
     if (error) error->clear();
     if (exit_code) *exit_code = 1;
     if (executable.empty() || !timeout_ms || !exit_code || package_handles.empty() || package_handles.size() > 96 ||
-        (growth_before && driver_effect))
+        (growth_before && driver_effect) ||
+        (driver_effect && driver_effect->lifecycle_store && driver_effect->durable_path.empty()))
         return fail(error, "invalid display installer launch request");
-    auto lease = owner.share_topology(error);
+    if (driver_effect && driver_effect->lifecycle_store &&
+        !validate_display_driver_lifecycle_capability(driver_effect->lifecycle_store,
+            driver_effect->lifecycle_operation_id, driver_effect->action, error)) return false;
+    auto lease = driver_effect && driver_effect->lifecycle_store
+        ? owner.share_topology_for_driver_lifecycle(error)
+        : owner.share_topology(error);
     if (!lease) return false;
     DisplayGrowthJournal* growth = nullptr;
     struct Unmap { DisplayGrowthJournal*& p; ~Unmap() { if (p) UnmapViewOfFile(p); } } unmap{growth};
@@ -107,7 +114,8 @@ bool run_display_installer(const std::wstring& executable, const std::vector<std
         if (!driver_effect->durable_path.empty()) {
             const auto* install = driver_effect->install_metadata.transaction_id.empty()
                 ? nullptr : &driver_effect->install_metadata;
-            driver_store.value = create_display_driver_store(driver_effect->durable_path, *driver, error, install);
+            driver_store.value = create_display_driver_store(driver_effect->durable_path, *driver, error, install,
+                driver_effect->lifecycle_store, driver_effect->lifecycle_operation_id);
             if (driver_store.value == INVALID_HANDLE_VALUE) return false;
         }
     }
@@ -141,6 +149,10 @@ bool run_display_installer(const std::wstring& executable, const std::vector<std
         originals.push_back(driver_section.value); rights.push_back(FILE_MAP_READ | FILE_MAP_WRITE);
         originals.push_back(driver_pending.value); rights.push_back(SYNCHRONIZE);
         if (driver_store.value) { originals.push_back(driver_store.value); rights.push_back(0); }
+        if (driver_effect->lifecycle_store) {
+            originals.push_back(driver_effect->lifecycle_store);
+            rights.push_back(0);
+        }
     }
     const size_t control_handles = originals.size();
     for (uintptr_t value : package_handles) {
@@ -246,7 +258,7 @@ int run_display_installer_guard(int argc, wchar_t** argv) {
     const bool growth_mode = argc > 1 && std::wstring(argv[1]) == L"--installer-growth";
     const bool file_mode = argc > 1 && std::wstring(argv[1]) == L"--installer-driver-file";
     const bool driver_mode = file_mode || (argc > 1 && std::wstring(argv[1]) == L"--installer-driver");
-    if (argc < (file_mode ? 11 : driver_mode ? 10 : growth_mode ? 10 : 8) || argc > (file_mode ? 106 : driver_mode ? 105 : growth_mode ? 105 : 103) ||
+    if (argc < (file_mode ? 11 : driver_mode ? 10 : growth_mode ? 10 : 8) || argc > (file_mode ? 107 : driver_mode ? 105 : growth_mode ? 105 : 103) ||
         (!driver_mode && !growth_mode && std::wstring(argv[1]) != L"--installer")) return 2;
     std::vector<Handle> handles(static_cast<size_t>(argc - 2));
     for (size_t i = 0; i < handles.size(); ++i) {

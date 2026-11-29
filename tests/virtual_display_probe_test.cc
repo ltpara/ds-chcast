@@ -17,6 +17,8 @@ int fault = 0, opened = 0, closed = 0, property_reads = 0, checks = 0;
 bool registered = true, ours = true, monitors_present = true, service_missing = false, competing = false;
 int ccd_fault = 0, ccd_queries = 0;
 int stopped_fault = 0;
+bool mixed_runtime = false;
+unsigned runtime_queries = 0;
 std::vector<UINT> ccd_nodes = {100, 101};
 void require(bool condition, const char* text) {
     std::printf("%s %s\n", condition ? "ok  " : "FAIL", text);
@@ -74,6 +76,13 @@ LONG WINAPI ccd_query(UINT, UINT* paths, DISPLAYCONFIG_PATH_INFO* path, UINT*, D
 }
 LONG WINAPI ccd_device(DISPLAYCONFIG_DEVICE_INFO_HEADER* header) {
     if (ccd_fault == 5) return ERROR_ACCESS_DENIED;
+    if (header->type == DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME) {
+        auto* name = reinterpret_cast<DISPLAYCONFIG_ADAPTER_NAME*>(header);
+        if (ccd_fault == 8) name->adapterDevicePath[0] = L'\0';
+        else if (ccd_fault == 9) std::fill(std::begin(name->adapterDevicePath), std::end(name->adapterDevicePath), L'x');
+        else wcscpy_s(name->adapterDevicePath, L"memory-adapter-1");
+        return ERROR_SUCCESS;
+    }
     auto* name = reinterpret_cast<DISPLAYCONFIG_TARGET_DEVICE_NAME*>(header);
     if (ccd_fault == 8) name->monitorDevicePath[0] = L'\0';
     else if (ccd_fault == 9) std::fill(std::begin(name->monitorDevicePath), std::end(name->monitorDevicePath), L'x');
@@ -86,7 +95,8 @@ HDEVINFO WINAPI ccd_create(const GUID*, HWND) {
 }
 BOOL WINAPI ccd_open(HDEVINFO, PCWSTR name, DWORD, SP_DEVICE_INTERFACE_DATA* iface) {
     if (ccd_fault == 11) return FALSE;
-    iface->Reserved = std::stoul(std::wstring(name).substr(17)); return TRUE;
+    const std::wstring path = name;
+    iface->Reserved = path.starts_with(L"memory-adapter-") ? 1 : std::stoul(path.substr(17)); return TRUE;
 }
 BOOL WINAPI ccd_detail(HDEVINFO, SP_DEVICE_INTERFACE_DATA* iface, PSP_DEVICE_INTERFACE_DETAIL_DATA_W detail,
                       DWORD, PDWORD bytes, SP_DEVINFO_DATA* device) {
@@ -95,7 +105,9 @@ BOOL WINAPI ccd_detail(HDEVINFO, SP_DEVICE_INTERFACE_DATA* iface, PSP_DEVICE_INT
         SetLastError(ccd_fault == 12 ? ERROR_ACCESS_DENIED : ERROR_INSUFFICIENT_BUFFER); return FALSE;
     }
     if (ccd_fault == 14) return FALSE;
-    device->DevInst = static_cast<DEVINST>(iface->Reserved); return TRUE;
+    device->DevInst = static_cast<DEVINST>(iface->Reserved);
+    device->ClassGuid = ccd_fault == 18 ? GUID_DEVCLASS_SYSTEM : device->DevInst >= 100 ? GUID_DEVCLASS_MONITOR : GUID_DEVCLASS_DISPLAY;
+    return TRUE;
 }
 BOOL WINAPI get_property(HDEVINFO, SP_DEVINFO_DATA* device, const DEVPROPKEY* key, DEVPROPTYPE* type,
                         PBYTE buffer, DWORD capacity, PDWORD bytes, DWORD) {
@@ -149,13 +161,18 @@ CONFIGRET WINAPI get_id(DEVINST node, PWSTR buffer, ULONG capacity, ULONG) {
     std::copy(value.c_str(), value.c_str() + value.size() + 1, buffer); return CR_SUCCESS;
 }
 CONFIGRET WINAPI locate_node(PDEVINST node, DEVINSTID_W id, ULONG flags) {
-    if (stopped_fault == 1 || !id || flags != CM_LOCATE_DEVNODE_NORMAL) return CR_NO_SUCH_DEVNODE;
-    *node = 1; return CR_SUCCESS;
+    if (stopped_fault == 1 || ccd_fault == 19 || !id || flags != CM_LOCATE_DEVNODE_NORMAL) return CR_NO_SUCH_DEVNODE;
+    const std::wstring value = id;
+    *node = value.starts_with(L"monitor\\") ? std::stoul(value.substr(8)) : value == L"root\\usbmmidd\\0001" ? 2 : 1;
+    if (ccd_fault == 20) ++*node;
+    return CR_SUCCESS;
 }
-CONFIGRET WINAPI node_status(PULONG status, PULONG problem, DEVINST, ULONG) {
-    if (stopped_fault == 2) return CR_FAILURE;
-    *status = stopped_fault == 3 ? DN_STARTED : 0;
-    *problem = 0; return CR_SUCCESS;
+CONFIGRET WINAPI node_status(PULONG status, PULONG problem, DEVINST node, ULONG) {
+    ++runtime_queries;
+    if (stopped_fault == 2 || (stopped_fault == 4 && node == 2)) return CR_FAILURE;
+    *status = mixed_runtime ? (node == 1 ? DN_STARTED : 0) : stopped_fault == 3 ? DN_STARTED : 0;
+    if (stopped_fault == 5 && node == 2) *status |= DN_HAS_PROBLEM;
+    *problem = stopped_fault == 5 ? 22 : 0; return CR_SUCCESS;
 }
 }
 #define SetupDiGetClassDevsW ::get_devices
@@ -204,6 +221,38 @@ void reset() {
 }
 void target_tests() {
     reset(); std::string error;
+    DISPLAYCONFIG_PATH_INFO target{};
+    target.flags = DISPLAYCONFIG_PATH_ACTIVE;
+    target.targetInfo.targetAvailable = TRUE; target.targetInfo.id = 100;
+    std::wstring interface_path, instance_path;
+    require(chast::read_display_target_identity(target, interface_path, instance_path, &error) &&
+        interface_path == L"memory-interface-100" && instance_path == L"monitor\\100",
+        "uninstall target mapping preserves the exact interface and resolved PnP identity");
+    target.flags = 0;
+    require(!chast::read_display_target_identity(target, interface_path, instance_path, &error) &&
+        chast::read_available_display_target_identity(target, interface_path, instance_path, &error) && instance_path == L"monitor\\100",
+        "available target mapping handles inactive exact routes while the active-target API still rejects them");
+    std::wstring adapter;
+    require(chast::read_display_adapter_instance({9, 0}, adapter, &error) && adapter == L"root\\usbmmidd\\0000",
+        "CCD adapter interface resolves to its exact present display-class PnP instance");
+    for (int failure : {5, 8, 9, 10, 11, 12, 13, 14, 18, 19, 20}) {
+        reset(); ccd_fault = failure;
+        interface_path = instance_path = adapter = L"stale";
+        require(!chast::read_available_display_target_identity(target, interface_path, instance_path, &error) &&
+            !chast::read_display_adapter_instance({9, 0}, adapter, &error) && interface_path.empty() && instance_path.empty() &&
+            adapter.empty() && opened == closed, "unavailable, replaced or malformed target/adapter identities fail without stale results or device-set leaks");
+    }
+    reset(); target.targetInfo.targetAvailable = FALSE;
+    require(!chast::read_available_display_target_identity(target, interface_path, instance_path, &error), "unavailable targets are never restored from cached identities");
+    target.targetInfo.targetAvailable = TRUE; target.flags = DISPLAYCONFIG_PATH_ACTIVE;
+    for (int failure : {5, 8, 9, 10, 11, 12, 13, 14}) {
+        reset(); ccd_fault = failure;
+        interface_path = L"stale-interface"; instance_path = L"stale-instance";
+        require(!chast::read_display_target_identity(target, interface_path, instance_path, &error) &&
+            interface_path.empty() && instance_path.empty() && opened == closed,
+            "failed uninstall target mapping clears stale outputs and releases every device set");
+    }
+    reset();
     const std::vector<std::wstring> wanted = {L"monitor\\100", L"monitor\\101"};
     require(chast::virtual_display_instances_active(wanted, &error), "CCD targets resolve to the exact PnP monitor instances");
     require(opened == closed, "active target resolution releases its device set");
@@ -387,10 +436,33 @@ void stopped_tests() {
     stopped_fault = 0;
     require(!chast::virtual_display_adapters_stopped({L""}, &error), "unnamed adapter cannot authorize stop completion");
 }
+void runtime_tests() {
+    const std::vector<std::wstring> ids{L"root\\usbmmidd\\0000", L"root\\usbmmidd\\0001"};
+    std::vector<chast::VirtualDisplayAdapterRuntime> states;
+    std::string error;
+    mixed_runtime = true; stopped_fault = 0; runtime_queries = 0;
+    require(chast::read_virtual_display_adapter_runtime(ids, states, &error) && states.size() == 2 &&
+        states[0].instance == ids[0] && states[0].status == DN_STARTED && states[1].instance == ids[1] &&
+        states[1].status == 0 && runtime_queries == 2, "runtime snapshot preserves mixed original adapter states");
+    stopped_fault = 4; runtime_queries = 0;
+    require(!chast::read_virtual_display_adapter_runtime(ids, states, &error) && states.empty() && runtime_queries == 2,
+        "failure reading the second adapter never publishes a partial runtime snapshot");
+    stopped_fault = 5;
+    require(chast::read_virtual_display_adapter_runtime(ids, states, &error) && states[0].problem == 0 &&
+        (states[1].status & DN_HAS_PROBLEM) && states[1].problem == 22,
+        "problem codes are retained only when the devnode marks them meaningful");
+    for (const std::vector<std::wstring> invalid : {std::vector<std::wstring>{},
+        {ids[1], ids[0]}, {ids[0], ids[0]}, {L""}, {L"ROOT\\USBMMIDD\\0000"}}) {
+        runtime_queries = 0;
+        require(!chast::read_virtual_display_adapter_runtime(invalid, states, &error) &&
+            states.empty() && runtime_queries == 0, "invalid runtime identities are rejected before devnode access");
+    }
+    mixed_runtime = false; stopped_fault = 0;
+}
 }
 int main() {
     try {
-        scan_tests(); wait_tests(); inventory_tests(); provider_refusal_tests(); target_tests(); stopped_tests();
+        scan_tests(); wait_tests(); inventory_tests(); provider_refusal_tests(); target_tests(); stopped_tests(); runtime_tests();
         std::printf("virtual display scan assertions: %d PASS\n", checks); return 0;
     } catch (const std::exception& error) { std::printf("FAIL %s\n", error.what()); return 1; }
 }

@@ -363,6 +363,8 @@ enum class VdisplayAction {
     SetCount,
     Status,
     Recover,
+    Compensate,
+    FinalizeCompensation,
 };
 
 struct VdisplayCommand {
@@ -371,15 +373,20 @@ struct VdisplayCommand {
     uint32_t count = 1;
     std::wstring log_path;
     bool acknowledge_unchanged_install = false;
+    bool acknowledge_abandoned_uninstall = false;
+    std::string operation_id;
+    bool approve_rollback = false;
     std::string error;
 };
 
 // Parses the arguments after "--vdisplay". install needs --package and an
 // optional --count 1..4 (default 1); set-count takes 0..4; status needs
 // neither. recover only reconciles the fixed durable journal, never replays
-// driver commands; its explicit acknowledgment option only accepts a stable
-// unchanged baseline for an unknown install. --log overrides the default
-// %ProgramData%\chast\vdisplay.log.
+// driver commands; explicit acknowledgment options only retire stable,
+// audited no-change install or abandoned-uninstall observations. --log overrides the default
+// %ProgramData%\chast\vdisplay.log. compensate requires --operation <32 lowercase
+// hex digits> --approve-rollback; finalize-compensation requires only that ID
+// and completes previously verified archival without any device action.
 VdisplayCommand parse_vdisplay_command(const std::vector<std::wstring>& args);
 
 // Runs a parsed command, logs one line per step and returns the documented

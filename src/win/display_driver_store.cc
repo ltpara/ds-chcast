@@ -1,4 +1,5 @@
 #include "win/display_driver_store.h"
+#include "win/display_driver_lifecycle_store.h"
 #include "chast/machine_state_security.h"
 #include <bcrypt.h>
 #include <sddl.h>
@@ -6,12 +7,16 @@
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
+#include <vector>
 
 namespace chast {
 namespace driver_store_detail {
 constexpr UINT kMagicV1 = 0x43445031; // CDP1: effect journal only.
 constexpr UINT kMagicV2 = 0x43445032; // CDP2: effect plus install ownership metadata.
-constexpr UINT kMagic = 0x43445033; // CDP3 adds an audited no-change acknowledgment.
+constexpr UINT kMagicV3 = 0x43445033; // CDP3 adds audited install and uninstall recovery decisions.
+constexpr UINT kMagic = 0x43445034; // CDP4 binds lifecycle commands to their CDL1 operation ID.
+constexpr UINT kAckUnchangedInstall = 1;
+constexpr UINT kAckUnknownUninstall = 2;
 constexpr size_t kTextBytes = 4096;
 constexpr size_t kSidBytes = 256;
 
@@ -25,7 +30,7 @@ struct InstallFields {
 };
 
 struct AcknowledgmentFields {
-    UINT kind = 0; // 1: administrator acknowledged an unknown install with no net change.
+    UINT kind = 0; // 1: unchanged install; 2: reviewed unknown uninstall command.
     char decision_id[33]{};
     char actor_sid[kSidBytes]{};
     char acknowledged_at[32]{};
@@ -46,8 +51,8 @@ struct FrameV2 {
     uint64_t checksum = 0;
 };
 
-struct Frame {
-    UINT magic = kMagic, bytes = sizeof(Frame);
+struct FrameV3 {
+    UINT magic = kMagicV3, bytes = sizeof(FrameV3);
     uint64_t sequence = 0;
     DisplayDriverEffectJournal journal;
     InstallFields install;
@@ -55,10 +60,52 @@ struct Frame {
     uint64_t checksum = 0;
 };
 
+struct Frame {
+    UINT magic = kMagic, bytes = sizeof(Frame);
+    uint64_t sequence = 0;
+    DisplayDriverEffectJournal journal;
+    InstallFields install;
+    AcknowledgmentFields acknowledgment;
+    char lifecycle_operation_id[33]{};
+    uint64_t checksum = 0;
+};
+
 bool fail(std::string* error, const char* text) {
     if (error) *error = text;
     return false;
 }
+
+class DriverStoreGate {
+public:
+    ~DriverStoreGate() { if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_); }
+    bool acquire(const std::wstring& directory, std::string* error) {
+        if (!machine_state_directory_trusted(directory, error)) return false;
+        const auto path = (std::filesystem::path(directory) / L"display-driver.transaction-gate").wstring();
+        for (unsigned attempt = 0; attempt != 200; ++attempt) {
+            file_ = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+                0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH,
+                nullptr);
+            if (file_ != INVALID_HANDLE_VALUE) {
+                const DWORD result = GetLastError();
+                BY_HANDLE_FILE_INFORMATION info{};
+                const bool valid = GetFileType(file_) == FILE_TYPE_DISK && GetFileInformationByHandle(file_, &info) &&
+                    !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+                    info.nNumberOfLinks == 1 && (result == ERROR_ALREADY_EXISTS
+                        ? machine_state_file_handle_trusted(file_, error)
+                        : harden_machine_state_file_handle(file_, path, error));
+                if (valid) return true;
+                CloseHandle(file_); file_ = INVALID_HANDLE_VALUE;
+                return false;
+            }
+            const DWORD code = GetLastError();
+            if (code != ERROR_SHARING_VIOLATION && code != ERROR_LOCK_VIOLATION) break;
+            Sleep(10);
+        }
+        return fail(error, "cannot acquire the durable driver transaction gate");
+    }
+private:
+    HANDLE file_ = INVALID_HANDLE_VALUE;
+};
 
 bool copy_text(char* destination, size_t capacity, const std::string& source) {
     if (source.size() >= capacity) return false;
@@ -100,27 +147,53 @@ bool acknowledgment_valid(const AcknowledgmentFields& fields,
         const AcknowledgmentFields empty{};
         return std::memcmp(&fields, &empty, sizeof(fields)) == 0;
     }
-    if (fields.kind != 1 || journal.action != DisplayDriverAction::Install ||
-        journal.execution != 1 || journal.outcome != 0 ||
+    if ((fields.kind != kAckUnchangedInstall && fields.kind != kAckUnknownUninstall) ||
+        (journal.execution != 1 && journal.execution != 3) || journal.outcome != 0 ||
         !std::memchr(fields.decision_id, 0, sizeof(fields.decision_id)) ||
         !std::memchr(fields.actor_sid, 0, sizeof(fields.actor_sid)) ||
         !std::memchr(fields.acknowledged_at, 0, sizeof(fields.acknowledged_at))) return false;
     const std::string id = fields.decision_id;
     const std::string sid = fields.actor_sid;
     const std::string time = fields.acknowledged_at;
+    const bool timestamp_valid = time.size() == 20 && time[4] == '-' && time[7] == '-' &&
+        time[10] == 'T' && time[13] == ':' && time[16] == ':' && time[19] == 'Z' &&
+        std::all_of(time.begin(), time.end(), [](unsigned char c) {
+            return (c >= '0' && c <= '9') || c == '-' || c == 'T' || c == ':' || c == 'Z';
+        });
+    if (!valid_hex(id, 32) || !sid.starts_with("S-") || sid.empty() || !timestamp_valid) return false;
     VirtualDisplayProbe before, after;
-    return valid_hex(id, 32) && sid.starts_with("S-") && !sid.empty() &&
-        time.size() == 20 && time[4] == '-' && time[7] == '-' && time[10] == 'T' && time[19] == 'Z' &&
-        unpack_display_inventory(journal.before, before) && unpack_display_inventory(journal.after, after) &&
-        same_virtual_display_inventory(before, after) &&
-        !before.adapter_present && !before.service_registered;
+    if (!unpack_display_inventory(journal.before, before) ||
+        !unpack_display_inventory(journal.after, after)) return false;
+    if (fields.kind == kAckUnchangedInstall)
+        return journal.action == DisplayDriverAction::Install &&
+            same_virtual_display_inventory(before, after) &&
+            !before.adapter_present && !before.service_registered;
+    if (journal.action != DisplayDriverAction::Stop && journal.action != DisplayDriverAction::Remove)
+        return false;
+    const auto subset = [](const auto& current, const auto& original) {
+        return std::includes(original.begin(), original.end(), current.begin(), current.end());
+    };
+    if (!subset(after.monitor_instances, before.monitor_instances) ||
+        (after.service_registered && !before.service_registered)) return false;
+    return journal.action == DisplayDriverAction::Stop
+        ? after.adapter_instances == before.adapter_instances &&
+            after.service_registered == before.service_registered
+        : subset(after.adapter_instances, before.adapter_instances);
+}
+
+bool lifecycle_id_valid(const Frame& frame) {
+    if (!std::memchr(frame.lifecycle_operation_id, 0, sizeof(frame.lifecycle_operation_id))) return false;
+    const std::string id = frame.lifecycle_operation_id;
+    if (id.empty()) return frame.acknowledgment.kind != kAckUnknownUninstall;
+    return (frame.journal.action == DisplayDriverAction::Stop ||
+            frame.journal.action == DisplayDriverAction::Remove) && valid_hex(id, 32);
 }
 
 bool pack_acknowledgment(const DisplayDriverRecoveryAcknowledgment& acknowledgment,
-    const DisplayDriverEffectJournal& journal, AcknowledgmentFields& fields) {
+    const DisplayDriverEffectJournal& journal, AcknowledgmentFields& fields, UINT kind) {
     if (!valid_hex(acknowledgment.decision_id, 32) || acknowledgment.actor_sid.empty() ||
         acknowledgment.acknowledged_at.empty()) return false;
-    fields.kind = 1;
+    fields.kind = kind;
     if (!copy_text(fields.decision_id, sizeof(fields.decision_id), acknowledgment.decision_id) ||
         !copy_text(fields.actor_sid, sizeof(fields.actor_sid), acknowledgment.actor_sid) ||
         !copy_text(fields.acknowledged_at, sizeof(fields.acknowledged_at), acknowledgment.acknowledged_at)) return false;
@@ -139,6 +212,7 @@ bool unpack_acknowledgment(const AcknowledgmentFields& fields,
     }
     if (!acknowledgment_valid(fields, journal)) return false;
     acknowledgment.decision_id = fields.decision_id;
+    acknowledgment.kind = fields.kind;
     acknowledgment.actor_sid = fields.actor_sid;
     acknowledgment.acknowledged_at = fields.acknowledged_at;
     if (present) *present = true;
@@ -224,18 +298,28 @@ bool follows(const DisplayDriverEffectJournal& old, const DisplayDriverEffectJou
 }
 
 bool follows_acknowledgment(const Frame& old, const Frame& next) {
-    if (old.acknowledgment.kind || next.acknowledgment.kind != 1 ||
-        old.journal.action != DisplayDriverAction::Install ||
-        old.journal.execution != 1 || old.journal.outcome != 0 ||
-        next.journal.action != old.journal.action || next.journal.execution != 1 ||
+    if (old.acknowledgment.kind ||
+        (next.acknowledgment.kind != kAckUnchangedInstall &&
+         next.acknowledgment.kind != kAckUnknownUninstall) ||
+        (old.journal.execution != 1 && old.journal.execution != 3) || old.journal.outcome != 0 ||
+        next.journal.action != old.journal.action || next.journal.execution != old.journal.execution ||
         next.journal.outcome != 0 ||
         std::memcmp(&old.journal.before, &next.journal.before, sizeof(old.journal.before)) ||
-        std::memcmp(&old.install, &next.install, sizeof(old.install))) return false;
+        std::memcmp(&old.install, &next.install, sizeof(old.install)) ||
+        std::memcmp(old.lifecycle_operation_id, next.lifecycle_operation_id,
+            sizeof(old.lifecycle_operation_id))) return false;
     VirtualDisplayProbe before, after;
-    return unpack_display_inventory(next.journal.before, before) &&
-        unpack_display_inventory(next.journal.after, after) &&
-        !before.adapter_present && !before.service_registered &&
-        same_virtual_display_inventory(before, after);
+    if (!unpack_display_inventory(next.journal.before, before) ||
+        !unpack_display_inventory(next.journal.after, after)) return false;
+    if (next.acknowledgment.kind == kAckUnchangedInstall)
+        return old.journal.action == DisplayDriverAction::Install &&
+            !before.adapter_present && !before.service_registered &&
+            same_virtual_display_inventory(before, after);
+    return (old.journal.action == DisplayDriverAction::Stop ||
+            old.journal.action == DisplayDriverAction::Remove) &&
+        (old.journal.execution == 1 || old.journal.execution == 3) &&
+        next.journal.execution == old.journal.execution &&
+        acknowledgment_valid(next.acknowledgment, next.journal);
 }
 
 bool read(HANDLE file, Frame& last, uint64_t& count, std::string* error,
@@ -257,6 +341,9 @@ bool read(HANDLE file, Frame& last, uint64_t& count, std::string* error,
         if (header[0] == kMagic && header[1] == sizeof(Frame)) {
             selected_format = kMagic;
             frame_size = sizeof(Frame);
+        } else if (header[0] == kMagicV3 && header[1] == sizeof(FrameV3)) {
+            selected_format = kMagicV3;
+            frame_size = sizeof(FrameV3);
         } else if (header[0] == kMagicV2 && header[1] == sizeof(FrameV2)) {
             selected_format = kMagicV2;
             frame_size = sizeof(FrameV2);
@@ -283,6 +370,18 @@ bool read(HANDLE file, Frame& last, uint64_t& count, std::string* error,
             record_valid = ReadFile(file, &frame, sizeof(frame), &bytes, nullptr) &&
                 bytes == sizeof(frame) && frame.magic == kMagic && frame.bytes == sizeof(Frame) &&
                 frame.sequence == i + 1 && frame.checksum == hash(frame);
+        } else if (selected_format == kMagicV3) {
+            FrameV3 legacy{};
+            record_valid = ReadFile(file, &legacy, sizeof(legacy), &bytes, nullptr) &&
+                bytes == sizeof(legacy) && legacy.magic == kMagicV3 &&
+                legacy.bytes == sizeof(FrameV3) && legacy.sequence == i + 1 &&
+                legacy.checksum == hash_record(legacy);
+            if (record_valid) {
+                frame.sequence = legacy.sequence;
+                frame.journal = legacy.journal;
+                frame.install = legacy.install;
+                frame.acknowledgment = legacy.acknowledgment;
+            }
         } else if (selected_format == kMagicV2) {
             FrameV2 legacy{};
             record_valid = ReadFile(file, &legacy, sizeof(legacy), &bytes, nullptr) &&
@@ -305,19 +404,46 @@ bool read(HANDLE file, Frame& last, uint64_t& count, std::string* error,
                 frame.journal = legacy.journal;
             }
         }
-        if (!record_valid || !valid(frame.journal) ||
+        const bool uninstall_action = frame.journal.action == DisplayDriverAction::Stop ||
+            frame.journal.action == DisplayDriverAction::Remove;
+        if (!record_valid || !valid(frame.journal) || !lifecycle_id_valid(frame) ||
+            (selected_format == kMagic && uninstall_action && !frame.lifecycle_operation_id[0]) ||
             !unpack_install(frame.install, metadata, nullptr) ||
             !unpack_acknowledgment(frame.acknowledgment, frame.journal, acknowledgment,
                 &has_acknowledgment) ||
             (i == 0 ? frame.journal.execution != 0 || frame.journal.outcome != 0 || has_acknowledgment :
                 (has_acknowledgment ? i + 1 != count || !follows_acknowledgment(last, frame) :
                     last.acknowledgment.kind || !follows(last.journal, frame.journal) ||
-                    std::memcmp(&last.install, &frame.install, sizeof(frame.install)))) )
+                    std::memcmp(&last.install, &frame.install, sizeof(frame.install)) ||
+                    std::memcmp(last.lifecycle_operation_id, frame.lifecycle_operation_id,
+                        sizeof(frame.lifecycle_operation_id)))) )
             return fail(error, "driver journal record or transition is invalid");
         last = frame;
     }
     if (format) *format = selected_format;
     return true;
+}
+
+bool validate_lifecycle_binding(const Frame& frame, std::string* error) {
+    const auto action = frame.journal.action;
+    if (action != DisplayDriverAction::Stop && action != DisplayDriverAction::Remove)
+        return frame.lifecycle_operation_id[0] == '\0' ||
+            fail(error, "non-uninstall driver journal contains a lifecycle operation identity");
+
+    const std::string operation_id = frame.lifecycle_operation_id;
+    const auto lifecycle_path = display_driver_lifecycle_pending_path();
+    const DWORD attributes = GetFileAttributesW(lifecycle_path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const DWORD code = GetLastError();
+        if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) {
+            if (operation_id.empty()) return true; // Legacy standalone command with no lifecycle owner.
+            return fail(error, "the command names an uninstall lifecycle that is no longer pending");
+        }
+        return fail(error, "cannot inspect the uninstall lifecycle named by the driver command");
+    }
+    if (operation_id.empty())
+        return fail(error, "legacy uninstall command has no durable lifecycle identity; refusing to guess its owner");
+    return validate_display_driver_lifecycle_reference(lifecycle_path, operation_id, action, error);
 }
 
 bool append_frame(HANDLE file, UINT format, const Frame& frame, std::string* error) {
@@ -327,6 +453,18 @@ bool append_frame(HANDLE file, UINT format, const Frame& frame, std::string* err
         written = WriteFile(file, &frame, sizeof(frame), &bytes, nullptr);
         if (!written || bytes != sizeof(frame) || !FlushFileBuffers(file))
             return fail(error, "cannot flush the driver journal; display changes remain blocked");
+        return true;
+    }
+    if (format == kMagicV3) {
+        FrameV3 legacy{};
+        legacy.sequence = frame.sequence;
+        legacy.journal = frame.journal;
+        legacy.install = frame.install;
+        legacy.acknowledgment = frame.acknowledgment;
+        legacy.checksum = hash_record(legacy);
+        written = WriteFile(file, &legacy, sizeof(legacy), &bytes, nullptr);
+        if (!written || bytes != sizeof(legacy) || !FlushFileBuffers(file))
+            return fail(error, "cannot flush the CDP3 driver journal; display changes remain blocked");
         return true;
     }
     if (format == kMagicV2) {
@@ -433,10 +571,15 @@ bool append_display_driver_store(HANDLE file, const DisplayDriverEffectJournal& 
     if (!read(file, last, count, error, true, &format) || count >= 4 || !valid(journal) ||
         (count ? !follows(last.journal, journal) : journal.execution != 0 || journal.outcome != 0))
         return fail(error, "cannot append driver journal transition");
+    if (count && !validate_lifecycle_binding(last, error)) return false;
     Frame frame{};
     frame.sequence = count + 1;
     frame.journal = journal;
-    if (count) frame.install = last.install;
+    if (count) {
+        frame.install = last.install;
+        std::memcpy(frame.lifecycle_operation_id, last.lifecycle_operation_id,
+            sizeof(frame.lifecycle_operation_id));
+    }
     frame.checksum = hash(frame);
     // read left the shared file pointer at EOF. Only the parent writes before
     // done/death; only the helper writes after that handoff.
@@ -451,8 +594,8 @@ bool append_display_driver_store_acknowledgment(HANDLE file, const VirtualDispla
     UINT format = 0;
     VirtualDisplayProbe before;
     if (!read(file, last, count, error, false, &format)) return false;
-    if (format != kMagic)
-        return fail(error, "administrator acknowledgment requires a CDP3 journal; legacy evidence remains pending");
+    if (format != kMagic && format != kMagicV3)
+        return fail(error, "administrator acknowledgment requires a CDP3-or-newer journal; legacy evidence remains pending");
     if (count >= 4 || last.acknowledgment.kind ||
         last.journal.action != DisplayDriverAction::Install || last.journal.execution != 1 ||
         last.journal.outcome != 0 || !unpack_display_inventory(last.journal.before, before) ||
@@ -463,22 +606,101 @@ bool append_display_driver_store_acknowledgment(HANDLE file, const VirtualDispla
     Frame frame{};
     frame.sequence = count + 1;
     frame.journal = last.journal;
+    std::memcpy(frame.lifecycle_operation_id, last.lifecycle_operation_id,
+        sizeof(frame.lifecycle_operation_id));
     if (!pack_display_inventory(observed, frame.journal.after) ||
-        !pack_acknowledgment(acknowledgment, frame.journal, frame.acknowledgment))
+        !pack_acknowledgment(acknowledgment, frame.journal, frame.acknowledgment,
+            kAckUnchangedInstall))
         return fail(error, "cannot encode the administrator recovery acknowledgment");
     frame.install = last.install;
     frame.checksum = hash(frame);
     return append_frame(file, format, frame, error);
 }
 
-HANDLE create_display_driver_store(const std::wstring& path, const DisplayDriverEffectJournal& journal,
-    std::string* error, const DisplayDriverInstallMetadata* install) {
+bool append_unknown_uninstall_acknowledgment(HANDLE file, const VirtualDisplayProbe& observed,
+    const DisplayDriverRecoveryAcknowledgment& acknowledgment, std::string* error) {
     using namespace driver_store_detail;
+    Frame last{};
+    uint64_t count = 0;
+    UINT format = 0;
+    if (!read(file, last, count, error, false, &format)) return false;
+    if (format != kMagic)
+        return fail(error, "unknown uninstall acknowledgment requires a CDP4 lifecycle-bound journal; older evidence remains pending");
+    if (!validate_lifecycle_binding(last, error)) return false;
+    DisplayDriverInstallMetadata install;
+    bool has_install = false;
+    if (!unpack_install(last.install, install, &has_install) || has_install || count >= 4 ||
+        last.acknowledgment.kind ||
+        (last.journal.execution != 1 && last.journal.execution != 3) || last.journal.outcome != 0 ||
+        (last.journal.action != DisplayDriverAction::Stop &&
+         last.journal.action != DisplayDriverAction::Remove))
+        return fail(error, "driver journal is not eligible for an unknown uninstall acknowledgment");
+
+    Frame frame{};
+    frame.sequence = count + 1;
+    frame.journal = last.journal;
+    std::memcpy(frame.lifecycle_operation_id, last.lifecycle_operation_id,
+        sizeof(frame.lifecycle_operation_id));
+    if (!pack_display_inventory(observed, frame.journal.after) ||
+        !pack_acknowledgment(acknowledgment, frame.journal, frame.acknowledgment,
+            kAckUnknownUninstall))
+        return fail(error, "stable uninstall observation is inconsistent with the captured driver identities");
+    frame.install = last.install;
+    frame.checksum = hash(frame);
+    return append_frame(file, format, frame, error);
+}
+
+HANDLE create_display_driver_store(const std::wstring& path, const DisplayDriverEffectJournal& journal,
+    std::string* error, const DisplayDriverInstallMetadata* install, HANDLE lifecycle_store,
+    const std::string& lifecycle_operation_id) {
+    using namespace driver_store_detail;
+    if (path != display_driver_pending_path()) {
+        fail(error, "driver journal path is fixed to the protected machine-state location");
+        return INVALID_HANDLE_VALUE;
+    }
     const auto directory = std::filesystem::path(path).parent_path().wstring();
     InstallFields fields{};
     if (!valid(journal) || journal.execution || journal.outcome ||
         (install && journal.action != DisplayDriverAction::Install) || !pack_install(install, fields) ||
         !machine_state_directory_trusted(directory, error)) return INVALID_HANDLE_VALUE;
+    DriverStoreGate gate;
+    if (!gate.acquire(directory, error)) return INVALID_HANDLE_VALUE;
+    if (!display_driver_compensation_disk_idle(error)) return INVALID_HANDLE_VALUE;
+    const auto lifecycle_path = display_driver_lifecycle_pending_path();
+    const DWORD lifecycle_attributes = GetFileAttributesW(lifecycle_path.c_str());
+    const bool lifecycle_exists = lifecycle_attributes != INVALID_FILE_ATTRIBUTES;
+    if (!lifecycle_exists) {
+        const DWORD code = GetLastError();
+        if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND) {
+            fail(error, "cannot inspect the durable uninstall lifecycle journal");
+            return INVALID_HANDLE_VALUE;
+        }
+    }
+    if (lifecycle_exists != (lifecycle_store != nullptr) ||
+        (lifecycle_exists && !validate_display_driver_lifecycle_capability(
+            lifecycle_store, lifecycle_operation_id, journal.action, error))) {
+        fail(error, "another uninstall lifecycle owns the durable driver transaction gate");
+        return INVALID_HANDLE_VALUE;
+    }
+    const bool uninstall_action = journal.action == DisplayDriverAction::Stop ||
+        journal.action == DisplayDriverAction::Remove;
+    if (uninstall_action != lifecycle_exists ||
+        (lifecycle_exists && !valid_hex(lifecycle_operation_id, 32)) ||
+        (!lifecycle_exists && !lifecycle_operation_id.empty())) {
+        fail(error, "driver command lifecycle identity is missing, unexpected or invalid");
+        return INVALID_HANDLE_VALUE;
+    }
+    if (uninstall_action) {
+        DisplayDriverLifecycleState lifecycle;
+        VirtualDisplayProbe command_baseline;
+        if (!load_display_driver_lifecycle_store(lifecycle_store, lifecycle, error) ||
+            !unpack_display_inventory(journal.before, command_baseline) ||
+            !same_virtual_display_inventory(command_baseline, journal.action == DisplayDriverAction::Stop
+                ? lifecycle.baseline : lifecycle.observed)) {
+            fail(error, "driver command baseline changed after its lifecycle snapshot");
+            return INVALID_HANDLE_VALUE;
+        }
+    }
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
         FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
@@ -493,6 +715,11 @@ HANDLE create_display_driver_store(const std::wstring& path, const DisplayDriver
     initial.sequence = 1;
     initial.journal = journal;
     initial.install = fields;
+    if (!lifecycle_operation_id.empty() &&
+        !copy_text(initial.lifecycle_operation_id, sizeof(initial.lifecycle_operation_id), lifecycle_operation_id)) {
+        CloseHandle(file);
+        return INVALID_HANDLE_VALUE;
+    }
     initial.checksum = hash(initial);
     DWORD bytes = 0;
     if (!WriteFile(file, &initial, sizeof(initial), &bytes, nullptr) || bytes != sizeof(initial) ||
@@ -554,7 +781,13 @@ bool recover_display_driver_store(const std::wstring& path, std::string* error,
     const std::function<bool(const std::vector<std::wstring>&, std::string*)>& stopped,
     const std::function<bool(const DisplayDriverInstallMetadata&, std::string*)>& commit) {
     using namespace driver_store_detail;
-    if (!machine_state_directory_trusted(std::filesystem::path(path).parent_path().wstring(), error)) return false;
+    if (path != display_driver_pending_path())
+        return fail(error, "driver recovery path is fixed to the protected machine-state location");
+    const auto directory = std::filesystem::path(path).parent_path().wstring();
+    if (!machine_state_directory_trusted(directory, error)) return false;
+    DriverStoreGate gate;
+    if (!gate.acquire(directory, error)) return false;
+    if (!display_driver_compensation_disk_idle(error)) return false;
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE | READ_CONTROL, FILE_SHARE_READ, nullptr,
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
     if (file == INVALID_HANDLE_VALUE)
@@ -562,6 +795,10 @@ bool recover_display_driver_store(const std::wstring& path, std::string* error,
     struct Close { HANDLE file; ~Close() { CloseHandle(file); } } close{file};
     DisplayDriverEffectJournal journal;
     if (!load_display_driver_store(file, journal, error)) return false;
+    Frame binding{};
+    uint64_t binding_count = 0;
+    if (!driver_store_detail::read(file, binding, binding_count, error) ||
+        !validate_lifecycle_binding(binding, error)) return false;
     DisplayDriverRecoveryAcknowledgment acknowledgment;
     bool has_acknowledgment = false;
     if (!load_display_driver_store_acknowledgment(file, acknowledgment, &has_acknowledgment, error)) return false;
@@ -580,7 +817,13 @@ bool acknowledge_unchanged_unknown_display_driver_store(const std::wstring& path
     std::string* error, const std::function<VirtualDisplayProbe()>& read,
     DisplayDriverRecoveryAcknowledgment* acknowledgment) {
     using namespace driver_store_detail;
-    if (!machine_state_directory_trusted(std::filesystem::path(path).parent_path().wstring(), error)) return false;
+    if (path != display_driver_pending_path())
+        return fail(error, "driver recovery path is fixed to the protected machine-state location");
+    const auto directory = std::filesystem::path(path).parent_path().wstring();
+    if (!machine_state_directory_trusted(directory, error)) return false;
+    DriverStoreGate gate;
+    if (!gate.acquire(directory, error)) return false;
+    if (!display_driver_compensation_disk_idle(error)) return false;
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE | READ_CONTROL,
         FILE_SHARE_READ, nullptr, OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
@@ -598,6 +841,8 @@ bool acknowledge_unchanged_unknown_display_driver_store(const std::wstring& path
     if (!unpack_acknowledgment(frame.acknowledgment, journal, saved, &has_saved))
         return fail(error, "driver recovery acknowledgment is invalid");
     if (has_saved) {
+        if (saved.kind != kAckUnchangedInstall)
+            return fail(error, "pending journal contains a different administrator recovery decision");
         if (acknowledgment) *acknowledgment = saved;
         const bool retired = retire_display_driver_store(file, error);
         if (retired && error) error->clear();
@@ -605,8 +850,9 @@ bool acknowledge_unchanged_unknown_display_driver_store(const std::wstring& path
     }
     if (journal.action != DisplayDriverAction::Install || journal.execution != 1 || journal.outcome != 0)
         return fail(error, "only an unknown install transaction can be acknowledged as unchanged");
-    if (format != kMagic)
+    if (format != kMagic && format != kMagicV3)
         return fail(error, "administrator acknowledgment requires a CDP3 journal; legacy evidence remains pending");
+    if (!validate_lifecycle_binding(frame, error)) return false;
 
     VirtualDisplayProbe before;
     if (!unpack_display_inventory(journal.before, before) || before.adapter_present || before.service_registered)
@@ -618,9 +864,100 @@ bool acknowledge_unchanged_unknown_display_driver_store(const std::wstring& path
         return fail(error, "current devices do not match a stable pre-install inventory; transaction remains pending");
 
     DisplayDriverRecoveryAcknowledgment decision;
-    if (!make_acknowledgment(decision, error) ||
+    if (!make_acknowledgment(decision, error)) return false;
+    decision.kind = kAckUnchangedInstall;
+    if (
         !append_display_driver_store_acknowledgment(file, second, decision, error) ||
         !commit_display_driver_store_install(file, error) || !retire_display_driver_store(file, error)) return false;
+    if (acknowledgment) *acknowledgment = std::move(decision);
+    if (error) error->clear();
+    return true;
+}
+
+bool acknowledge_unknown_uninstall_driver_store(const std::wstring& path,
+    std::string* error, const std::function<VirtualDisplayProbe()>& read,
+    DisplayDriverRecoveryAcknowledgment* acknowledgment) {
+    using namespace driver_store_detail;
+    if (path != display_driver_pending_path())
+        return fail(error, "driver recovery path is fixed to the protected machine-state location");
+    const auto directory = std::filesystem::path(path).parent_path().wstring();
+    if (!machine_state_directory_trusted(directory, error)) return false;
+    DriverStoreGate gate;
+    if (!gate.acquire(directory, error)) return false;
+    if (!display_driver_compensation_disk_idle(error)) return false;
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE | READ_CONTROL,
+        FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return fail(error, "driver journal is absent, inaccessible or still held by its helper");
+    struct Close { HANDLE file; ~Close() { CloseHandle(file); } } close{file};
+
+    Frame frame{};
+    uint64_t count = 0;
+    UINT format = 0;
+    if (!driver_store_detail::read(file, frame, count, error, false, &format)) return false;
+    if (!validate_lifecycle_binding(frame, error)) return false;
+    const auto action = frame.journal.action;
+    DisplayDriverRecoveryAcknowledgment saved;
+    bool has_saved = false;
+    if (!unpack_acknowledgment(frame.acknowledgment, frame.journal, saved, &has_saved))
+        return fail(error, "driver recovery acknowledgment is invalid");
+    if (has_saved) {
+        if (saved.kind != kAckUnknownUninstall)
+            return fail(error, "pending journal contains a different administrator recovery decision");
+        if (acknowledgment) *acknowledgment = saved;
+        const bool retired = retire_display_driver_store(file, error);
+        if (retired && error) error->clear();
+        return retired;
+    }
+    if (format != kMagic)
+        return fail(error, "unknown uninstall acknowledgment requires a CDP3 journal; legacy evidence remains pending");
+    if (count >= 4 || (action != DisplayDriverAction::Stop && action != DisplayDriverAction::Remove) ||
+        (frame.journal.execution != 1 && frame.journal.execution != 3) || frame.journal.outcome != 0)
+        return fail(error, "only an unknown stop/remove execution can receive an uninstall acknowledgment");
+
+    DisplayDriverInstallMetadata install;
+    bool has_install = false;
+    if (!unpack_install(frame.install, install, &has_install) || has_install)
+        return fail(error, "unknown uninstall journal contains unexpected install ownership metadata");
+    VirtualDisplayProbe command_baseline;
+    if (!unpack_display_inventory(frame.journal.before, command_baseline))
+        return fail(error, "unknown uninstall journal has an invalid captured command inventory");
+
+    const auto lifecycle_path = display_driver_lifecycle_pending_path();
+    HANDLE lifecycle_probe = CreateFileW(lifecycle_path.c_str(), GENERIC_READ | READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (lifecycle_probe == INVALID_HANDLE_VALUE)
+        return fail(error, "a matching uninstall lifecycle journal is required for this decision");
+    DisplayDriverLifecycleState lifecycle_state;
+    const bool lifecycle_loaded = load_display_driver_lifecycle_store(lifecycle_probe, lifecycle_state, error);
+    CloseHandle(lifecycle_probe);
+    if (!lifecycle_loaded) return false;
+    HANDLE lifecycle = open_display_driver_lifecycle_store(lifecycle_path,
+        lifecycle_state.operation_id, error);
+    if (lifecycle == INVALID_HANDLE_VALUE) return false;
+    struct LifecycleClose { HANDLE file; ~LifecycleClose() { CloseHandle(file); } } lifecycle_close{lifecycle};
+    if (!load_display_driver_lifecycle_store(lifecycle, lifecycle_state, error) ||
+        !validate_display_driver_lifecycle_capability(lifecycle, lifecycle_state.operation_id, action, error))
+        return false;
+    if (action == DisplayDriverAction::Stop) {
+        if (!same_virtual_display_inventory(command_baseline, lifecycle_state.baseline))
+            return fail(error, "unknown stop command does not match the lifecycle's original baseline");
+    } else if (!same_virtual_display_inventory(command_baseline, lifecycle_state.observed)) {
+        return fail(error, "unknown remove command does not match the lifecycle's confirmed stopped inventory");
+    }
+
+    const auto observe = [&] { return read ? read() : probe_virtual_display(); };
+    const auto first = observe();
+    const auto second = observe();
+    if (!same_virtual_display_inventory(first, second))
+        return fail(error, "uninstall acknowledgment scans were incomplete or disagreed; command remains pending");
+    DisplayDriverRecoveryAcknowledgment decision;
+    if (!make_acknowledgment(decision, error)) return false;
+    decision.kind = kAckUnknownUninstall;
+    if (!append_unknown_uninstall_acknowledgment(file, second, decision, error) ||
+        !retire_display_driver_store(file, error)) return false;
     if (acknowledgment) *acknowledgment = std::move(decision);
     if (error) error->clear();
     return true;

@@ -337,9 +337,20 @@ add_library(chast.host STATIC
     src/win/annotation_paint.cc
     src/win/display_privacy.cc
     src/win/persistent_display_mode.cc
+    src/win/display_recovery_identity.cc
     src/win/display_installer.cc
     src/win/display_driver_effect.cc
     src/win/display_driver_store.cc
+    src/win/display_driver_lifecycle_store.cc
+    src/win/display_driver_compensation_session.cc
+    src/win/display_driver_recovery_reservation.cc
+    src/win/display_driver_compensation_guard.cc
+    src/win/display_driver_adapter_restore.cc
+    src/win/display_driver_layout_restore.cc
+    src/win/display_driver_compensation_execute.cc
+    src/win/display_driver_compensation_run.cc
+    src/win/display_uninstall_topology.cc
+    src/win/display_recovery_semantics.cc
     src/win/display_growth.cc
     src/win/virtual_display_probe.cc
     src/win/privacy.cc
@@ -352,7 +363,8 @@ add_library(chast.host STATIC
 target_include_directories(chast.host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_include_directories(chast.host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_include_directories(chast.host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
-target_link_libraries(chast.host PUBLIC "${FFMPEG_ROOT}/lib/avformat.lib" secur32)
+# The Windows SDK OneCore import library supplies CompareObjectHandles for custody identity checks.
+target_link_libraries(chast.host PUBLIC "${FFMPEG_ROOT}/lib/avformat.lib" secur32 OneCore)
 # Media Foundation supplies camera enumeration and capture; mf holds the
 # device-source helpers and mfuuid the format GUIDs. SetupAPI and CfgMgr
 # identify virtual display adapters and their monitor children.
@@ -1026,6 +1038,12 @@ if(CHAST_BUILD_TESTS)
     set_tests_properties(persistent_display_mode PROPERTIES TIMEOUT 120)
     add_test(NAME display_installer COMMAND chast-display-installer-test)
     set_tests_properties(display_installer PROPERTIES TIMEOUT 120)
+    add_test(NAME display_desktop_compensation COMMAND chast-display-installer-test --desktop-compensation-tests)
+    set_tests_properties(display_desktop_compensation PROPERTIES TIMEOUT 120 RESOURCE_LOCK display_change_lease)
+    add_test(NAME display_compensation_finalization COMMAND chast-display-installer-test --compensation-finalization-tests)
+    set_tests_properties(display_compensation_finalization PROPERTIES TIMEOUT 60 RESOURCE_LOCK display_change_lease)
+    add_test(NAME display_compensation_run COMMAND chast-display-installer-test --compensation-run-tests)
+    set_tests_properties(display_compensation_run PROPERTIES TIMEOUT 90 RESOURCE_LOCK display_change_lease)
     add_test(NAME virtual_display_probe COMMAND chast-virtual-display-probe-test)
     set_tests_properties(virtual_display_probe PROPERTIES TIMEOUT 15)
     add_test(NAME display_subscriptions COMMAND chast-display-subscription-test)
@@ -1368,6 +1386,9 @@ if(CHAST_BUILD_TESTS)
         display_mode_guard
         persistent_display_mode
         display_installer
+        display_desktop_compensation
+        display_compensation_finalization
+        display_compensation_run
         virtual_display_probe
         display_subscriptions
         display_video
@@ -1417,9 +1438,9 @@ if(CHAST_BUILD_TESTS)
     )
     list(LENGTH CHAST_REVIEWED_NONDESTRUCTIVE_TESTS
          CHAST_REVIEWED_NONDESTRUCTIVE_TEST_COUNT)
-    if(NOT CHAST_REVIEWED_NONDESTRUCTIVE_TEST_COUNT EQUAL 89)
+    if(NOT CHAST_REVIEWED_NONDESTRUCTIVE_TEST_COUNT EQUAL 92)
         message(FATAL_ERROR
-            "The reviewed non-destructive CTest allowlist must contain 89 tests")
+            "The reviewed non-destructive CTest allowlist must contain 92 tests")
     endif()
     foreach(test_name IN LISTS CHAST_REVIEWED_NONDESTRUCTIVE_TESTS)
         if(NOT test_name IN_LIST CHAST_TESTS)

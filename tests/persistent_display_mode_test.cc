@@ -3,9 +3,11 @@
 #include <cstdio>
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include "display_recovery_identity_fixture.h"
 
 namespace {
 int failures = 0;
@@ -23,6 +25,7 @@ struct State {
     DEVMODEW current{}, saved{};
     volatile LONG ready = 0, guard_pid = 0, guardian_launches = 0, writes = 0, current_writes = 0, saved_writes = 0, recoveries = 0;
     volatile LONG deny_restore = 0, deny_saved = 0, deny_saved_query = 0, replaced = 0, fault = 0, hook = 0, owner_reads_failed = 0;
+    volatile LONG saved_query_calls = 0, unstable_saved_observation = 0;
 };
 State* state = nullptr;
 HANDLE mutex = nullptr;
@@ -105,6 +108,11 @@ public:
             else if (index == ENUM_REGISTRY_SETTINGS) value = state->saved;
             else if (index == 0) { value = mode(2560, 1440); if (state->fault == 13) value.dmBitsPerPel = 16; }
             else return false;
+            if (index == ENUM_REGISTRY_SETTINGS && state->unstable_saved_observation &&
+                InterlockedIncrement(&state->saved_query_calls) >= 2)
+                value.dmPelsWidth += 80;
+            if (state->fault == 14 && (index == ENUM_CURRENT_SETTINGS || index == ENUM_REGISTRY_SETTINGS))
+                value.dmFields |= DM_PANNINGWIDTH;
         }
         if (index == ENUM_REGISTRY_SETTINGS && state->saved_writes) checkpoint(5);
         return true;
@@ -180,6 +188,104 @@ bool journal_ends_in_terminal(const std::wstring& path) {
     bool partial = false;
     return chast::load_display_topology_records(file.value, records, &partial, nullptr) &&
         !records.empty() && records.back().kind == chast::DisplayTopologyRecordKind::Terminal;
+}
+void verify_semantic_decoder(const std::wstring& path, const std::wstring& scenario_name) {
+    std::string error;
+    Handle file;
+    file.value = chast::open_display_topology_store(path, &error);
+    require(file.value != INVALID_HANDLE_VALUE, "open isolated CPM1 journal for read-only semantic decoding");
+    std::vector<chast::DisplayTopologyRecord> records;
+    bool partial = false;
+    require(chast::load_display_topology_records(file.value, records, &partial, &error) && !partial &&
+            !records.empty() && records.back().kind == chast::DisplayTopologyRecordKind::PersistentMode,
+        "read the complete active DPM1 payload without changing the journal");
+    const auto payload = records.back().payload;
+    chast::PersistentDisplayModeSemantics semantics;
+    require(chast::decode_persistent_display_mode_semantics(payload, semantics, &error),
+        "decode CPM1 into a normalized, read-only semantic snapshot");
+    const uint32_t expected_intents = scenario_name == L"all-dead-saved" ||
+        scenario_name == L"all-dead-retained" ? 3u : 1u;
+    require(semantics.device == L"memory-display" && semantics.monitor == L"VIRTUAL#persistent-test" &&
+            semantics.adapter.HighPart == 0 && semantics.adapter.LowPart == 1,
+        "normalize the device, monitor and adapter identity");
+    require(semantics.original[0].width == 1920 && semantics.original[0].height == 1080 &&
+            semantics.original[1].width == 1600 && semantics.original[1].height == 900 &&
+            semantics.original[1].position_x == -1600 &&
+            semantics.wanted[0].width == 2560 && semantics.wanted[0].height == 1440 &&
+            semantics.wanted[1].width == 2560 && semantics.wanted[1].height == 1440 &&
+            semantics.wanted[1].position_x == -1600,
+        "normalize runtime and saved original/wanted values including saved layout fields");
+    require(semantics.write_intent_mask == expected_intents && semantics.skipped_mask == 0 &&
+            semantics.restored_mask == 0 && semantics.outcome == 0 &&
+            semantics.retained == (scenario_name == L"all-dead-retained"),
+        "normalize CPM1 intent and recovery progress without inventing completion");
+    chast::PersistentModeObservedPlanes observed;
+    observed.planes[0].width = 1;
+    const LONG writes_before_observation = state->writes;
+    require(chast::observe_persistent_display_mode_planes(semantics, observed, &error,
+                std::make_shared<Backend>()) &&
+            observed.planes[0].width == state->current.dmPelsWidth &&
+            observed.planes[0].height == state->current.dmPelsHeight &&
+            observed.planes[1].width == state->saved.dmPelsWidth &&
+            observed.planes[1].height == state->saved.dmPelsHeight &&
+            state->writes == writes_before_observation,
+        "observe runtime and saved registry planes independently with stable identity and no display writes");
+    state->replaced = 1;
+    observed.planes[0].width = 1;
+    const bool rejected_replaced_identity = !chast::observe_persistent_display_mode_planes(
+        semantics, observed, &error, std::make_shared<Backend>());
+    state->replaced = 0;
+    require(rejected_replaced_identity && observed.planes[0].width == 0 && observed.planes[1].width == 0 &&
+            state->writes == writes_before_observation,
+        "a changed monitor identity rejects the observation and clears both planes");
+    state->deny_saved_query = 1;
+    observed.planes[0].width = 1;
+    const bool rejected_incomplete_sample = !chast::observe_persistent_display_mode_planes(
+        semantics, observed, &error, std::make_shared<Backend>());
+    state->deny_saved_query = 0;
+    require(rejected_incomplete_sample && observed.planes[0].width == 0 && observed.planes[1].width == 0 &&
+            state->writes == writes_before_observation,
+        "a saved-plane read failure publishes neither a partial runtime value nor a write");
+    state->saved_query_calls = 0;
+    state->unstable_saved_observation = 1;
+    observed.planes[0].width = 1;
+    const bool rejected_unstable_sample = !chast::observe_persistent_display_mode_planes(
+        semantics, observed, &error, std::make_shared<Backend>());
+    state->unstable_saved_observation = 0;
+    require(rejected_unstable_sample && observed.planes[0].width == 0 && observed.planes[1].width == 0 &&
+            state->writes == writes_before_observation,
+        "a saved mode that changes between complete samples invalidates both plane observations");
+    state->fault = 14;
+    observed.planes[0].width = 1;
+    const bool rejected_unknown_fields = !chast::observe_persistent_display_mode_planes(
+        semantics, observed, &error, std::make_shared<Backend>());
+    state->fault = 0;
+    require(rejected_unknown_fields && observed.planes[0].width == 0 && observed.planes[1].width == 0 &&
+            state->writes == writes_before_observation,
+        "unsupported DEVMODE field bits cannot be silently dropped by the read-only projection");
+    std::vector<chast::DisplayTopologyRecord> after_decode;
+    require(chast::load_display_topology_records(file.value, after_decode, &partial, &error) && !partial &&
+            !after_decode.empty() && after_decode.back().payload == payload,
+        "semantic decoding leaves the on-disk journal bytes unchanged");
+
+    auto truncated = payload;
+    truncated.pop_back();
+    semantics.device = L"must-be-cleared";
+    require(!chast::decode_persistent_display_mode_semantics(truncated, semantics, &error) &&
+            semantics.device.empty() && !error.empty(),
+        "truncated DPM1 payload is rejected and does not publish partial semantics");
+    auto wrong_magic = payload;
+    wrong_magic[0] ^= 0x80;
+    require(!chast::decode_persistent_display_mode_semantics(wrong_magic, semantics, &error) &&
+            semantics.device.empty(), "unknown DPM1 magic is rejected fail-closed");
+    chast::PersistentModeDiskRecord malformed{};
+    require(payload.size() == sizeof(malformed), "test payload matches the current DPM1 record size");
+    std::memcpy(&malformed, payload.data(), sizeof(malformed));
+    malformed.outcome = 99;
+    std::vector<uint8_t> invalid_outcome(sizeof(malformed));
+    std::memcpy(invalid_outcome.data(), &malformed, sizeof(malformed));
+    require(!chast::decode_persistent_display_mode_semantics(invalid_outcome, semantics, &error) &&
+            semantics.device.empty(), "out-of-range CPM1 result is rejected rather than normalized");
 }
 int owner(const std::wstring& name, const std::wstring& scenario) {
     Memory memory(name, false); owner_process = true;
@@ -266,6 +372,7 @@ void scenario(const std::wstring& name, unsigned index) {
                     !chast::DisplayChangeLease::mode(L"other-output", nullptr),
                 "durable CPM1 state blocks new topology and mode operations after both processes exit");
             const auto path = chast::display_persistent_mode_store_path();
+            verify_semantic_decoder(path, name);
             uint8_t original = 0;
             LARGE_INTEGER tail{};
             bool damaged = false;
@@ -300,6 +407,23 @@ void scenario(const std::wstring& name, unsigned index) {
                         FlushFileBuffers(raw.value), "restore the isolated CPM1 corruption probe");
                 CloseHandle(raw.value); raw.value = nullptr;
             }
+            const LONG writes_before_coordination = state->writes;
+            require(chast::recover_persistent_display_mode_state_at(path, &error, std::make_shared<Backend>(), true) ==
+                chast::PersistentModeRecoveryResult::Failed && state->writes == writes_before_coordination &&
+                GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES,
+                "metadata-only coordination never promotes a valid unresolved or retained mode snapshot to a terminal decision");
+            ++recovery_identity_fixture::context.boot_id;
+            const auto wrong_boot = chast::recover_persistent_display_mode_state_at(path, &error, std::make_shared<Backend>());
+            --recovery_identity_fixture::context.boot_id;
+            require(wrong_boot == chast::PersistentModeRecoveryResult::Failed && state->writes == writes_before_coordination &&
+                GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES,
+                "a later boot cannot apply or retire an unresolved identified mode transaction");
+            ++recovery_identity_fixture::context.authentication_id;
+            const auto wrong_login = chast::recover_persistent_display_mode_state_at(path, &error, std::make_shared<Backend>());
+            --recovery_identity_fixture::context.authentication_id;
+            require(wrong_login == chast::PersistentModeRecoveryResult::Failed && state->writes == writes_before_coordination &&
+                GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES,
+                "a different login cannot promote even a retained snapshot without a terminal record");
             const auto result = chast::recover_persistent_display_mode_state_at(path, &error,
                 std::make_shared<Backend>());
             const auto expected = name == L"all-dead-retained"

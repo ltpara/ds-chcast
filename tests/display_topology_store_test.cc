@@ -4,6 +4,9 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+#include "chast/display_privacy.h"
+#include "win/persistent_display_mode.h"
+#include "display_recovery_identity_fixture.h"
 
 namespace {
 int failures = 0;
@@ -32,6 +35,9 @@ void cleanup(const std::wstring& path) {
     RemoveDirectoryW(path.c_str());
 }
 }
+
+#include "display_recovery_identity_tests.h"
+#include "display_recovery_reference_tests.h"
 
 int wmain() {
     const auto directory = temp_directory();
@@ -124,6 +130,8 @@ int wmain() {
     check(GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES &&
         GetFileAttributesW((path + L".last").c_str()) != INVALID_FILE_ATTRIBUTES,
         "atomically retain the terminal record outside the pending path");
+    recovery_identity_tests(directory);
+    recovery_reference_tests(directory);
     cleanup(directory);
     std::printf("topology store checks: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

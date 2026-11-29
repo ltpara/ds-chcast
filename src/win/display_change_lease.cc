@@ -34,8 +34,10 @@ bool absent(const wchar_t* name, const char* conflict, std::string* error) {
     return fail(error, "cannot verify display change ownership");
 }
 enum class InstallerState { Idle, Busy, Unknown };
-InstallerState installer_state() {
-    if (!display_driver_disk_idle()) return InstallerState::Busy;
+InstallerState installer_state(bool lifecycle_owner = false, bool compensation_owner = false) {
+    if (!(compensation_owner ? display_driver_command_disk_idle() && display_driver_finalization_disk_idle() : lifecycle_owner ?
+        display_driver_command_disk_idle() && display_driver_compensation_disk_idle() : display_driver_disk_idle()))
+        return InstallerState::Busy;
     HANDLE pending = OpenEventW(SYNCHRONIZE, FALSE, display_driver_pending_name);
     if (pending) { CloseHandle(pending); return InstallerState::Busy; }
     if (GetLastError() != ERROR_FILE_NOT_FOUND) return InstallerState::Unknown;
@@ -135,11 +137,75 @@ std::unique_ptr<DisplayChangeLease> DisplayChangeLease::topology_for_recovery(st
     lease->topology_ = true;
     return lease;
 }
+std::unique_ptr<DisplayChangeLease> DisplayChangeLease::topology_for_driver_compensation(std::string* error) {
+    Gate gate;
+    if (!gate.lock(error)) return {};
+    std::string pending_error;
+    if (display_recovery_store_pending(&pending_error) || !pending_error.empty()) {
+        fail(error, "another topology or persistent-mode recovery prevents compensation"); return {};
+    }
+    const auto installer = installer_state(false, true);
+    if (installer != InstallerState::Idle) {
+        fail(error, "installer descendants or driver effects prevent compensation ownership"); return {};
+    }
+    if (!absent(mode_group_name, "temporary display modes are active or recovering", error)) return {};
+    auto lease = std::unique_ptr<DisplayChangeLease>(new DisplayChangeLease);
+    const HANDLE topology = CreateMutexW(nullptr, FALSE, topology_name);
+    const auto last_error = GetLastError();
+    if (topology) lease->handles_.push_back(topology);
+    if (!topology || last_error == ERROR_ALREADY_EXISTS) {
+        fail(error, "another display topology owner prevents compensation"); return {};
+    }
+    lease->topology_ = true;
+    return lease;
+}
+std::unique_ptr<DisplayChangeLease> DisplayChangeLease::topology_for_driver_recovery_coordination(std::string* error) {
+    Gate gate;
+    if (!gate.lock(error)) return {};
+    // The reservation caller owns the exact durable source and desktop
+    // journals. Recheck all unrelated machine work while serialized with new
+    // display owners; never treat a command/finalization marker as one of the
+    // selected dependencies.
+    const auto installer = installer_state(false, true);
+    if (installer != InstallerState::Idle) {
+        fail(error, "installer descendants, driver commands or finalization prevent recovery coordination");
+        return {};
+    }
+    if (!absent(mode_group_name, "temporary display modes are active or recovering", error)) return {};
+    auto lease = std::unique_ptr<DisplayChangeLease>(new DisplayChangeLease);
+    const HANDLE topology = CreateMutexW(nullptr, FALSE, topology_name);
+    const auto last_error = GetLastError();
+    if (topology) lease->handles_.push_back(topology);
+    if (!topology || last_error == ERROR_ALREADY_EXISTS) {
+        fail(error, "another display topology owner prevents recovery coordination"); return {};
+    }
+    lease->topology_ = true;
+    return lease;
+}
 std::unique_ptr<DisplayChangeLease> DisplayChangeLease::share_topology(std::string* error) const {
     if (!topology_ || handles_.size() != 1) {
         fail(error, "a display mode lease cannot authorize a topology transaction"); return {};
     }
     if (!display_installer_idle(error)) return {};
+    HANDLE copy = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), handles_[0], GetCurrentProcess(), &copy, SYNCHRONIZE, FALSE, 0)) {
+        fail(error, "cannot retain the display topology capability"); return {};
+    }
+    auto lease = std::unique_ptr<DisplayChangeLease>(new DisplayChangeLease);
+    lease->topology_ = true; lease->handles_.push_back(copy);
+    if (growth_journal_ && !lease->retain_growth_journal(growth_journal_, error)) return {};
+    if (topology_store_ && !lease->retain_topology_store(topology_store_, error)) return {};
+    return lease;
+}
+std::unique_ptr<DisplayChangeLease> DisplayChangeLease::share_topology_for_driver_lifecycle(
+    std::string* error) const {
+    if (!topology_ || handles_.size() != 1) {
+        if (error) *error = "an explicit topology capability is required to share the uninstall reservation";
+        return {};
+    }
+    const auto installer = installer_state(true);
+    if (installer == InstallerState::Unknown) { fail(error, "cannot inspect display installer descendants"); return {}; }
+    if (installer == InstallerState::Busy) { fail(error, "display installer processes or driver effects are still pending"); return {}; }
     HANDLE copy = nullptr;
     if (!DuplicateHandle(GetCurrentProcess(), handles_[0], GetCurrentProcess(), &copy, SYNCHRONIZE, FALSE, 0)) {
         fail(error, "cannot retain the display topology capability"); return {};

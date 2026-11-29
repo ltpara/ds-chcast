@@ -2,7 +2,9 @@
 #include "chast/display_privacy.h"
 #include "win/display_change_lease.h"
 #include "win/display_growth.h"
+#include "win/display_privacy_recovery_semantics.h"
 #include "win/display_topology_store.h"
+#include "win/display_recovery_identity.h"
 
 #include <algorithm>
 #include <array>
@@ -330,6 +332,12 @@ using TopologyRestore = DisplayTopologyRestore;
 TopologyRestore restore_owned(RecoveryData& data, std::string* error, DisplayGrowthJournal* growth = nullptr,
                               HANDLE store = INVALID_HANDLE_VALUE) {
     if (!display_installer_idle(error)) return TopologyRestore::Failed;
+    if (store != INVALID_HANDLE_VALUE) {
+        std::vector<DisplayTopologyRecord> records;
+        bool partial = false;
+        if (!load_display_topology_records(store, records, &partial, error) ||
+            !validate_display_recovery_context(records, DisplayRecoveryKind::Topology, error)) return TopologyRestore::Failed;
+    }
     if (growth && (!display_growth_ready(*growth, error) || !persist_growth(*growth, store, error)))
         return TopologyRestore::Failed;
     KnownTopology original, current;
@@ -550,7 +558,7 @@ public:
         if (!growth_) return fail(error, "cannot allocate the display growth journal");
         *growth_ = DisplayGrowthJournal{};
         const auto durable_path = store_path.empty() ? recovery_store_path() : store_path;
-        store_.reset(create_display_topology_store(durable_path, error));
+        store_.reset(create_identified_display_recovery_store(durable_path, DisplayRecoveryKind::Topology, error));
         if (store_.value == INVALID_HANDLE_VALUE) return false;
         if (!append_display_topology_record(store_.value, DisplayTopologyRecordKind::Recovery,
                                             recovery_, sizeof(*recovery_), error) ||
@@ -1010,6 +1018,59 @@ bool parse_handle(const wchar_t* text, HANDLE* handle) {
 }
 }  // namespace
 
+bool decode_display_privacy_recovery_semantics(const std::vector<uint8_t>& payload,
+    DisplayPrivacyRecoverySemantics& semantics, std::string* error) {
+    semantics = {};
+    if (error) error->clear();
+    if (payload.size() != sizeof(RecoveryData))
+        return fail(error, "CVD6 recovery payload has an unsupported size");
+    RecoveryData data{};
+    std::memcpy(&data, payload.data(), sizeof(data));
+    if (data.magic != 0x43564436)
+        return fail(error, "only complete CVD6 evidence can be semantically coordinated");
+    const auto* selected = version(data);
+    if (!selected || selected->has_pending > 1 || selected->changed > 1 || selected->allow_changes > 1 ||
+        !valid_recorded_output_delta(data, selected->output_delta))
+        return fail(error, "CVD6 selected recovery version is invalid");
+    const LONG outcome = InterlockedCompareExchange(&data.outcome, 0, 0);
+    const LONG retained = InterlockedCompareExchange(&data.retained, 0, 0);
+    if (outcome < 0 || outcome > 4 || retained < 0 || retained > 1 || (retained && !data.attachment))
+        return fail(error, "CVD6 recovery outcome or attachment disposition is invalid");
+
+    const auto decode_topology = [](const PackedTopology& packed,
+        DisplayPrivacyTopologySemantics& output) {
+        KnownTopology known;
+        if (!unpack(packed, known) || known.monitors.size() != known.layout.paths.size()) return false;
+        for (size_t i = 0; i < known.monitors.size(); ++i) {
+            if (!known.layout.paths[i].targetInfo.targetAvailable) return false;
+            for (size_t j = 0; j < i; ++j)
+                if (_wcsicmp(known.monitors[i].c_str(), known.monitors[j].c_str()) == 0) return false;
+        }
+        output.layout = std::move(known.layout);
+        output.monitor_interfaces = std::move(known.monitors);
+        return true;
+    };
+    DisplayPrivacyRecoverySemantics candidate;
+    if (!decode_topology(data.original, candidate.original) ||
+        (!data.attachment && candidate.original.layout.paths.empty()) ||
+        !decode_topology(selected->expected, candidate.selected.expected) ||
+        (!data.attachment && candidate.selected.expected.layout.paths.empty()))
+        return fail(error, "CVD6 original or expected topology is incomplete or ambiguous");
+    if (selected->has_pending && !decode_topology(selected->pending, candidate.selected.pending))
+        return fail(error, "CVD6 pending topology is incomplete or ambiguous");
+    candidate.format_version = 6;
+    candidate.attachment = data.attachment != 0;
+    candidate.selected.has_pending = selected->has_pending != 0;
+    candidate.selected.output_delta = change_delta(selected->output_delta);
+    candidate.selected.changed = selected->changed != 0;
+    candidate.selected.allow_changes = selected->allow_changes != 0;
+    candidate.selected_version = static_cast<uint32_t>(InterlockedCompareExchange(&data.selected, 0, 0));
+    candidate.outcome = outcome;
+    candidate.retained = retained != 0;
+    semantics = std::move(candidate);
+    return true;
+}
+
 std::unique_ptr<DisplayPrivacyBackend> make_display_privacy_backend(
     const std::string& resolution, const std::wstring& package_dir) {
     return std::make_unique<WindowsDisplayPrivacy>(resolution, package_dir);
@@ -1168,7 +1229,8 @@ int run_display_recovery_guard(int argc, wchar_t** argv) {
     if (!valid_display_growth_journal(*growth)) return 3;
     std::vector<DisplayTopologyRecord> records;
     bool partial = false;
-    if (!load_display_topology_records(handles[6].value, records, &partial, nullptr) || partial) return 3;
+    if (!load_display_topology_records(handles[6].value, records, &partial, nullptr) || partial ||
+        !validate_display_recovery_context(records, DisplayRecoveryKind::Topology, nullptr)) return 3;
     const auto find_last = [&](DisplayTopologyRecordKind kind) -> const DisplayTopologyRecord* {
         for (auto it = records.rbegin(); it != records.rend(); ++it) if (it->kind == kind) return &*it;
         return nullptr;
@@ -1218,8 +1280,12 @@ DisplayTopologyRestore recover_display_topology_state(std::string* error) {
     return recover_display_topology_state_at(display_topology_store_path(), error);
 }
 
+DisplayTopologyRestore finish_completed_display_topology_recovery(std::string* error) {
+    return recover_display_topology_state_at(display_topology_store_path(), error, true);
+}
+
 DisplayTopologyRestore recover_display_topology_state_at(const std::wstring& path,
-                                                          std::string* error) {
+                                                          std::string* error, bool terminal_only) {
     if (error) error->clear();
     if (path.empty()) { fail(error, "topology journal location is unavailable"); return TopologyRestore::Failed; }
     const DWORD attributes = GetFileAttributesW(path.c_str());
@@ -1236,6 +1302,14 @@ DisplayTopologyRestore recover_display_topology_state_at(const std::wstring& pat
     bool partial = false;
     if (!load_display_topology_records(store.value, records, &partial, error) || records.empty())
         return TopologyRestore::Failed;
+    DisplayRecoveryIdentity identity;
+    bool identified = false;
+    if (!read_display_recovery_identity(records, DisplayRecoveryKind::Topology, identity, identified, error))
+        return TopologyRestore::Failed;
+    if (terminal_only && (partial || records.back().kind != DisplayTopologyRecordKind::Terminal)) {
+        fail(error, "topology recovery still requires its own evidence or action; only complete terminal metadata can be coordinated");
+        return TopologyRestore::Failed;
+    }
     const auto find_last = [&](DisplayTopologyRecordKind kind) -> const DisplayTopologyRecord* {
         for (auto it = records.rbegin(); it != records.rend(); ++it) if (it->kind == kind) return &*it;
         return nullptr;
@@ -1260,6 +1334,10 @@ DisplayTopologyRestore recover_display_topology_state_at(const std::wstring& pat
         }
         return terminal_value == 1 ? TopologyRestore::Restored : TopologyRestore::Unchanged;
     }
+    if (terminal_only) {
+        fail(error, "topology terminal result is incomplete or unsupported; preserve pending evidence");
+        return TopologyRestore::Failed;
+    }
     if (!recovery || recovery->payload.size() != sizeof(RecoveryData) || !growth_record ||
         growth_record->payload.size() != sizeof(DisplayGrowthJournal)) {
         fail(error, "topology or growth journal is missing or has an unsupported format");
@@ -1274,6 +1352,7 @@ DisplayTopologyRestore recover_display_topology_state_at(const std::wstring& pat
         return TopologyRestore::Failed;
     }
     std::string lease_error;
+    if (!validate_display_recovery_context(records, DisplayRecoveryKind::Topology, error)) return TopologyRestore::Failed;
     auto lease = DisplayChangeLease::topology_for_recovery(&lease_error);
     if (!lease) { if (error) *error = lease_error; return TopologyRestore::Failed; }
     const auto result = restore_owned(data, error, &growth, store.value);

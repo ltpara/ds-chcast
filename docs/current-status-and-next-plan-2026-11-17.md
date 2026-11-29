@@ -1,4 +1,18 @@
+2026-11-30 当前收尾状态（本段优先于下文历史阶段记录）：分支 `codex/complete-workspace-2026-11-20`，实现期间基线 HEAD `7398695`（后续代码与文档提交由 Git 历史追踪）。联合恢复 reservation 与 CDB/CRI/CRR 绑定已有隔离验证；随后新增 CVD6→CUT2 完整输出映射、CPM1 双 plane 观察分类/双样本 runtime+saved mode 观察器，并将其接入明确选择的 CDB1-bound CPM1 journal：reservation 前后重验 CDB1/日志链，原子返回两 plane 分类，不选择 disposition 或授权 CCO1/helper/设备动作。Release `persistent_display_mode` 与 `display_compensation_run` **2/2 PASS，18.96 秒**；`display_installer` **1/1 PASS，83.03 秒**。以上均为隔离 backend/日志证据，不代表真实显示/注册表验收。补偿设计见[设计记录](display-uninstall-compensation-design-2026-11-29.md)，输出重建后端研究见[后端评估](display-output-recreation-backend-assessment-2026-11-30.md)。
+
+当前后续门槛：最终状态选择与各既有事务 disposition 尚待产品明确；CPM1 runtime/saved plane 已可在选中并绑定 CDB1 的联合 reservation 中只读观察，但仍需将 saved plane 独立于 CCD 目标处置；观察结果不构成最终目标或执行授权。本地 RustDesk `master`（2026-08-22 快照）Amyuni 代码及当前可见上游 USBMMIDD 路径均是数量级 plug/unplug，不能证明精确原 PnP 实例重建；RustDesk IDD 提供 ConnectorIndex，但当前控制器每次 plug-in 生成新的 ContainerId，应用层 connector→device 映射为进程内状态，尚无跨重建/进程身份稳定契约。禁止按数量或枚举顺序猜配。下一步固定 RustDesk IDD 的 commit/包，设计并贯通持久 ContainerId 与跨进程映射，再验证实际身份；之后才考虑专用可回滚环境实验。策略与后端能力确定前保持 pending，不启动 CCO1 活动恢复。真实驱动/显示/SCM/ACL、跨登录/重启/断电、双机及完整 host_parity、Flutter/Go/W5 门禁仍待；本轮未运行驱动包或操作真实设备/注册表/ProgramData。详情见[后端评估](display-output-recreation-backend-assessment-2026-11-30.md)。
+
 2026-11-29 Windows 虚拟显示缩容恢复推进：`enableidd 0` 使用独立 **CDD1** 删除日志，逐步保存完整 PnP 清单和安装器进程树结束证据；只有恰好一个 PnP 实例消失且相应 CCD 活动目标不再出现，删除才算确认。扫描不完整、执行结果未知或活动目标仍在时保留 pending；恢复重试再次核验 CCD，避免已删设备的旧确认过期。拓扑记录升级为 **CVD6**，保存有界有符号输出数量变化，继续读取旧 CVD5。缩容接入拓扑守护；由于 usbmmidd 数量接口不能重建已删除的 PnP 实例，失败恢复只恢复仍可用的布局，不宣称完整回滚。定向 CTest **3/3 PASS，79.64 秒**（display_installer、virtual_display_probe、display_topology_recovery），四个 Windows Release 目标及完整 `build/root` Release 构建通过；Flutter analyze 无问题、Flutter 测试 **1154 项通过**，Go `./...` 全通过；详见[精确删除恢复记录](display-removal-recovery-2026-11-29.md)。真实驱动/显示、stop/remove 包级部分失败回滚、跨会话与系统重启验收仍待；C02/H02 未整体完成。以下为此前阶段记录。
+
+2026-11-29 卸载命令与共同生命周期完成持久身份绑定：磁盘日志升为 **CDP4**，stop/remove 每帧存储 CDL1 operation ID 并纳入校验和；创建、追加、恢复及审计重试都校验当前生命周期 ID/阶段，durable stop/remove 不能脱离 CDL1 创建。CDP1–CDP3 普通旧格式仍按原字节格式读取/追加；旧 CDP3 未知卸载命令没有 operation ID，遇到生命周期 pending 时 fail-closed，不自动猜测迁移。Release 三目标构建成功，`display_installer`、`virtual_display` **2/2 PASS，17.17 秒**；详见[生命周期专题](display-driver-lifecycle-2026-11-28.md)。真实驱动/服务、ACL、重启、跨会话以及 stop 成功而 remove 失败的安全补偿仍待；未提交/推送。
+
+2026-11-29 未知卸载命令恢复补齐：CDP3 审计类型 2 可在命令与 CDL1 阶段/设备身份相符且两次完整扫描稳定后，记录管理员 SID、UTC 时间和决策 ID；只退役命令级未知 pending，不重放命令，生命周期另行审计。Release 定向 CTest `display_installer`、`virtual_display` **2/2 PASS，23.79 秒**，含 stop/remove 两动作和 intent/drained 两种状态及改名失败重试。详见[卸载生命周期记录](display-driver-lifecycle-2026-11-28.md)。命令日志尚未独立持久保存 CDL1 operation ID，真实驱动/服务、ACL、系统重启、跨会话及安全补偿仍待；本轮未提交/推送。
+
+2026-11-29 虚拟显示驱动卸载现以独立 **CDL1** 生命周期记录贯穿 stop/remove，共用 operation ID，并由受保护机器状态 gate 原子协调生命周期与单命令 pending 的创建/恢复；普通显示操作在生命周期未解决时 fail-closed。新增匹配生命周期能力校验和 `--acknowledge-abandoned-uninstall` 审计恢复；只有稳定完整扫描确认已完全移除才自动完成，部分状态不重放驱动命令。Release `chast-display-installer-test`、`chast-virtual-display-test` 构建成功，相关 CTest **2/2 PASS，16.15 秒**。这是隔离文件/进程及模拟设备清单验证，不代表真实驱动、服务、ProgramData ACL、重启或自动回滚验收；stop 成功后 remove 失败仍保留 pending。若单命令 pending 仍属执行结果未知，生命周期 ack 不会越过该日志；未知 stop/remove 的安全管理员裁决流程仍待设计。详见[驱动生命周期后续记录](display-driver-lifecycle-2026-11-28.md#2026-11-29-后续卸载共同事务与跨阶段恢复)。本轮未提交/推送。
+
+2026-11-29 驱动包卸载失败语义补充：生命周期现区分 stop/remove 工具失败与设备效果已确认/仍未知；stop 已确认但 remove 未确认时报告部分卸载并保留 pending，不自动盲目重试或执行未经证明安全的补偿。非零退出但效果已确认、以及最终状态复核失败也给出不同诊断。Release 定向 CTest `display_installer`、`virtual_display` **2/2 PASS，18.24 秒**；仅为替身测试，完整 stop/remove 回滚仍未实现。详见[安装卸载监督记录的后续补充](display-driver-lifecycle-2026-11-28.md#2026-11-29-后续部分卸载状态诊断)。
+
+2026-11-29 卸载两阶段崩溃恢复回归：在隔离进程中先确认 stop，再令 remove 等待超时；验证 stop 终结记录与 remove pending 并存、杀死 helper 后由新进程接手，只有移除效果完整可见才退休日志，恢复不重放命令。并补充 stop 未确认时的错误诊断。Release `display_installer`、`virtual_display` **2/2 PASS，16.95 秒**。目前仍是 stop/remove 两条命令各自的日志，没有共同 operation ID，也未消除阶段间跨会话协调窗口；完整回滚和真实驱动仍待。详见[生命周期后续记录](display-driver-lifecycle-2026-11-28.md#2026-11-29-后续部分卸载状态诊断)。
 
 # 当前完成状态与后续计划
 
@@ -478,6 +492,42 @@ SCM 安装/卸载编排新增快照、逆序回滚及 fake SCM/防火墙事务�
 ### 3.5 W5 发布候选验收
 
 完成真实 Windows 功能矩阵、双机及复杂网络、RustDesk 同条件 A/B、PostgreSQL 多实例容量和故障接管，以及完整 Flutter、Go、Windows Release、原生 CTest 和浏览器门禁。缺少的硬件、网络或生产环境继续明确标为待验收，不以本地回环或模拟回执替代。
+
+### 2026-11-30 Windows 显示卸载补偿进度快照
+
+CRI1 身份、CRR1 文件前缀引用后，新增内部 CDB1 将用户桌面恢复引用绑定到原 CDL3/CDC3 operation 与管理员 decision；基线关联回归 **9/9 PASS，220.63 秒**。本轮进一步明确冲突矩阵：活跃 topology/mode 绑定不能由同用户/同 BootId 推导因果关系或恢复顺序；新增回归确认两份活跃记录绑定后仍被 Terminal-only 门槛拒绝，六份隔离证据不变，`display_compensation_run` **1/1 PASS，8.92 秒**。并新增现有补偿准备 session 在 lease 取得、helper 交接前 owner 被终止的隔离进程回归：确认 lease/包锁释放、两份驱动日志不变，但 durable lifecycle 继续阻止普通显示变更；此前 `display_installer` **1/1 PASS，82.56 秒**。本轮又实现内部只读联合 reservation：独占保留指定 CDL3/CDC3、活动桌面 journal 与 immutable CDB1，安装 gate 后建立 topology 排他标记，重验记录身份；覆盖双/单依赖、错误身份、未选依赖、冲突、活动 installer Job 及 owner death，Release `display_compensation_run` **1/1 PASS，10.19 秒**。该 reservation 仍非活动多事务协调器：语义目标与 DAG、CCO1 持久决策/进度、worker/helper 精确句柄交接、设备效果重验及产品入口均未实现；本轮扩展后的 `display_installer` 全量进程回归 **1/1 PASS，82.62 秒**。实机驱动、显示、跨登录/重启及 W5 门禁仍未完成。详情见[补偿设计记录](display-uninstall-compensation-design-2026-11-29.md#2026-11-30-多事务依赖语义与冲突矩阵)。
+
+### 2026-11-30 CPM1/CVD6 只读语义解析进度
+
+新增 CPM1/DPM1 纯解码器、CVD6 只读语义解码器及 CPM1→CUT2→CVD6 输出身份映射器；确认 CPM1 保存的是 monitor device-interface path 而非 PnP instance，唯一映射后才返回 CUT2 PnP instance 和 CCD target。隔离 Release CTest：`persistent_display_mode` **1/1 PASS（8.79 秒）**、`display_compensation_run` **1/1 PASS（10.38 秒）**、`display_topology_recovery` **1/1 PASS（75.44 秒）**。当前只证明语义解析/身份关联与 fail-closed 分类；尚未比较模式目标与布局最终态兼容性，也未决定多事务目标选择、实现 CCO1/DAG/helper 接班或真实恢复。相关设计与限制见[补偿设计记录](display-uninstall-compensation-design-2026-11-29.md#2026-11-30-cpm1cvd6-只读语义解析与身份映射)。
+
+### 2026-11-30 CPM1 runtime mode / CCD 兼容性
+
+新增只读兼容性评估器：要求先有唯一 CUT2 输出映射，并复核候选 CVD6 path 的 monitor interface、adapter LUID、target ID；再只比较 CPM1 管理的 runtime 尺寸、色深和可精确确认的刷新率。确定不一致返回 Conflict；分数/矛盾刷新率或未知 pixel format 返回 InsufficientEvidence，不四舍五入。测试另覆盖 CUT2/CVD6 目标一致、CVD6 expected 与 CPM1 冲突及合法 source-only 目标。Release `chast-display-topology-recovery-test` 构建通过，`display_topology_recovery` **1/1 PASS（75.14 秒）**。这不决定采用卸载前 CUT2 还是旧事务目标，也未解决未被 CCD 表示的 saved registry mode；CCO1 与活动多事务恢复仍未实现。详见[补偿设计记录](display-uninstall-compensation-design-2026-11-29.md#2026-11-30-cpm1-runtime-mode-与-ccd-布局目标兼容性)。
+
+### 2026-11-30 CVD6 完整输出集合映射
+
+新增只读映射，要求 CVD6 original、expected、pending（若存在）的每个输出都通过 monitor interface + target adapter LUID + target ID 唯一对应 CUT2；同时保留双方 source 路由信息但不把 source ID 差异误判成显示器身份冲突。支持 target timing 未选择的 source-only 路径。缺输出、错配、歧义或证据无效时报告快照/输出索引并清空所有部分映射。Release `chast-display-topology-recovery-test` 构建通过，`display_topology_recovery` **1/1 PASS（74.78 秒）**。映射不选择最终目标、不排序事务，也不授权 CCO1/helper/设备动作；相关详细约束见[补偿设计记录](display-uninstall-compensation-design-2026-11-29.md#2026-11-30-完整-cvd6-输出集合映射到-cut2)。
+
+### 2026-11-30 CPM1 runtime 与 saved mode 独立观察
+
+新增纯语义分类器，按 CPM1 plane 0（runtime）或 plane 1（saved per-user registry mode）分别将独立观察值分类为匹配 original、wanted、两者或两者皆非；字段掩码不完整/不规范时拒绝证据。它不从 CCD 推断 saved mode，也不把数值匹配解释为写入成功、事务完成或执行授权。Release `chast-display-topology-recovery-test` 构建通过，`display_topology_recovery` **1/1 PASS（75.08 秒）**。真实 saved registry 观测和最终处置策略仍待；详见[补偿设计记录](display-uninstall-compensation-design-2026-11-29.md#2026-11-30-cpm1-双模式面独立观察分类)。
+
+### 2026-11-30 CPM1 runtime 候选兼容性矩阵
+
+新增只读矩阵，分别比较 CPM1 runtime original 与 CUT2 基线、CVD6 original/expected/pending；要求 CPM1 输出和 CVD6 整体输出集合均先完成 CUT2 唯一身份映射，映射失败不发布部分候选。输出在某一或全部 CVD6 快照缺席时单独标记，同时保留 CUT2 比较，不误报为兼容或冲突。矩阵仅供候选比较，不选择最终状态，也不覆盖 saved registry mode。Release `chast-display-topology-recovery-test` 构建通过，`display_topology_recovery` **1/1 PASS（75.37 秒）**；最终目标政策、saved mode 处置、CCO1/DAG/执行仍待。详见[补偿设计记录](display-uninstall-compensation-design-2026-11-29.md#2026-11-30-cut2cvd6--cpm1-runtime-只读候选矩阵)。
+
+### 2026-11-30 CPM1 runtime 证据严格性
+
+runtime 模式比较现在拒绝缺少必需字段、未知字段、越界值和不规范布局字段；单测确认布局旋转/桌面位置变化不会被误报为 CPM1 mode 冲突，因为该事务不写这些字段。Release `chast-display-topology-recovery-test` 构建通过，`display_topology_recovery` **1/1 PASS（74.99 秒）**。这是单输出 mode 关系，不替代完整布局验收；未触碰真实显示、驱动或注册表。详见[补偿设计记录](display-uninstall-compensation-design-2026-11-29.md#2026-11-30-cpm1-runtime-证据严格性复核)。
+
+### 2026-11-30 CPM1 输出映射纳入联合只读观察
+
+新增独立 CUT2-only 映射：仅选中 CPM1 时不再要求伪造/提供 CVD6 语义；唯一映射以单独的 `UniqueBaselineMatch` 分类，将卸载前输出索引、PnP instance、CCD target adapter LUID/ID 写入 `DisplayDriverRecoveryPersistentModeObservation`，避免与“也在 CVD6 出现”的 `UniqueOutputMatch` 混淆。缺失、错 adapter、重复身份或 CUT2 证据不完整均拒绝并清空整份观察。CVD6 仍由原完整映射器单独交叉核验 interface + target tuple，回归覆盖一致、错 target 和无交集分类；联合观察目前只附带 CUT2 身份映射，不把已选择的 CVD6 隐式提升为 CPM1 目标或授权。Release 三个相关目标构建成功；`persistent_display_mode` **1/1 PASS（8.74 秒）**、`display_compensation_run` **1/1 PASS（10.08 秒）**、`display_topology_recovery` **1/1 PASS（74.96 秒）**、`display_installer` **1/1 PASS（82.60 秒）**。仅隔离日志和合成拓扑；未触碰真实显示、驱动或注册表。下一步先评估是否需将“同时选中时的 CVD6 交叉映射”也纳入联合观察结果，再处理 saved-plane 目标政策；不启动 CCO1/活动恢复。详见[补偿设计记录](display-uninstall-compensation-design-2026-11-29.md#2026-11-30-cpm1-输出映射与联合观察)。
+
+### 2026-11-30 usbmmidd 精确输出重建能力复核
+
+只读重新核对已固定 SHA-256 的本地供应商包 `build/usbmmidd-reference-20261129.zip`（`629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51`）内 `idd_instructions.txt`：文档化的虚拟输出启停接口是 `enableidd 1/0` 数量增减，没有逐实例创建键、请求 ID 或可查询的持久操作回执。对包内 `deviceinstaller64.exe` 只做内存字符串静态检查，看到通用 DevCon 类 PnP install/remove/enable 功能；这不证明创建的 USBMMIDD 逻辑输出能复用原 PnP instance，隐藏/未文档化语义未验证。这里只能得出“现有受支持接口不足以证明精确重建”，不宣称未公开接口绝对不存在。未提取或执行包内程序，未安装驱动/改注册表。精确 PnP 输出恢复仍不得用数量、枚举顺序或近似模式冒充成功；继续保持 pending，直到取得供应商支持的稳定映射/回执契约或产品明确改变目标。
 
 ## 4. 执行顺序
 

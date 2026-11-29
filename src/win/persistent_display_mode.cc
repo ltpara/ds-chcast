@@ -1,5 +1,6 @@
 #include "win/persistent_display_mode.h"
 #include "win/display_topology_store.h"
+#include "win/display_recovery_identity.h"
 #include "chast/capture.h"
 #include <algorithm>
 #include <array>
@@ -99,8 +100,25 @@ bool valid(const Journal& journal) {
     return journal.magic == 0x43504d31 && terminated(s.device, std::size(s.device)) &&
         terminated(s.monitor, std::size(s.monitor)) && journal.phase >= 0 && journal.phase <= 3 &&
         journal.retained >= 0 && journal.retained <= 1 && journal.skipped >= 0 && journal.skipped <= 3 &&
+        journal.outcome >= LONG(Result::Pending) && journal.outcome <= LONG(Result::Retained) &&
         journal.restored >= 0 && journal.restored <= 3 && valid_mode(s.original[0]) && valid_mode(s.original[1]) &&
         valid_mode(s.wanted[0]) && valid_mode(s.wanted[1]);
+}
+PersistentModeSemanticValue semantic_value(const DEVMODEW& mode) {
+    PersistentModeSemanticValue value;
+    value.fields = mode.dmFields & (mode_fields | layout_fields);
+    value.width = mode.dmPelsWidth;
+    value.height = mode.dmPelsHeight;
+    value.refresh_hz = mode.dmDisplayFrequency;
+    value.bits_per_pixel = mode.dmBitsPerPel;
+    if (mode.dmFields & DM_POSITION) {
+        value.position_x = mode.dmPosition.x;
+        value.position_y = mode.dmPosition.y;
+    }
+    if (mode.dmFields & DM_DISPLAYORIENTATION) value.orientation = mode.dmDisplayOrientation;
+    if (mode.dmFields & DM_DISPLAYFLAGS) value.display_flags = mode.dmDisplayFlags;
+    if (mode.dmFields & DM_DISPLAYFIXEDOUTPUT) value.fixed_output = mode.dmDisplayFixedOutput;
+    return value;
 }
 PersistentModeDiskRecord disk_record(const Journal& journal, LONG retained_override = -1) {
     PersistentModeDiskRecord record{};
@@ -221,6 +239,7 @@ bool load_mode_journal(HANDLE store, Journal& journal, bool* partial, std::strin
     std::vector<DisplayTopologyRecord> records;
     if (!load_display_topology_records(store, records, partial, error) || records.empty())
         return fail(error, "persistent mode journal is empty or unreadable");
+    if (!validate_display_recovery_context(records, DisplayRecoveryKind::PersistentMode, error)) return false;
     if (records.back().kind != DisplayTopologyRecordKind::PersistentMode)
         return fail(error, "persistent mode journal does not end in a CPM1 state record");
     return journal_from_disk(records.back().payload.data(), records.back().payload.size(), journal, error);
@@ -231,6 +250,9 @@ bool terminalize(HANDLE store, Result result, std::string* error) {
     bool partial = false;
     if (!load_display_topology_records(store, records, &partial, error) || records.empty())
         return fail(error, "cannot verify the persistent mode terminal record");
+    DisplayRecoveryIdentity identity;
+    bool identified = false;
+    if (!read_display_recovery_identity(records, DisplayRecoveryKind::PersistentMode, identity, identified, error)) return false;
     if (records.back().kind == DisplayTopologyRecordKind::Terminal) {
         if (records.back().payload.size() != sizeof(existing_value))
             return fail(error, "persistent mode terminal result has an unsupported size");
@@ -383,6 +405,75 @@ std::wstring helper_path() {
         (std::filesystem::path(path).parent_path() / L"chast-display-guard.exe").wstring();
 }
 } // namespace
+bool decode_persistent_display_mode_semantics(const std::vector<uint8_t>& payload,
+    PersistentDisplayModeSemantics& semantics, std::string* error) {
+    semantics = {};
+    if (error) error->clear();
+    Journal journal{};
+    if (!journal_from_disk(payload.data(), payload.size(), journal, error)) return false;
+    const auto& snapshot = journal.snapshot;
+    semantics.device = snapshot.device;
+    semantics.monitor = snapshot.monitor;
+    semantics.adapter = snapshot.adapter;
+    for (size_t i = 0; i < semantics.original.size(); ++i) {
+        semantics.original[i] = semantic_value(snapshot.original[i]);
+        semantics.wanted[i] = semantic_value(snapshot.wanted[i]);
+    }
+    semantics.write_intent_mask = static_cast<uint32_t>(InterlockedCompareExchange(
+        const_cast<volatile LONG*>(&journal.phase), 0, 0));
+    semantics.skipped_mask = static_cast<uint32_t>(InterlockedCompareExchange(
+        const_cast<volatile LONG*>(&journal.skipped), 0, 0));
+    semantics.restored_mask = static_cast<uint32_t>(InterlockedCompareExchange(
+        const_cast<volatile LONG*>(&journal.restored), 0, 0));
+    semantics.outcome = InterlockedCompareExchange(const_cast<volatile LONG*>(&journal.outcome), 0, 0);
+    semantics.retained = InterlockedCompareExchange(const_cast<volatile LONG*>(&journal.retained), 0, 0) != 0;
+    return true;
+}
+bool observe_persistent_display_mode_planes(const PersistentDisplayModeSemantics& semantics,
+    PersistentModeObservedPlanes& observed, std::string* error,
+    std::shared_ptr<PersistentDisplayModeBackend> backend) {
+    observed = {};
+    if (error) error->clear();
+    if (semantics.device.empty() || semantics.device.size() >= 256 ||
+        semantics.monitor.empty() || semantics.monitor.size() >= 512 ||
+        semantics.device.find(L'\0') != std::wstring::npos ||
+        semantics.monitor.find(L'\0') != std::wstring::npos)
+        return fail(error, "persistent mode observation has an invalid display identity");
+    if (!backend) backend = std::make_shared<WindowsBackend>();
+
+    Snapshot snapshot{};
+    std::copy(semantics.device.begin(), semantics.device.end(), snapshot.device);
+    std::copy(semantics.monitor.begin(), semantics.monitor.end(), snapshot.monitor);
+    snapshot.adapter = semantics.adapter;
+    const auto check_identity = [&]() {
+        const auto result = identity(*backend, snapshot, error);
+        if (result == Identity::Same) return true;
+        if (result == Identity::Changed)
+            fail(error, "persistent mode observation detected a changed monitor or adapter identity");
+        else if (error && error->empty())
+            *error = "persistent mode observation could not read the monitor identity";
+        return false;
+    };
+    DEVMODEW samples[2][2]{};
+    for (auto& sample : samples) {
+        if (!check_identity() || !read_modes(*backend, snapshot, sample, error) || !check_identity())
+            return false;
+        for (const auto& mode : sample) {
+            if (mode.dmFields & ~(mode_fields | layout_fields))
+                return fail(error, "persistent mode observation contains unsupported mode fields");
+        }
+    }
+    for (unsigned plane = 0; plane < 2; ++plane) {
+        if (!same_mode(samples[0][plane], samples[1][plane]))
+            return fail(error, "persistent mode observation changed between complete samples");
+    }
+
+    PersistentModeObservedPlanes candidate{};
+    for (unsigned plane = 0; plane < 2; ++plane)
+        candidate.planes[plane] = semantic_value(samples[1][plane]);
+    observed = candidate;
+    return true;
+}
 bool set_persistent_display_mode(const std::wstring& device, const VirtualDisplayMode& wanted,
     const DisplayChangeLease& owner, std::string* error,
     std::shared_ptr<PersistentDisplayModeBackend> backend, const std::wstring& helper) {
@@ -432,7 +523,8 @@ bool set_persistent_display_mode(const std::wstring& device, const VirtualDispla
     if (same_mode(current[0], snapshot.wanted[0]) && same_mode(current[1], snapshot.wanted[1])) return true;
     Journal initial; initial.snapshot = snapshot;
     Handle durable_store;
-    durable_store.value = create_display_topology_store(display_persistent_mode_store_path(), error);
+    durable_store.value = create_identified_display_recovery_store(display_persistent_mode_store_path(),
+        DisplayRecoveryKind::PersistentMode, error);
     if (durable_store.value == INVALID_HANDLE_VALUE || !persist(initial, durable_store.value, error)) return false;
     const auto executable = helper.empty() ? helper_path() : helper;
     auto guard = start(initial, std::move(lease), durable_store.value, executable, error);
@@ -525,7 +617,8 @@ int run_persistent_display_mode_guard(int argc, wchar_t** argv, std::shared_ptr<
         }
         if (records.back().kind != DisplayTopologyRecordKind::PersistentMode ||
             !journal_from_disk(records.back().payload.data(), records.back().payload.size(), persisted, nullptr) ||
-            !same_snapshot(persisted.snapshot, journal->snapshot)) return 5;
+            !same_snapshot(persisted.snapshot, journal->snapshot) ||
+            !validate_display_recovery_context(records, DisplayRecoveryKind::PersistentMode, nullptr)) return 5;
         InterlockedExchange(&journal->phase, InterlockedCompareExchange(&persisted.phase, 0, 0));
         InterlockedExchange(&journal->retained, InterlockedCompareExchange(&persisted.retained, 0, 0));
         InterlockedExchange(&journal->outcome, InterlockedCompareExchange(&persisted.outcome, 0, 0));
@@ -546,8 +639,12 @@ PersistentModeRecoveryResult recover_persistent_display_mode_state(std::string* 
     return recover_persistent_display_mode_state_at(display_persistent_mode_store_path(), error);
 }
 
+PersistentModeRecoveryResult finish_completed_persistent_display_mode_recovery(std::string* error) {
+    return recover_persistent_display_mode_state_at(display_persistent_mode_store_path(), error, {}, true);
+}
+
 PersistentModeRecoveryResult recover_persistent_display_mode_state_at(const std::wstring& path,
-    std::string* error, std::shared_ptr<PersistentDisplayModeBackend> backend) {
+    std::string* error, std::shared_ptr<PersistentDisplayModeBackend> backend, bool terminal_only) {
     if (error) error->clear();
     if (path.empty()) {
         fail(error, "persistent mode journal location is unavailable");
@@ -568,6 +665,14 @@ PersistentModeRecoveryResult recover_persistent_display_mode_state_at(const std:
     bool partial = false;
     if (!load_display_topology_records(store.value, records, &partial, error) || records.empty())
         return PersistentModeRecoveryResult::Failed;
+    DisplayRecoveryIdentity identity;
+    bool identified = false;
+    if (!read_display_recovery_identity(records, DisplayRecoveryKind::PersistentMode, identity, identified, error))
+        return PersistentModeRecoveryResult::Failed;
+    if (terminal_only && (partial || records.back().kind != DisplayTopologyRecordKind::Terminal)) {
+        fail(error, "persistent mode recovery still requires its own evidence or action; only complete terminal metadata can be coordinated");
+        return PersistentModeRecoveryResult::Failed;
+    }
     if (records.back().kind == DisplayTopologyRecordKind::Terminal) {
         if (records.back().payload.size() != sizeof(int32_t)) {
             fail(error, "persistent mode terminal result has an unsupported size");
@@ -586,6 +691,8 @@ PersistentModeRecoveryResult recover_persistent_display_mode_state_at(const std:
     }
     Journal journal{};
     if (!journal_from_disk(records.back().payload.data(), records.back().payload.size(), journal, error))
+        return PersistentModeRecoveryResult::Failed;
+    if (!validate_display_recovery_context(records, DisplayRecoveryKind::PersistentMode, error))
         return PersistentModeRecoveryResult::Failed;
     std::string lease_error;
     auto lease = DisplayChangeLease::topology_for_recovery(&lease_error);

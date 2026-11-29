@@ -312,11 +312,22 @@ HANDLE open_display_topology_store(const std::wstring& path, std::string* error)
     return file;
 }
 
+bool validate_display_topology_store_handle(HANDLE file, const std::wstring& path, std::string* error) {
+    if (error) error->clear();
+    const auto actual = path_from_handle(file);
+    wchar_t full[32768]{};
+    const DWORD size = GetFullPathNameW(path.c_str(), static_cast<DWORD>(std::size(full)), full, nullptr);
+    if (path.empty() || actual.empty() || !size || size >= std::size(full) ||
+        CompareStringOrdinal(actual.c_str(), -1, full, -1, TRUE) != CSTR_EQUAL)
+        return fail(error, "recovery journal no longer names its expected file path");
+    return GetFileType(file) == FILE_TYPE_DISK && secure_file(file, error);
+}
+
 bool append_display_topology_record(HANDLE file, DisplayTopologyRecordKind kind,
                                     const void* payload, size_t size, std::string* error) {
     if (error) error->clear();
     if (!file || file == INVALID_HANDLE_VALUE || (!payload && size) || !size || size > kMaxPayload ||
-        kind < DisplayTopologyRecordKind::Recovery || kind > DisplayTopologyRecordKind::PersistentMode)
+        kind < DisplayTopologyRecordKind::Recovery || kind > DisplayTopologyRecordKind::Identity)
         return fail(error, "invalid topology journal record");
     LARGE_INTEGER file_size{};
     if (!GetFileSizeEx(file, &file_size) || file_size.QuadPart < 0 ||
@@ -328,6 +339,12 @@ bool append_display_topology_record(HANDLE file, DisplayTopologyRecordKind kind,
     bool partial = false;
     const bool loaded = load_unlocked(file, records, &partial, error);
     if (!loaded) { unlock(file, overlapped); return false; }
+    // Never retrofit ownership onto legacy evidence or replace a torn first
+    // frame with a newly invented identity.
+    if (kind == DisplayTopologyRecordKind::Identity && (partial || !records.empty())) {
+        unlock(file, overlapped);
+        return fail(error, "recovery identity must be the first complete frame of a new journal");
+    }
     if (partial) {
         uint64_t end = 0;
         for (const auto& record : records) end += sizeof(FrameHeader) + record.payload.size();
@@ -395,7 +412,8 @@ bool load_unlocked(HANDLE file, std::vector<DisplayTopologyRecord>& records,
         consumed += sizeof(header);
         if (header.magic != kMagic || header.version != kVersion || header.header_size != sizeof(FrameHeader) ||
             header.reserved || header.kind < static_cast<uint32_t>(DisplayTopologyRecordKind::Recovery) ||
-            header.kind > static_cast<uint32_t>(DisplayTopologyRecordKind::PersistentMode) ||
+            header.kind > static_cast<uint32_t>(DisplayTopologyRecordKind::Identity) ||
+            (header.kind == static_cast<uint32_t>(DisplayTopologyRecordKind::Identity) && previous) ||
             !header.payload_size || header.payload_size > kMaxPayload || header.sequence != previous + 1)
             return fail(error, "topology journal contains an invalid frame");
         if (file_size - consumed < header.payload_size) {
@@ -411,6 +429,7 @@ bool load_unlocked(HANDLE file, std::vector<DisplayTopologyRecord>& records,
         consumed += header.payload_size;
         if (checksum(header, record.payload.data()) != header.checksum)
             return fail(error, "topology journal frame checksum is invalid");
+        record.end_offset = consumed;
         previous = header.sequence;
         records.push_back(std::move(record));
     }

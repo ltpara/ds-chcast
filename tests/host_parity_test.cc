@@ -10162,6 +10162,14 @@ int main(int argc, char** argv) {
         WSACleanup();
         return failures ? 1 : 0;
     }
+    // Only an argument-free invocation may select the full suite. A misspelled
+    // or unsupported focused selector must not silently run unrelated tests.
+    if (argc != 1) {
+        std::fprintf(stderr, "host parity: unknown test selection or unexpected arguments; "
+                             "run without arguments to select the full suite\n");
+        WSACleanup();
+        return 2;
+    }
     run("elevation permission and cancellation", elevation_permissions);
     run("per-connection helper-ready lifecycle",
         helper_ready_state_tracks_the_viewer_lifetime);

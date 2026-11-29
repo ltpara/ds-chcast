@@ -77,8 +77,11 @@ bool enumerate_virtual_display_outputs(std::vector<VirtualDisplayOutput>& output
 // have exited. It never runs a driver command or accepts a caller-supplied
 // path through the product CLI.
 DisplayTopologyRestore recover_display_topology_state(std::string* error);
+// Only archives an already complete terminal decision. Never queries or writes
+// displays, acquires a display lease, or truncates an incomplete journal tail.
+DisplayTopologyRestore finish_completed_display_topology_recovery(std::string* error);
 DisplayTopologyRestore recover_display_topology_state_at(const std::wstring& path,
-                                                          std::string* error);
+                                                          std::string* error, bool terminal_only = false);
 
 // Internal helper executable entry point. Its only inputs are inherited
 // kernel handles, never a user-supplied recovery file or process id.

@@ -5,12 +5,15 @@
 #include "win/display_topology.h"
 #include "win/display_installer.h"
 #include "win/display_growth.h"
+#include "win/display_recovery_semantics.h"
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <stdexcept>
 #include <chrono>
 #include <filesystem>
+#include "display_recovery_identity_fixture.h"
 
 namespace {
 using chast::display_topology::Snapshot;
@@ -338,6 +341,391 @@ int unit_tests() {
         auto wanted = test_current; wanted.paths.resize(1); wanted.modes[0].sourceMode.width = 1280;
         check(chast::apply_recorded(data, wanted, nullptr), "apply recorded temporary topology");
     };
+    {
+        reset();
+        auto data = armed();
+        const auto encode_recovery = [](const chast::RecoveryData& value) {
+            std::vector<uint8_t> bytes(sizeof(value));
+            std::memcpy(bytes.data(), &value, sizeof(value));
+            return bytes;
+        };
+        chast::DisplayPrivacyRecoverySemantics topology;
+        auto bytes = encode_recovery(*data);
+        check(chast::decode_display_privacy_recovery_semantics(bytes, topology, nullptr) &&
+              topology.format_version == 6 && topology.original.layout.paths.size() == 2 &&
+              topology.original.monitor_interfaces[0] == L"MONITOR#test-1-20" &&
+              topology.selected.expected.layout.paths.size() == 2 && !topology.selected.has_pending,
+              "decode CVD6 original and expected CCD outputs as semantic evidence, not a chosen target");
+
+        auto pending_version = *chast::version(*data);
+        pending_version.has_pending = 1;
+        pending_version.pending = pending_version.expected;
+        pending_version.output_delta = -1;
+        check(chast::publish(*data, pending_version), "publish an isolated CVD6 pending snapshot fixture");
+        bytes = encode_recovery(*data);
+        check(chast::decode_display_privacy_recovery_semantics(bytes, topology, nullptr) &&
+              topology.selected.has_pending && topology.selected.pending.layout.paths.size() == 2 &&
+              topology.selected.output_delta == -1,
+              "decode CVD6 pending as progress evidence while retaining original as its distinct target");
+
+        auto truncated = bytes; truncated.pop_back();
+        topology.format_version = 99;
+        check(!chast::decode_display_privacy_recovery_semantics(truncated, topology, nullptr) &&
+              topology.format_version == 0, "reject truncated CVD6 and clear partial semantic output");
+        auto legacy = *data; legacy.magic = 0x43564435;
+        check(!chast::decode_display_privacy_recovery_semantics(encode_recovery(legacy), topology, nullptr),
+              "reject CVD5 as insufficient evidence for coordinated recovery");
+        auto ambiguous = *data;
+        std::copy(std::begin(ambiguous.original.monitor[0]), std::end(ambiguous.original.monitor[0]),
+            ambiguous.original.monitor[1]);
+        check(!chast::decode_display_privacy_recovery_semantics(encode_recovery(ambiguous), topology, nullptr),
+              "reject duplicate CVD6 monitor-interface identities as ambiguous");
+        check(chast::decode_display_privacy_recovery_semantics(bytes, topology, nullptr),
+              "reload valid CVD6 semantics after negative decoder cases");
+
+        chast::DisplayUninstallTopology uninstall;
+        uninstall.desktop.owner_sid = "S-1-5-21-1-2-3-1001";
+        uninstall.desktop.session_id = 1;
+        uninstall.desktop.authentication_id = 42;
+        uninstall.desktop.boot_id = 8;
+        uninstall.desktop.has_boot_id = true;
+        uninstall.layout = test_current;
+        uninstall.interfaces = {L"monitor#test-1-20", L"monitor#test-1-21"};
+        uninstall.instances = {L"monitor\\instance-20", L"monitor\\instance-21"};
+        std::vector<uint8_t> uninstall_bytes;
+        check(chast::encode_display_uninstall_topology(uninstall, uninstall_bytes, nullptr),
+              "encode an isolated CUT2 baseline with exact CCD/interface/PnP associations");
+        chast::DisplayUninstallTopology decoded_uninstall;
+        check(chast::decode_display_uninstall_topology(uninstall_bytes, decoded_uninstall, nullptr),
+              "decode the canonical CUT2 output mapping fixture");
+        chast::PersistentDisplayModeSemantics mode;
+        mode.device = L"\\\\.\\DISPLAY1";
+        mode.monitor = L"MONITOR#test-1-20";
+        mode.adapter = {1, 0};
+        mode.original[0].fields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
+        mode.original[0].width = 1920;
+        mode.original[0].height = 1080;
+        mode.original[0].refresh_hz = 60;
+        mode.original[0].bits_per_pixel = 32;
+        auto baseline_mapping = chast::map_persistent_mode_output_to_uninstall(mode, decoded_uninstall);
+        check(baseline_mapping.classification == chast::DisplayRecoveryOutputMappingClass::UniqueBaselineMatch &&
+              baseline_mapping.uninstall_output_index == 0 &&
+              baseline_mapping.monitor_instance == L"monitor\\instance-20" &&
+              baseline_mapping.target_adapter.LowPart == 1 && baseline_mapping.target_id == 20,
+              "map a selected CPM1 output to CUT2 without requiring any CVD6 transaction");
+        auto missing_baseline_mode = mode;
+        missing_baseline_mode.monitor = L"monitor#not-in-baseline";
+        baseline_mapping = chast::map_persistent_mode_output_to_uninstall(missing_baseline_mode, decoded_uninstall);
+        check(baseline_mapping.classification == chast::DisplayRecoveryOutputMappingClass::ModeOutputMissingFromUninstallBaseline,
+              "classify a CPM1 monitor absent from CUT2 without fabricating a CVD6 snapshot");
+        auto wrong_baseline_adapter = mode;
+        ++wrong_baseline_adapter.adapter.LowPart;
+        baseline_mapping = chast::map_persistent_mode_output_to_uninstall(wrong_baseline_adapter, decoded_uninstall);
+        check(baseline_mapping.classification == chast::DisplayRecoveryOutputMappingClass::IdentityConflict,
+              "reject a CPM1 adapter LUID that conflicts with the matched CUT2 monitor interface");
+        auto ambiguous_baseline = decoded_uninstall;
+        ambiguous_baseline.interfaces[1] = ambiguous_baseline.interfaces[0];
+        baseline_mapping = chast::map_persistent_mode_output_to_uninstall(mode, ambiguous_baseline);
+        check(baseline_mapping.classification == chast::DisplayRecoveryOutputMappingClass::Ambiguous,
+              "reject a duplicated CUT2 interface rather than resolving CPM1 identity by array order");
+
+        auto mapping = chast::map_persistent_mode_output(mode, decoded_uninstall, topology);
+        check(mapping.classification == chast::DisplayRecoveryOutputMappingClass::UniqueOutputMatch &&
+              mapping.uninstall_output_index == 0 && mapping.monitor_instance == L"monitor\\instance-20",
+              "cross-check the unique CPM1-to-CUT2 mapping against the selected CVD6 output identities");
+        auto source_only = topology;
+        source_only.selected.expected.layout.paths[0].targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        mapping = chast::map_persistent_mode_output(mode, decoded_uninstall, source_only);
+        check(mapping.classification == chast::DisplayRecoveryOutputMappingClass::UniqueOutputMatch,
+              "identity mapping accepts a valid CVD6 source-only request with no selected target timing");
+        const auto compare_layout = [&](const chast::DisplayPrivacyTopologySemantics& candidate,
+            const chast::PersistentDisplayModeSemantics& persistent) {
+            return chast::assess_persistent_runtime_mode_compatibility(persistent, decoded_uninstall,
+                mapping, candidate.monitor_interfaces[0], candidate.layout.paths[0], candidate.layout.modes);
+        };
+        auto compatibility = compare_layout(topology.original, mode);
+        check(compatibility.classification == chast::DisplayRecoveryModeCompatibilityClass::Compatible &&
+              !compatibility.conflicting_fields && !compatibility.unverified_fields,
+              "exact CPM1 runtime size, depth and integral refresh agree with the mapped CVD6 target");
+        compatibility = chast::assess_persistent_runtime_mode_compatibility(mode, decoded_uninstall, mapping,
+            decoded_uninstall.interfaces[0], decoded_uninstall.layout.paths[0], decoded_uninstall.layout.modes);
+        check(compatibility.classification == chast::DisplayRecoveryModeCompatibilityClass::Compatible,
+              "the same CPM1 runtime mode agrees with the exact CUT2 baseline target");
+        auto rotated_mode = mode;
+        rotated_mode.original[0].fields |= DM_POSITION | DM_DISPLAYORIENTATION;
+        rotated_mode.original[0].position_x = -1280;
+        rotated_mode.original[0].orientation = DMDO_90;
+        auto rotated_layout = topology.original;
+        rotated_layout.layout.paths[0].targetInfo.rotation = DISPLAYCONFIG_ROTATION_ROTATE90;
+        rotated_layout.layout.modes[rotated_layout.layout.paths[0].sourceInfo.modeInfoIdx].sourceMode.position = {1280, 0};
+        compatibility = compare_layout(rotated_layout, rotated_mode);
+        check(compatibility.classification == chast::DisplayRecoveryModeCompatibilityClass::Compatible,
+              "CPM1 runtime compatibility ignores rotation and source position it does not write");
+        compatibility = compare_layout(source_only.selected.expected, mode);
+        check(compatibility.classification == chast::DisplayRecoveryModeCompatibilityClass::Compatible,
+              "an explicit integer path refresh remains comparable when CVD6 leaves signal timing unselected");
+        auto different_expected = topology.selected.expected;
+        different_expected.layout.modes[different_expected.layout.paths[0].sourceInfo.modeInfoIdx].sourceMode.width = 1600;
+        compatibility = compare_layout(different_expected, mode);
+        check(compatibility.classification == chast::DisplayRecoveryModeCompatibilityClass::Conflict &&
+              (compatibility.conflicting_fields & chast::DisplayRecoveryModeWidth),
+              "a CVD6 expected layout that disagrees with CPM1 is reported as conflict without choosing either target");
+        auto different_resolution = mode;
+        different_resolution.original[0].width = 1600;
+        compatibility = compare_layout(topology.original, different_resolution);
+        check(compatibility.classification == chast::DisplayRecoveryModeCompatibilityClass::Conflict &&
+              (compatibility.conflicting_fields & chast::DisplayRecoveryModeWidth),
+              "a definite CPM1 runtime width mismatch is classified as a target conflict");
+        auto incomplete_runtime_mode = mode;
+        incomplete_runtime_mode.original[0].fields &= ~uint32_t(DM_DISPLAYFREQUENCY);
+        compatibility = compare_layout(topology.original, incomplete_runtime_mode);
+        check(compatibility.classification == chast::DisplayRecoveryModeCompatibilityClass::InvalidEvidence,
+              "runtime comparison rejects a CPM1 mode missing a required field instead of returning compatibility");
+        auto unknown_runtime_field = mode;
+        unknown_runtime_field.original[0].fields |= uint32_t(1) << 31;
+        auto oversized_runtime_mode = mode;
+        oversized_runtime_mode.original[0].width = 20000;
+        auto unflagged_runtime_layout = mode;
+        unflagged_runtime_layout.original[0].position_x = 10;
+        check(compare_layout(topology.original, unknown_runtime_field).classification ==
+                chast::DisplayRecoveryModeCompatibilityClass::InvalidEvidence &&
+              compare_layout(topology.original, oversized_runtime_mode).classification ==
+                chast::DisplayRecoveryModeCompatibilityClass::InvalidEvidence &&
+              compare_layout(topology.original, unflagged_runtime_layout).classification ==
+                chast::DisplayRecoveryModeCompatibilityClass::InvalidEvidence,
+              "runtime comparison rejects unknown fields, out-of-range modes and undeclared layout values");
+        auto different_depth = mode;
+        different_depth.original[0].bits_per_pixel = 16;
+        compatibility = compare_layout(topology.original, different_depth);
+        check(compatibility.classification == chast::DisplayRecoveryModeCompatibilityClass::Conflict &&
+              (compatibility.conflicting_fields & chast::DisplayRecoveryModePixelFormat),
+              "a definite CPM1 depth/pixel-format mismatch is classified as a target conflict");
+        auto fractional = topology.original;
+        fractional.layout.paths[0].targetInfo.refreshRate = {60000, 1001};
+        fractional.layout.modes[1].targetMode.targetVideoSignalInfo.vSyncFreq = {60000, 1001};
+        compatibility = compare_layout(fractional, mode);
+        check(compatibility.classification == chast::DisplayRecoveryModeCompatibilityClass::InsufficientEvidence &&
+              (compatibility.unverified_fields & chast::DisplayRecoveryModeRefresh),
+              "fractional CCD refresh is never rounded to invent CPM1 compatibility");
+        auto wrong_target_adapter = topology.original.layout.paths[0];
+        wrong_target_adapter.targetInfo.adapterId.LowPart++;
+        compatibility = chast::assess_persistent_runtime_mode_compatibility(mode, decoded_uninstall, mapping,
+            topology.original.monitor_interfaces[0], wrong_target_adapter, topology.original.layout.modes);
+        check(compatibility.classification == chast::DisplayRecoveryModeCompatibilityClass::IdentityConflict,
+              "mode comparison rejects a CCD target adapter that diverges from CUT2 identity");
+
+        auto missing_mode = mode; missing_mode.monitor = L"monitor#not-in-baseline";
+        mapping = chast::map_persistent_mode_output(missing_mode, decoded_uninstall, topology);
+        check(mapping.classification == chast::DisplayRecoveryOutputMappingClass::ModeOutputMissingFromUninstallBaseline,
+              "classify an unmapped CPM1 monitor as insufficient evidence");
+        auto wrong_adapter = mode; wrong_adapter.adapter.LowPart++;
+        mapping = chast::map_persistent_mode_output(wrong_adapter, decoded_uninstall, topology);
+        check(mapping.classification == chast::DisplayRecoveryOutputMappingClass::IdentityConflict,
+              "same interface with a different CPM1 adapter LUID is an identity conflict");
+        auto duplicate_uninstall = decoded_uninstall;
+        duplicate_uninstall.interfaces[1] = duplicate_uninstall.interfaces[0];
+        mapping = chast::map_persistent_mode_output(mode, duplicate_uninstall, topology);
+        check(mapping.classification == chast::DisplayRecoveryOutputMappingClass::Ambiguous,
+              "multiple CUT2 matches for one CPM1 interface are not resolved by array order");
+
+        auto changed_target = topology;
+        changed_target.selected.expected.layout.paths[0].targetInfo.id = 99;
+        changed_target.selected.expected.layout.modes[1].id = 99;
+        mapping = chast::map_persistent_mode_output(mode, decoded_uninstall, changed_target);
+        check(mapping.classification == chast::DisplayRecoveryOutputMappingClass::IdentityConflict,
+              "CVD6 interface mapped to a different CCD target conflicts with the CUT2 binding");
+        auto no_overlap = topology;
+        for (auto* snapshot : {&no_overlap.original, &no_overlap.selected.expected, &no_overlap.selected.pending}) {
+            for (size_t i = 0; i < snapshot->layout.paths.size(); ++i) {
+                snapshot->monitor_interfaces[i] = L"OTHER#monitor-" + std::to_wstring(i);
+                snapshot->layout.paths[i].targetInfo.id += 100;
+                snapshot->layout.modes[snapshot->layout.paths[i].targetInfo.modeInfoIdx].id += 100;
+            }
+        }
+        mapping = chast::map_persistent_mode_output(mode, decoded_uninstall, no_overlap);
+        check(mapping.classification == chast::DisplayRecoveryOutputMappingClass::NotPresentInTopologyTransaction,
+              "report absence from CVD6's complete output set without calling it globally independent");
+
+        auto matrix = chast::assess_persistent_runtime_mode_candidates(mode, decoded_uninstall, topology);
+        const auto candidate = [&](chast::DisplayRecoveryModeCandidateKind kind)
+            -> const chast::DisplayRecoveryModeCandidate* {
+            const auto found = std::find_if(matrix.candidates.begin(), matrix.candidates.end(),
+                [&](const auto& entry) { return entry.kind == kind; });
+            return found == matrix.candidates.end() ? nullptr : &*found;
+        };
+        check(matrix.mapping_complete &&
+              matrix.output_mapping.classification == chast::DisplayRecoveryOutputMappingClass::UniqueOutputMatch &&
+              matrix.topology_mapping.classification == chast::DisplayRecoveryTopologyMappingClass::Complete &&
+              matrix.candidates.size() == 4 && candidate(chast::DisplayRecoveryModeCandidateKind::UninstallBaseline) &&
+              candidate(chast::DisplayRecoveryModeCandidateKind::TopologyOriginal) &&
+              candidate(chast::DisplayRecoveryModeCandidateKind::TopologyExpected) &&
+              candidate(chast::DisplayRecoveryModeCandidateKind::TopologyPending) &&
+              candidate(chast::DisplayRecoveryModeCandidateKind::TopologyExpected)->compatibility.classification ==
+                chast::DisplayRecoveryModeCompatibilityClass::Compatible,
+              "assemble a non-selecting compatibility matrix across CUT2 and every CVD6 candidate");
+
+        auto matrix_conflict = topology;
+        matrix_conflict.selected.expected.layout.modes[0].sourceMode.width = 1600;
+        auto conflict_matrix = chast::assess_persistent_runtime_mode_candidates(mode, decoded_uninstall, matrix_conflict);
+        const auto conflict_candidate = std::find_if(conflict_matrix.candidates.begin(), conflict_matrix.candidates.end(),
+            [](const auto& entry) { return entry.kind == chast::DisplayRecoveryModeCandidateKind::TopologyExpected; });
+        check(conflict_matrix.mapping_complete && conflict_candidate != conflict_matrix.candidates.end() &&
+              conflict_candidate->compatibility.classification == chast::DisplayRecoveryModeCompatibilityClass::Conflict &&
+              candidate(chast::DisplayRecoveryModeCandidateKind::UninstallBaseline)->compatibility.classification ==
+                chast::DisplayRecoveryModeCompatibilityClass::Compatible,
+              "report a candidate-specific mode conflict without preferring CUT2 or mutating the other candidate");
+
+        auto output_absent_from_expected = topology;
+        output_absent_from_expected.selected.expected.layout.paths = {
+            output_absent_from_expected.selected.expected.layout.paths[1]};
+        output_absent_from_expected.selected.expected.monitor_interfaces = {
+            output_absent_from_expected.selected.expected.monitor_interfaces[1]};
+        auto absent_matrix = chast::assess_persistent_runtime_mode_candidates(
+            mode, decoded_uninstall, output_absent_from_expected);
+        const auto absent_expected = std::find_if(absent_matrix.candidates.begin(), absent_matrix.candidates.end(),
+            [](const auto& entry) { return entry.kind == chast::DisplayRecoveryModeCandidateKind::TopologyExpected; });
+        check(absent_matrix.mapping_complete && absent_expected != absent_matrix.candidates.end() &&
+              !absent_expected->output_present &&
+              absent_expected->compatibility.classification == chast::DisplayRecoveryModeCompatibilityClass::InvalidEvidence,
+              "distinguish output absence in one CVD6 candidate from a mode conflict or failed identity map");
+
+        auto output_absent_from_all_topologies = topology;
+        for (auto* snapshot : {&output_absent_from_all_topologies.original,
+                &output_absent_from_all_topologies.selected.expected,
+                &output_absent_from_all_topologies.selected.pending}) {
+            snapshot->layout.paths = {snapshot->layout.paths[1]};
+            snapshot->monitor_interfaces = {snapshot->monitor_interfaces[1]};
+        }
+        auto no_overlap_matrix = chast::assess_persistent_runtime_mode_candidates(
+            mode, decoded_uninstall, output_absent_from_all_topologies);
+        check(no_overlap_matrix.mapping_complete &&
+              no_overlap_matrix.output_mapping.classification ==
+                chast::DisplayRecoveryOutputMappingClass::NotPresentInTopologyTransaction &&
+              no_overlap_matrix.candidates.size() == 4 &&
+              std::all_of(no_overlap_matrix.candidates.begin() + 1, no_overlap_matrix.candidates.end(),
+                [](const auto& entry) { return !entry.output_present; }) &&
+              no_overlap_matrix.candidates[0].compatibility.classification ==
+                chast::DisplayRecoveryModeCompatibilityClass::Compatible,
+              "preserve the CUT2 comparison while explicitly reporting no CPM1-output overlap with CVD6");
+
+        auto invalid_map_topology = topology;
+        invalid_map_topology.selected.expected.layout.paths[0].targetInfo.id = 99;
+        invalid_map_topology.selected.expected.layout.modes[1].id = 99;
+        auto invalid_map_matrix = chast::assess_persistent_runtime_mode_candidates(
+            mode, decoded_uninstall, invalid_map_topology);
+        check(!invalid_map_matrix.mapping_complete && invalid_map_matrix.candidates.empty() &&
+              invalid_map_matrix.topology_mapping.classification ==
+                chast::DisplayRecoveryTopologyMappingClass::IdentityConflict,
+              "publish no candidate rows when a complete CVD6-to-CUT2 identity mapping cannot be established");
+
+        auto topology_mapping = chast::map_display_privacy_topology_to_uninstall(decoded_uninstall, topology);
+        check(topology_mapping.classification == chast::DisplayRecoveryTopologyMappingClass::Complete &&
+              topology_mapping.original.size() == 2 && topology_mapping.expected.size() == 2 &&
+              topology_mapping.pending.size() == 2 && topology_mapping.has_pending &&
+              topology_mapping.original[0].monitor_interface == topology.original.monitor_interfaces[0] &&
+              topology_mapping.original[0].monitor_instance == decoded_uninstall.instances[0] &&
+              topology_mapping.expected[1].uninstall_output_index == 1,
+              "map every original, expected and pending CVD6 output to its unique CUT2 identity");
+
+        auto source_rerouted = topology;
+        auto& rerouted_path = source_rerouted.selected.expected.layout.paths[0];
+        ++rerouted_path.sourceInfo.id;
+        source_rerouted.selected.expected.layout.modes[rerouted_path.sourceInfo.modeInfoIdx].id = rerouted_path.sourceInfo.id;
+        topology_mapping = chast::map_display_privacy_topology_to_uninstall(decoded_uninstall, source_rerouted);
+        check(topology_mapping.classification == chast::DisplayRecoveryTopologyMappingClass::Complete &&
+              topology_mapping.expected[0].recovery_source_id == rerouted_path.sourceInfo.id &&
+              topology_mapping.expected[0].uninstall_source_id == decoded_uninstall.layout.paths[0].sourceInfo.id,
+              "preserve distinct source-routing evidence without treating source IDs as monitor identity");
+
+        auto baseline_missing_output = decoded_uninstall;
+        baseline_missing_output.layout.paths.resize(1);
+        baseline_missing_output.interfaces.resize(1);
+        baseline_missing_output.instances.resize(1);
+        topology_mapping = chast::map_display_privacy_topology_to_uninstall(baseline_missing_output, topology);
+        check(topology_mapping.classification == chast::DisplayRecoveryTopologyMappingClass::OutputMissingFromUninstallBaseline &&
+              topology_mapping.failed_snapshot == 0 && topology_mapping.failed_output_index == 1 &&
+              topology_mapping.original.empty() && topology_mapping.expected.empty() && topology_mapping.pending.empty(),
+              "fail the entire CVD6 map when any output is absent from CUT2, without exposing partial bindings");
+
+        auto target_mismatch = topology;
+        target_mismatch.selected.expected.layout.paths[0].targetInfo.id = 99;
+        target_mismatch.selected.expected.layout.modes[1].id = 99;
+        topology_mapping = chast::map_display_privacy_topology_to_uninstall(decoded_uninstall, target_mismatch);
+        check(topology_mapping.classification == chast::DisplayRecoveryTopologyMappingClass::IdentityConflict &&
+              topology_mapping.failed_snapshot == 1 && topology_mapping.failed_output_index == 0 &&
+              topology_mapping.original.empty() && topology_mapping.expected.empty() && topology_mapping.pending.empty(),
+              "reject a monitor-interface/target-ID disagreement and publish no earlier snapshot bindings");
+
+        auto duplicate_baseline = decoded_uninstall;
+        duplicate_baseline.layout.paths[1] = duplicate_baseline.layout.paths[0];
+        duplicate_baseline.interfaces[1] = duplicate_baseline.interfaces[0];
+        duplicate_baseline.instances[1] = duplicate_baseline.instances[0];
+        topology_mapping = chast::map_display_privacy_topology_to_uninstall(duplicate_baseline, topology);
+        check(topology_mapping.classification == chast::DisplayRecoveryTopologyMappingClass::Ambiguous &&
+              topology_mapping.failed_output_index == 1 && topology_mapping.original.empty(),
+              "classify duplicate CUT2 identity evidence as ambiguous rather than selecting array order");
+
+        auto source_only_topology = topology;
+        for (auto* snapshot : {&source_only_topology.original, &source_only_topology.selected.expected,
+                &source_only_topology.selected.pending})
+            for (auto& path : snapshot->layout.paths)
+                path.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        topology_mapping = chast::map_display_privacy_topology_to_uninstall(decoded_uninstall, source_only_topology);
+        check(topology_mapping.classification == chast::DisplayRecoveryTopologyMappingClass::Complete &&
+              topology_mapping.original.size() == 2 && topology_mapping.pending.size() == 2,
+              "map source-only CVD6 paths by monitor and target identity when target timing is unselected");
+
+        auto pending_missing = topology;
+        pending_missing.selected.pending.monitor_interfaces[1] = L"MONITOR#unrelated";
+        topology_mapping = chast::map_display_privacy_topology_to_uninstall(decoded_uninstall, pending_missing);
+        check(topology_mapping.classification == chast::DisplayRecoveryTopologyMappingClass::IdentityConflict &&
+              topology_mapping.failed_snapshot == 2 && topology_mapping.failed_output_index == 1 &&
+              topology_mapping.original.empty() && topology_mapping.expected.empty() && topology_mapping.pending.empty(),
+              "pending identity disagreement invalidates the full CVD6-to-CUT2 map atomically");
+
+        auto two_plane_mode = mode;
+        constexpr uint32_t saved_fields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY |
+            DM_BITSPERPEL | DM_POSITION | DM_DISPLAYORIENTATION;
+        two_plane_mode.original[0] = {DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL,
+            1920, 1080, 60, 32};
+        two_plane_mode.wanted[0] = two_plane_mode.original[0];
+        two_plane_mode.wanted[0].width = 2560;
+        two_plane_mode.wanted[0].height = 1440;
+        two_plane_mode.original[1] = {saved_fields, 1600, 900, 60, 32, -1600, 0, DMDO_DEFAULT};
+        two_plane_mode.wanted[1] = {saved_fields, 1440, 2560, 60, 32, -1600, 0, DMDO_90};
+        auto plane_state = chast::assess_persistent_mode_plane_observation(
+            two_plane_mode, 0, two_plane_mode.original[0]);
+        const auto saved_plane_state = chast::assess_persistent_mode_plane_observation(
+            two_plane_mode, 1, two_plane_mode.original[1]);
+        check(plane_state == chast::PersistentModePlaneObservationClass::MatchesOriginal &&
+              saved_plane_state == chast::PersistentModePlaneObservationClass::MatchesOriginal,
+              "classify runtime and saved-registry observations independently against their distinct originals");
+        plane_state = chast::assess_persistent_mode_plane_observation(
+            two_plane_mode, 1, two_plane_mode.wanted[1]);
+        check(plane_state == chast::PersistentModePlaneObservationClass::MatchesWanted,
+              "identify a saved-registry plane still at this CPM1 transaction's requested value");
+        two_plane_mode.wanted[1] = two_plane_mode.original[1];
+        plane_state = chast::assess_persistent_mode_plane_observation(
+            two_plane_mode, 1, two_plane_mode.original[1]);
+        check(plane_state == chast::PersistentModePlaneObservationClass::MatchesOriginalAndWanted,
+              "represent an unchanged saved-registry plane that matches both recorded values");
+        auto externally_changed_saved = two_plane_mode.original[1];
+        externally_changed_saved.width++;
+        plane_state = chast::assess_persistent_mode_plane_observation(
+            two_plane_mode, 1, externally_changed_saved);
+        check(plane_state == chast::PersistentModePlaneObservationClass::MatchesNeither,
+              "classify a saved-registry value matching neither CPM1 endpoint without choosing a replacement");
+        externally_changed_saved.width = 0;
+        auto incomplete_saved = two_plane_mode.original[1];
+        incomplete_saved.fields &= ~uint32_t(DM_DISPLAYFREQUENCY);
+        check(chast::assess_persistent_mode_plane_observation(two_plane_mode, 1, externally_changed_saved) ==
+                chast::PersistentModePlaneObservationClass::InvalidEvidence &&
+              chast::assess_persistent_mode_plane_observation(two_plane_mode, 1, incomplete_saved) ==
+                chast::PersistentModePlaneObservationClass::InvalidEvidence &&
+              chast::assess_persistent_mode_plane_observation(two_plane_mode, 2, two_plane_mode.original[0]) ==
+                chast::PersistentModePlaneObservationClass::InvalidEvidence,
+              "reject malformed/field-incomplete observations and out-of-range CPM1 planes");
+    }
     {
         reset(); auto data = armed(); change(*data); const int before = writes;
         chast::Handle job, child, thread;
@@ -774,6 +1162,22 @@ void process_test(const std::wstring& scenario, unsigned index) {
         require(!chast::DisplayChangeLease::topology(nullptr), "durable pending state blocks a fresh topology owner");
         const auto store_path = chast::display_topology_store_path();
         std::string error;
+        const LONG writes_before = test_shared->write_count;
+        require(chast::recover_display_topology_state_at(store_path, &error, true) == chast::DisplayTopologyRestore::Failed &&
+            test_shared->write_count == writes_before && GetFileAttributesW(store_path.c_str()) != INVALID_FILE_ATTRIBUTES,
+            "metadata-only coordination refuses a valid unresolved topology without performing its recovery write");
+        ++recovery_identity_fixture::context.boot_id;
+        const auto wrong_boot = chast::recover_display_topology_state_at(store_path, &error);
+        --recovery_identity_fixture::context.boot_id;
+        require(wrong_boot == chast::DisplayTopologyRestore::Failed && test_shared->write_count == writes_before &&
+            GetFileAttributesW(store_path.c_str()) != INVALID_FILE_ATTRIBUTES,
+            "a later boot cannot restore an identified topology or retire its pending evidence");
+        ++recovery_identity_fixture::context.authentication_id;
+        const auto wrong_login = chast::recover_display_topology_state_at(store_path, &error);
+        --recovery_identity_fixture::context.authentication_id;
+        require(wrong_login == chast::DisplayTopologyRestore::Failed && test_shared->write_count == writes_before &&
+            GetFileAttributesW(store_path.c_str()) != INVALID_FILE_ATTRIBUTES,
+            "a different login cannot reuse the original topology recovery identity");
         const auto result = chast::recover_display_topology_state_at(store_path, &error);
         require(result == chast::DisplayTopologyRestore::Restored,
             "a fresh process restores the saved topology from CVD5 and CDG1 disk records");
