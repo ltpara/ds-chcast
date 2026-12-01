@@ -407,6 +407,14 @@ CDB1 仍只是可验证的引用绑定：尚未证明快照内容在语义上对
 
 Release `display_compensation_run` **1/1 PASS，10.19 秒**：覆盖 topology+mode 双依赖 reservation、单一依赖时另一固定日志确实缺席、错误 topology/mode ID、未选但仍 pending 的依赖拒绝、mode/topology owner、命令/终结 pending、活动 installer Job 拒绝，以及隔离 owner 在 reservation 后、CCO1/动作前死亡；父进程验证 CDL3、CDC3、桌面日志与 CDB1 字节不变且所有文件/volatile 占用释放。该测试不启动设备 worker、不触碰真实设备；没有验证 CCO1、helper 继承此联合 reservation、设备观察重验或完整恢复动作。Release `display_installer` 全量进程回归 **1/1 PASS，82.62 秒**；其他 host/Flutter/Go/W5 与真实环境验收未做，未提交/推送。
 
+### 2026-12-01 联合 reservation 竞争与 owner 退出闭环
+
+在 `display_compensation_binding_tests.h` 增加并发负例：有效联合 reservation 持有期间，另一调用方获取 topology recovery lease 失败；第二个 coordinator 对相同活动依赖集执行 `prepare` 也失败。随后通过隔离子进程结束原 owner，验证 volatile reservation 随 owner 释放；原 CDL3/CDC3、桌面事务与 CDB1 仍保持 pending，普通恢复仍受 durable marker 阻止，新 owner 则可重新取得同一完整 reservation。
+
+Release `display_compensation_run` 首轮 **1/1 PASS（8.70 秒）**，随后重复三轮 **3/3 PASS（24.83 秒）**。测试只覆盖当前 reservation 的排他与崩溃后重新预约，不代表 coordinator 语义决策已持久化，也不验证 helper 继承/交接、CCO1、设备效果观察或真实恢复动作。未操作真实显示、驱动、SCM、注册表或 ProgramData。
+
+下一步仍按语义先行：为联合 CPM1 只读观察定义已选择 CVD6 时的交叉映射结果（包括未选择、旧格式/缺失、输出未出现、身份冲突与映射无效等明确状态）；随后确定 saved registry mode 的目标以及每个活动事务的 disposition。上述输入和冲突政策稳定后再实现 CCO1 的持久决定/进度及 helper 接续。精确输出重建能力和可回滚专用 Windows 实验条件未具备前，保持 pending，不做真实驱动恢复。
+
 ### 2026-11-30 CCO1 最终状态与依赖语义草案
 
 进入 CCO1 写入格式前，需把“目标状态”表达为用户/管理员明确选择，而不是由日志时间、默认顺序或“最接近当前状态”推断。当前最少有三种不可互换的恢复依据：

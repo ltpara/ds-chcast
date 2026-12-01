@@ -1,4 +1,5 @@
 // CDB1 is exercised only against this test process's private journals.
+#include "win/display_change_lease.h"
 namespace {
 // Keep the fixture's prefix/layout byte-compatible with the private DPM1
 // writer; the production decoder below the reservation must accept it.
@@ -373,6 +374,17 @@ void recovery_reservation_tests() {
             chast::open_display_driver_lifecycle_store(chast::display_driver_lifecycle_pending_path(), source.operation,
                 &source.error) == INVALID_HANDLE_VALUE && !state->writes,
             "joint reservation retains the marker and all three exclusive transaction journals without launching work");
+        source.error.clear();
+        auto competing_topology = chast::DisplayChangeLease::topology_for_recovery(&source.error);
+        require(!competing_topology && !source.error.empty(),
+            "a competing recovery owner cannot acquire the topology lease while the joint reservation is held");
+        chast::DisplayDriverRecoverySelection selection{
+            fixture.topology_reference.identity.transaction_id,
+            fixture.mode_reference.identity.transaction_id};
+        auto competing_reservation = chast::DisplayDriverRecoveryReservation::prepare(
+            source.operation, selection, &source.error);
+        require(!competing_reservation && !source.error.empty(),
+            "a second coordinator cannot reserve the same active dependency set concurrently");
         const auto binding_is_held = [](const std::wstring& path) {
             Handle attempt;
             attempt.value = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -391,6 +403,11 @@ void recovery_reservation_tests() {
             if (active) { CloseHandle(active); return false; }
             return GetLastError() == ERROR_FILE_NOT_FOUND;
         }), "owner death releases the volatile multi-transaction topology reservation");
+
+        auto replacement = chast::DisplayDriverRecoveryReservation::prepare(source.operation, selection, &source.error);
+        require(replacement && replacement->dependencies().size() == 2,
+            "a fresh coordinator can reacquire the exact reservation after owner death while durable decisions remain pending");
+        replacement.reset();
 
         Handle life, compensation, topology, mode;
         life.value = chast::open_display_driver_lifecycle_store(chast::display_driver_lifecycle_pending_path(), source.operation, &source.error);
