@@ -16,6 +16,7 @@ bool run_display_driver_compensation_rollback(const std::string& operation_id,
         return refuse("rollback requires explicit approval, an exact operation ID and a bounded wait");
     const auto deadline = GetTickCount64() + timeout_ms;
     uint64_t previous_sequence = 0;
+    unsigned output_probe_retries = 0;
     std::string decision;
     using Phase = DisplayDriverCompensationPhase;
     for (unsigned step = 0; step != 56; ++step) {
@@ -55,6 +56,27 @@ bool run_display_driver_compensation_rollback(const std::string& operation_id,
             return session->finalize_rollback(result.finalization, error);
         if (record.phase == Phase::AdapterDrained) {
             if (!session->confirm_drained_adapter(error)) return false;
+            continue;
+        }
+        const bool output_probe_not_ready = record.phase == Phase::OutputsDrained &&
+            record.desktop_execution.recorded && record.desktop_execution.receipt_valid &&
+            record.desktop_execution.request.submission == DisplayLayoutRestoreSubmission::NotSubmitted &&
+            !record.desktop_execution.request.system_error;
+        if (output_probe_not_ready) {
+            if (output_probe_retries == 3)
+                return refuse("original outputs are still unavailable after bounded read-only probes; the same decision can be continued later");
+            Sleep(200);
+            auto guard = session->restore_next_desktop(error);
+            session.reset();
+            if (!guard) return false;
+            const auto waited = guard->release_and_wait(remaining(), error);
+            if (waited == DisplayCompensationGuardWait::Pending) {
+                result.pending = true;
+                return refuse("output-presence probe remains independently supervised; no display write was submitted");
+            }
+            if (waited != DisplayCompensationGuardWait::Released) return false;
+            guard.reset();
+            ++output_probe_retries;
             continue;
         }
         if (record.phase == Phase::OutputsDrained || record.phase == Phase::LayoutDrained) {

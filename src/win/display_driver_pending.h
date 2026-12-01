@@ -4,14 +4,14 @@
 #include <string_view>
 
 namespace chast {
+std::wstring display_driver_program_data_directory();
 inline std::wstring display_driver_pending_path() {
-    wchar_t buffer[32768]{};
-    const auto size = GetEnvironmentVariableW(L"ProgramData", buffer, 32768);
-    return (size && size < 32768 ? std::wstring(buffer, size) : L"C:\\ProgramData") +
-        L"\\chast\\display-driver.pending";
+    const auto root = display_driver_program_data_directory();
+    return root.empty() ? std::wstring() : root + L"\\chast\\display-driver.pending";
 }
 inline std::wstring display_driver_lifecycle_pending_path() {
     auto path = display_driver_pending_path();
+    if (path.empty()) return {};
     constexpr std::wstring_view name = L"display-driver.pending";
     if (path.size() < name.size() || path.compare(path.size() - name.size(), name.size(), name) != 0)
         return {};
@@ -19,13 +19,19 @@ inline std::wstring display_driver_lifecycle_pending_path() {
     return path + L"display-driver-lifecycle.pending";
 }
 inline std::wstring display_driver_compensation_pending_path() {
-    return display_driver_pending_path() + L".compensation";
+    const auto path = display_driver_pending_path();
+    return path.empty() ? std::wstring() : path + L".compensation";
 }
 inline std::wstring display_driver_finalization_pending_path() {
-    return display_driver_compensation_pending_path() + L".finalization";
+    const auto path = display_driver_compensation_pending_path();
+    return path.empty() ? std::wstring() : path + L".finalization";
 }
 inline bool display_driver_finalization_disk_idle(std::string* error = nullptr) {
     const auto path = display_driver_finalization_pending_path();
+    if (path.empty()) {
+        if (error) *error = "cannot resolve the trusted ProgramData directory; display recovery is blocked";
+        return false;
+    }
     if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
         const auto code = GetLastError();
         if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) return true;
@@ -36,6 +42,10 @@ inline bool display_driver_finalization_disk_idle(std::string* error = nullptr) 
 inline bool display_driver_compensation_disk_idle(std::string* error = nullptr) {
     if (!display_driver_finalization_disk_idle(error)) return false;
     const auto path = display_driver_compensation_pending_path();
+    if (path.empty()) {
+        if (error) *error = "cannot resolve the trusted ProgramData directory; display recovery is blocked";
+        return false;
+    }
     if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
         const auto code = GetLastError();
         if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) return true;

@@ -267,7 +267,15 @@ std::unique_ptr<DisplayDriverCompensationGuard> DisplayDriverCompensationGuard::
             while (WaitForSingleObject(retained->process.value, INFINITE) != WAIT_OBJECT_0) Sleep(50);
             DWORD code = 99, active = 0;
             bool clean = GetExitCodeProcess(retained->process.value, &code) && code == 0;
-            while (!active_count(retained->job.value, active) || active) {
+            for (;;) {
+                if (!active_count(retained->job.value, active)) {
+                    // A transient query failure does not prove that a worker
+                    // survived. Keep custody and retry without poisoning a
+                    // clean release; an unreadable job can never be released.
+                    Sleep(50);
+                    continue;
+                }
+                if (!active) break;
                 clean = false;
                 // Helper loss is not successful release. Stop its workers and
                 // retain the locks until termination is independently observed.

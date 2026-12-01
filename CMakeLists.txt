@@ -728,6 +728,9 @@ if(CHAST_BUILD_TESTS)
     target_link_libraries(chast-persistent-display-mode-test PRIVATE chast.host)
     add_executable(chast-display-installer-test tests/display_installer_test.cc)
     target_include_directories(chast-display-installer-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    # This test includes the store implementation directly so its isolated
+    # ProgramData override never enters the production chast.host library.
+    target_compile_definitions(chast-display-installer-test PRIVATE CHAST_DISPLAY_DRIVER_TEST_ROOT=1)
     target_link_libraries(chast-display-installer-test PRIVATE chast.host)
     add_executable(chast-virtual-display-probe-test tests/virtual_display_probe_test.cc)
     target_include_directories(chast-virtual-display-probe-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

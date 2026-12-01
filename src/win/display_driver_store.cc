@@ -2,14 +2,32 @@
 #include "win/display_driver_lifecycle_store.h"
 #include "chast/machine_state_security.h"
 #include <bcrypt.h>
+#include <objbase.h>
+#include <shlobj.h>
 #include <sddl.h>
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <vector>
 
 namespace chast {
+std::wstring display_driver_program_data_directory() {
+#if defined(CHAST_DISPLAY_DRIVER_TEST_ROOT)
+    wchar_t buffer[32768]{};
+    const auto size = GetEnvironmentVariableW(L"ProgramData", buffer, static_cast<DWORD>(std::size(buffer)));
+    return size && size < std::size(buffer) ? std::wstring(buffer, size) : std::wstring();
+#else
+    PWSTR known = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramData, KF_FLAG_DEFAULT, nullptr, &known)) || !known) return {};
+    std::wstring result(known);
+    CoTaskMemFree(known);
+    return result;
+#endif
+}
+
 namespace driver_store_detail {
 constexpr UINT kMagicV1 = 0x43445031; // CDP1: effect journal only.
 constexpr UINT kMagicV2 = 0x43445032; // CDP2: effect plus install ownership metadata.
@@ -147,8 +165,12 @@ bool acknowledgment_valid(const AcknowledgmentFields& fields,
         const AcknowledgmentFields empty{};
         return std::memcmp(&fields, &empty, sizeof(fields)) == 0;
     }
-    if ((fields.kind != kAckUnchangedInstall && fields.kind != kAckUnknownUninstall) ||
-        (journal.execution != 1 && journal.execution != 3) || journal.outcome != 0 ||
+    const bool eligible_execution = fields.kind == kAckUnchangedInstall
+        ? journal.action == DisplayDriverAction::Install && journal.execution == 1
+        : fields.kind == kAckUnknownUninstall &&
+            (journal.action == DisplayDriverAction::Stop || journal.action == DisplayDriverAction::Remove) &&
+            (journal.execution == 1 || journal.execution == 3);
+    if (!eligible_execution || journal.outcome != 0 ||
         !std::memchr(fields.decision_id, 0, sizeof(fields.decision_id)) ||
         !std::memchr(fields.actor_sid, 0, sizeof(fields.actor_sid)) ||
         !std::memchr(fields.acknowledged_at, 0, sizeof(fields.acknowledged_at))) return false;
@@ -492,9 +514,84 @@ bool append_frame(HANDLE file, UINT format, const Frame& frame, std::string* err
 }
 
 std::wstring path_of(HANDLE file) {
-    wchar_t path[32768]{};
-    const auto size = GetFinalPathNameByHandleW(file, path, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    return size && size < 32768 ? std::wstring(path, size) : std::wstring();
+    constexpr DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+    const DWORD required = GetFinalPathNameByHandleW(file, nullptr, 0, flags);
+    if (!required) return {};
+    std::vector<wchar_t> path(static_cast<size_t>(required) + 1);
+    const DWORD size = GetFinalPathNameByHandleW(file, path.data(), static_cast<DWORD>(path.size()), flags);
+    return size && size < path.size() ? std::wstring(path.data(), size) : std::wstring();
+}
+
+bool path_matches(HANDLE file, const std::wstring& expected, std::string* error) {
+    auto actual = path_of(file);
+    const DWORD required = GetFullPathNameW(expected.c_str(), 0, nullptr, nullptr);
+    if (actual.empty() || !required) return fail(error, "cannot verify the staged driver journal path");
+    std::vector<wchar_t> full(static_cast<size_t>(required) + 1);
+    const DWORD size = GetFullPathNameW(expected.c_str(), static_cast<DWORD>(full.size()), full.data(), nullptr);
+    if (!size || size >= full.size()) return fail(error, "cannot verify the staged driver journal path");
+    std::wstring wanted(full.data(), size);
+    const auto strip = [](std::wstring& value) {
+        if (value.starts_with(L"\\\\?\\UNC\\")) value = L"\\\\" + value.substr(8);
+        else if (value.starts_with(L"\\\\?\\")) value.erase(0, 4);
+    };
+    strip(actual); strip(wanted);
+    return CompareStringOrdinal(actual.c_str(), -1, wanted.c_str(), -1, TRUE) == CSTR_EQUAL &&
+        machine_state_file_handle_trusted(file, error);
+}
+
+HANDLE create_staged_store_file(const std::wstring& destination, std::wstring& staged, std::string* error) {
+    const auto directory = std::filesystem::path(destination).parent_path().wstring();
+    if (!machine_state_directory_trusted(directory, error)) return INVALID_HANDLE_VALUE;
+    static constexpr wchar_t hex[] = L"0123456789abcdef";
+    for (unsigned attempt = 0; attempt != 8; ++attempt) {
+        std::array<BYTE, 16> random{};
+        if (BCryptGenRandom(nullptr, random.data(), static_cast<ULONG>(random.size()),
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) {
+            fail(error, "cannot generate a unique staged driver journal name");
+            return INVALID_HANDLE_VALUE;
+        }
+        staged = (std::filesystem::path(destination).parent_path() / L".chast-stage-").wstring();
+        for (const BYTE byte : random) {
+            staged.push_back(hex[byte >> 4]); staged.push_back(hex[byte & 15]);
+        }
+        HANDLE file = CreateFileW(staged.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE | READ_CONTROL |
+            WRITE_DAC | WRITE_OWNER, FILE_SHARE_READ, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            const DWORD code = GetLastError();
+            if (code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS) continue;
+            fail(error, "cannot create a staged driver journal in the protected state directory");
+            return INVALID_HANDLE_VALUE;
+        }
+        if (!path_matches(file, staged, error) || !harden_machine_state_file_handle(file, staged, error)) {
+            CloseHandle(file); DeleteFileW(staged.c_str());
+            return INVALID_HANDLE_VALUE;
+        }
+        return file;
+    }
+    fail(error, "cannot allocate a unique staged driver journal name");
+    return INVALID_HANDLE_VALUE;
+}
+
+void discard_staged_store_file(HANDLE file, const std::wstring& staged) {
+    if (file && file != INVALID_HANDLE_VALUE) {
+        FILE_DISPOSITION_INFO disposition{TRUE};
+        SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition));
+    } else if (!staged.empty()) DeleteFileW(staged.c_str());
+}
+
+bool publish_staged_store_file(HANDLE file, const std::wstring& staged,
+    const std::wstring& destination, std::string* error) {
+    if (!path_matches(file, staged, error) || !FlushFileBuffers(file))
+        return fail(error, "cannot verify and flush the staged driver journal before publication");
+    std::vector<BYTE> storage(sizeof(FILE_RENAME_INFO) + (destination.size() + 1) * sizeof(wchar_t));
+    auto* rename = reinterpret_cast<FILE_RENAME_INFO*>(storage.data());
+    rename->ReplaceIfExists = FALSE; rename->RootDirectory = nullptr;
+    rename->FileNameLength = static_cast<DWORD>(destination.size() * sizeof(wchar_t));
+    std::copy(destination.c_str(), destination.c_str() + destination.size() + 1, rename->FileName);
+    return (SetFileInformationByHandle(file, FileRenameInfo, rename, static_cast<DWORD>(storage.size())) &&
+        path_matches(file, destination, error)) ||
+        fail(error, "cannot atomically publish the staged driver journal without replacing pending state");
 }
 
 bool current_user_sid(std::string& sid) {
@@ -701,15 +798,10 @@ HANDLE create_display_driver_store(const std::wstring& path, const DisplayDriver
             return INVALID_HANDLE_VALUE;
         }
     }
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
-        FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
+    std::wstring staged;
+    HANDLE file = create_staged_store_file(path, staged, error);
     if (file == INVALID_HANDLE_VALUE) {
-        fail(error, "cannot create an exclusive driver journal; an earlier transaction may be pending");
         return file;
-    }
-    if (!harden_machine_state_file_handle(file, path, error)) {
-        CloseHandle(file);
-        return INVALID_HANDLE_VALUE;
     }
     Frame initial{};
     initial.sequence = 1;
@@ -717,15 +809,17 @@ HANDLE create_display_driver_store(const std::wstring& path, const DisplayDriver
     initial.install = fields;
     if (!lifecycle_operation_id.empty() &&
         !copy_text(initial.lifecycle_operation_id, sizeof(initial.lifecycle_operation_id), lifecycle_operation_id)) {
+        discard_staged_store_file(file, staged);
         CloseHandle(file);
         return INVALID_HANDLE_VALUE;
     }
     initial.checksum = hash(initial);
     DWORD bytes = 0;
     if (!WriteFile(file, &initial, sizeof(initial), &bytes, nullptr) || bytes != sizeof(initial) ||
-        !FlushFileBuffers(file)) {
+        !FlushFileBuffers(file) || !publish_staged_store_file(file, staged, path, error)) {
+        discard_staged_store_file(file, staged);
         CloseHandle(file);
-        return INVALID_HANDLE_VALUE; // Retain damaged/unknown evidence; never truncate it.
+        return INVALID_HANDLE_VALUE; // The final pending name is published only after a complete durable frame.
     }
     return file;
 }

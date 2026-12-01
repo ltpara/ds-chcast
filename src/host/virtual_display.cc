@@ -1014,13 +1014,24 @@ class UsbmmiddProvider final : public VirtualDisplayProvider {
             }, error);
         if (installing) return completed;
         DisplayDriverLifecycleState lifecycle_state;
-        if (!load_display_driver_lifecycle_store(lifecycle_file, lifecycle_state, error)) return false;
+        const std::string operation_error = error ? *error : std::string();
+        std::string lifecycle_error;
+        if (!load_display_driver_lifecycle_store(lifecycle_file, lifecycle_state, &lifecycle_error)) {
+            if (error) *error = operation_error.empty() ? lifecycle_error
+                : operation_error + "; lifecycle journal inspection failed: " + lifecycle_error;
+            return false;
+        }
         if (lifecycle_state.phase == DisplayDriverLifecyclePhase::RemoveConfirmed) {
-            if (!retire_display_driver_lifecycle_store(lifecycle_file, error)) return false;
+            if (!retire_display_driver_lifecycle_store(lifecycle_file, &lifecycle_error)) {
+                if (error) *error = operation_error.empty() ? lifecycle_error
+                    : operation_error + "; lifecycle retirement failed: " + lifecycle_error;
+                return false;
+            }
         } else if (completed) {
             if (error) *error = "uninstall reported success without a durable remove confirmation; lifecycle remains pending";
             return false;
         }
+        if (!completed && error) *error = operation_error;
         return completed;
     }
 
@@ -2409,8 +2420,8 @@ int run_vdisplay_command(const std::vector<std::wstring>& args) {
             log("driver recovery remains pending: cannot inspect the durable driver journal");
             return kVdisplayExitInstall;
         }
+        bool command_acknowledged = false;
         if (driver_attributes != INVALID_FILE_ATTRIBUTES || !driver_absent) {
-            bool command_acknowledged = false;
             bool recovered = command.acknowledge_unchanged_install
                 ? acknowledge_unchanged_unknown_display_driver_store(driver_path, &error, {}, &acknowledgment)
                 : recover_display_driver_store(driver_path, &error);
@@ -2464,9 +2475,11 @@ int run_vdisplay_command(const std::vector<std::wstring>& args) {
             } else {
                 log("uninstall lifecycle reconciled from complete device inventory; no driver command was replayed");
             }
-        } else if (command.acknowledge_abandoned_uninstall) {
+        } else if (command.acknowledge_abandoned_uninstall && !command_acknowledged) {
             log("uninstall lifecycle recovery remains pending: there is no uninstall transaction to acknowledge");
             return kVdisplayExitInstall;
+        } else if (command_acknowledged) {
+            log("unknown uninstall command was acknowledged; continuing persistent-mode and topology recovery");
         }
         const auto mode_recovery = recover_persistent_display_mode_state(&error);
         if (mode_recovery == PersistentModeRecoveryResult::Failed) {

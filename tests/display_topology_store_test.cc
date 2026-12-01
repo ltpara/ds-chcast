@@ -53,11 +53,17 @@ int wmain() {
         cleanup(directory);
         return 1;
     }
+    check(GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES &&
+        (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND),
+        "keep an empty staged journal out of the final pending name");
 
     const uint32_t recovery[] = {0x43564435, 5, 64, 256};
     const wchar_t growth[] = L"CDG1 inventory checkpoint";
     check(chast::append_display_topology_record(store.value, chast::DisplayTopologyRecordKind::Recovery,
-        recovery, sizeof(recovery), &error), "flush a recovery intent frame");
+        recovery, sizeof(recovery), &error) &&
+        GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES &&
+        chast::validate_display_topology_store_handle(store.value, path, &error),
+        "flush and atomically publish the first complete recovery frame");
     check(chast::append_display_topology_record(store.value, chast::DisplayTopologyRecordKind::Growth,
         growth, sizeof(growth), &error), "flush an independent growth-evidence frame");
     std::vector<chast::DisplayTopologyRecord> records;

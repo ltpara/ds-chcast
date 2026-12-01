@@ -38,20 +38,52 @@ bool context_valid(const DisplayUninstallDesktopContext& context) {
     LocalFree(sid);
     return valid;
 }
-bool read_token_context(DisplayUninstallDesktopContext& context, std::string* error) {
-    HANDLE token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+bool read_token_context_impl(HANDLE token, DisplayUninstallDesktopContext& context, std::string* error) {
+    if (!token || token == INVALID_HANDLE_VALUE)
         return topology_fail(error, "cannot read the uninstall desktop token");
-    struct Close { HANDLE value; ~Close() { CloseHandle(value); } } close{token};
     DWORD bytes = 0, session_id = 0;
     TOKEN_STATISTICS statistics{};
+    TOKEN_ELEVATION_TYPE elevation{};
     GetTokenInformation(token, TokenUser, nullptr, 0, &bytes);
     if (!bytes || bytes > 65536) return topology_fail(error, "cannot measure the uninstall desktop owner");
     std::vector<BYTE> storage(bytes);
     if (!GetTokenInformation(token, TokenUser, storage.data(), bytes, &bytes) ||
         !GetTokenInformation(token, TokenSessionId, &session_id, sizeof(session_id), &bytes) ||
-        !GetTokenInformation(token, TokenStatistics, &statistics, sizeof(statistics), &bytes))
+        !GetTokenInformation(token, TokenStatistics, &statistics, sizeof(statistics), &bytes) ||
+        !GetTokenInformation(token, TokenElevationType, &elevation, sizeof(elevation), &bytes))
         return topology_fail(error, "cannot identify the uninstall desktop login");
+
+    // A UAC full token and its linked filtered token can carry distinct token
+    // AuthenticationIds while belonging to the same interactive logon. Store
+    // the filtered token's ID as the stable identity for both sides of that
+    // linked pair. A default token (no UAC pair) keeps its own ID.
+    if (elevation == TokenElevationTypeFull) {
+        TOKEN_LINKED_TOKEN linked{};
+        if (!GetTokenInformation(token, TokenLinkedToken, &linked, sizeof(linked), &bytes) || !linked.LinkedToken)
+            return topology_fail(error, "cannot resolve the filtered token for the uninstall desktop login");
+        struct LinkedClose { HANDLE value; ~LinkedClose() { if (value) CloseHandle(value); } } linked_close{linked.LinkedToken};
+        TOKEN_ELEVATION_TYPE linked_elevation{};
+        TOKEN_STATISTICS linked_statistics{};
+        DWORD linked_session = 0;
+        DWORD linked_user_bytes = 0;
+        GetTokenInformation(linked.LinkedToken, TokenUser, nullptr, 0, &linked_user_bytes);
+        if (!linked_user_bytes || linked_user_bytes > 65536)
+            return topology_fail(error, "cannot measure the linked filtered-token owner");
+        std::vector<BYTE> linked_user(linked_user_bytes);
+        if (!GetTokenInformation(linked.LinkedToken, TokenElevationType, &linked_elevation, sizeof(linked_elevation), &bytes) ||
+            linked_elevation != TokenElevationTypeLimited ||
+            !GetTokenInformation(linked.LinkedToken, TokenStatistics, &linked_statistics, sizeof(linked_statistics), &bytes) ||
+            !GetTokenInformation(linked.LinkedToken, TokenSessionId, &linked_session, sizeof(linked_session), &bytes) ||
+            !GetTokenInformation(linked.LinkedToken, TokenUser, linked_user.data(), linked_user_bytes, &linked_user_bytes) ||
+            linked_session != session_id ||
+            !EqualSid(reinterpret_cast<TOKEN_USER*>(storage.data())->User.Sid,
+                reinterpret_cast<TOKEN_USER*>(linked_user.data())->User.Sid))
+            return topology_fail(error, "linked filtered token does not match the uninstall user and session");
+        statistics = linked_statistics;
+    } else if (elevation != TokenElevationTypeLimited && elevation != TokenElevationTypeDefault) {
+        return topology_fail(error, "uninstall desktop token has an unsupported elevation type");
+    }
+
     LPSTR sid = nullptr;
     if (!ConvertSidToStringSidA(reinterpret_cast<TOKEN_USER*>(storage.data())->User.Sid, &sid))
         return topology_fail(error, "cannot encode the uninstall desktop owner");
@@ -116,6 +148,18 @@ bool pack_topology(const DisplayUninstallTopology& snapshot, PackedUninstallTopo
     return true;
 }
 } // namespace
+namespace display_uninstall_topology_detail {
+bool read_token_context(HANDLE token, DisplayUninstallDesktopContext& context, std::string* error) {
+    return read_token_context_impl(token, context, error);
+}
+bool read_process_token_context(DisplayUninstallDesktopContext& context, std::string* error) {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        return topology_fail(error, "cannot read the uninstall desktop token");
+    struct Close { HANDLE value; ~Close() { CloseHandle(value); } } close{token};
+    return read_token_context_impl(token, context, error);
+}
+} // namespace display_uninstall_topology_detail
 bool read_display_uninstall_context(DisplayUninstallDesktopContext& context, std::string* error) {
     context = {};
     if (error) error->clear();
@@ -131,7 +175,8 @@ bool read_display_uninstall_context(DisplayUninstallDesktopContext& context, std
     };
     DWORD before = 0, after = 0;
     DisplayUninstallDesktopContext candidate;
-    if (!boot_counter(before) || !read_token_context(candidate, error) || !boot_counter(after) || before != after)
+    if (!boot_counter(before) || !display_uninstall_topology_detail::read_process_token_context(candidate, error) ||
+        !boot_counter(after) || before != after)
         return topology_fail(error, "cannot read a stable Windows boot counter and uninstall login identity");
     candidate.boot_id = before; candidate.has_boot_id = true;
     context = std::move(candidate);

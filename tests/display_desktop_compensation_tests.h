@@ -92,6 +92,27 @@ void desktop_result_tests() {
             "independent confirmation never rewrites the stored request outcome");
         require(!session->confirm_drained_desktop(&f.source.error), "duplicate confirmation or untrusted results remain rejected");
     }
+    {
+        CompensationPreparationFixture f(2199, "layout");
+        auto& source = f.source;
+        source.observed.runtime = source.baseline.adapters;
+        source.observed.inventory = source.inventory;
+        require(source.authorize(source.operation) && source.step(DesktopPhase::OutputsIntent),
+            "start a read-only output-presence probe");
+        const chast::DisplayDesktopExecutionResult not_ready{true, true, 0, true,
+            {DesktopSubmission::NotSubmitted, ERROR_SUCCESS}};
+        require(chast::append_display_driver_compensation_store(source.compensation.value, source.lifecycle.value,
+            DesktopPhase::OutputsDrained, UINT32_MAX, source.observed, &source.error, nullptr, &not_ready),
+            "persist a clean no-write receipt when outputs have not arrived yet");
+        chast::DisplayDriverCompensationState saved;
+        auto next = DesktopPhase::Authorized;
+        require(chast::load_display_driver_compensation_store(source.compensation.value, source.lifecycle.value, saved, &source.error) &&
+            chast::next_display_driver_compensation_desktop(saved, next, &source.error) && next == DesktopPhase::OutputsIntent &&
+            source.step(DesktopPhase::OutputsIntent) &&
+            chast::load_display_driver_compensation_store(source.compensation.value, source.lifecycle.value, saved, &source.error) &&
+            saved.phase == DesktopPhase::OutputsIntent,
+            "a proven read-only NotSubmitted result allows a fresh output probe without confirming or replaying a write");
+    }
     for (const std::string kind : {"missing", "early", "changed", "bool", "reserved", "phase", "unknown-enum", "changed-confirm", "mixed-version", "short", "flush"}) {
         std::printf("\ndesktop journal integrity %s\n", kind.c_str());
         CompensationFixture f(2100 + ++count, "layout"); desktop_fixture_intent(f, true);
@@ -197,7 +218,7 @@ void desktop_result_tests() {
 }
 bool desktop_success(LONG scenario) {
     return scenario == 101 || scenario == 102 || scenario == 103 || scenario == 104 || scenario == 105 || scenario == 113 ||
-        scenario == 114 || scenario == 115 || scenario == 130 || scenario == 131;
+        scenario == 114 || scenario == 115 || scenario == 130 || scenario == 131 || scenario == 132;
 }
 int desktop_execution_owner() {
     Mapping map(map_name(), false); execution_test_mode = true; custody_load_context();
@@ -214,14 +235,18 @@ int desktop_execution_owner() {
     require(!session->load_record(record, &error) && !session->restore_next_desktop(&error), "desktop handoff freezes parent journal and execution access");
     session.reset(); InterlockedExchange(&state->ready, 1);
     if (state->desktop_case == 102 || state->desktop_case == 107) { require(until([] { return state->ownership_commits != 0; }), "runner controls isolated owner death"); return 0; }
-    if (state->desktop_case == 103) { guard.reset(); InterlockedExchange(&state->result, 1); return 0; }
+    if (state->desktop_case == 103) {
+        require(until([] { return state->effect_observed == LONG(chast::DisplayDriverCompensationPhase::LayoutIntent); }),
+            "the original desktop owner exits only after the layout intent is durable");
+        guard.reset(); InterlockedExchange(&state->result, 1); return 0;
+    }
     if (state->desktop_case == 104) {
         require(guard->release_and_wait(10, &error) == chast::DisplayCompensationGuardWait::Pending, "desktop caller timeout never cancels supervised work");
         InterlockedExchange(&state->result, 2);
     }
     require(guard->release_and_wait(14000, &error) == (desktop_success(state->desktop_case) ?
         chast::DisplayCompensationGuardWait::Released : chast::DisplayCompensationGuardWait::Failed),
-        "desktop helper success requires its own persisted effect confirmation");
+        "desktop helper exit is clean only when its exact result and drain evidence are durable");
     InterlockedExchange(&state->result, 1); return 0;
 }
 void desktop_execution_tests() {
@@ -294,8 +319,9 @@ void desktop_execution_tests() {
         chast::DisplayDriverCompensationState saved;
         require(chast::load_display_driver_compensation_store(f.source.compensation.value, f.source.lifecycle.value, saved, &f.source.error), "fresh reader loads supervised desktop evidence");
         const auto expected = outputs ? (scenario == 130 ? DesktopPhase::OutputsConfirmed : DesktopPhase::OutputsDrained) :
+            scenario == 108 ? DesktopPhase::OutputsConfirmed :
             desktop_success(scenario) || scenario == 111 ? DesktopPhase::LayoutConfirmed :
-            scenario == 106 || scenario == 107 || scenario == 108 || scenario == 109 || scenario == 122 ? DesktopPhase::LayoutIntent : DesktopPhase::LayoutDrained;
+            scenario == 106 || scenario == 107 || scenario == 109 || scenario == 122 ? DesktopPhase::LayoutIntent : DesktopPhase::LayoutDrained;
         require(saved.phase == expected && saved.journal_version == 3 && !chast::display_driver_compensation_disk_idle(), "single desktop action never retires the whole rollback");
         const bool trustworthy = scenario != 117 && scenario != 118 && scenario != 119 && scenario != 120 && scenario != 121 && scenario != 133 && scenario != 134;
         if (saved.desktop_execution.recorded) require(saved.desktop_execution.worker_exit_known && saved.desktop_execution.receipt_valid == trustworthy,
@@ -309,10 +335,35 @@ void desktop_execution_tests() {
             if (scenario == 112) session_readers.observed.topology = f.source.baseline.topology;
             const auto launches = custody_launch_attempts; const auto commands = state->commands;
             auto retry = chast::DisplayDriverCompensationSession::prepare(f.source.operation, &f.source.error);
-            require(retry && !retry->restore_next_desktop(&f.source.error) &&
-                retry->confirm_drained_desktop(&f.source.error) == (scenario == 110 || scenario == 112) &&
-                custody_launch_attempts == launches && state->commands == commands,
-                "reopen confirms only trusted drained effects without another helper or display request");
+            if (scenario == 132 && retry) {
+                auto guard = retry->restore_next_desktop(&f.source.error);
+                retry.reset();
+                const auto waited = guard ? guard->release_and_wait(12000, &f.source.error) : chast::DisplayCompensationGuardWait::Failed;
+                require(guard && waited == chast::DisplayCompensationGuardWait::Released &&
+                    custody_launch_attempts == launches + 1 && state->commands == commands && !state->writes,
+                    "an unavailable output permits one supervised read-only presence probe with no display write");
+                guard.reset();
+                retry = chast::DisplayDriverCompensationSession::prepare(f.source.operation, &f.source.error);
+                chast::DisplayDriverCompensationState pending;
+                auto next = DesktopPhase::Authorized;
+                require(retry && retry->load_record(pending, &f.source.error) &&
+                    chast::next_display_driver_compensation_desktop(pending, next, &f.source.error) &&
+                    next == DesktopPhase::OutputsIntent && custody_launch_attempts == launches + 1 &&
+                    state->commands == commands && !state->writes,
+                    "a fresh session may schedule another bounded read-only probe without replaying a display write");
+                continue;
+            }
+            const bool restored = retry && !retry->restore_next_desktop(&f.source.error);
+            const bool confirmed = restored && retry->confirm_drained_desktop(&f.source.error);
+            const bool expected_confirmation = scenario == 110 || scenario == 112;
+            const auto expected_launches = launches + (scenario == 132 ? 1 : 0);
+            if (!retry || !restored || confirmed != expected_confirmation || custody_launch_attempts != expected_launches || state->commands != commands)
+                std::printf("desktop resume scenario=%ld retry=%d restore=%d confirm=%d expected=%d launches=%lu/%lu commands=%ld/%ld error=%s\n",
+                    scenario, bool(retry), restored, confirmed, expected_confirmation, custody_launch_attempts, launches,
+                    state->commands, commands, f.source.error.c_str());
+            require(retry && restored && confirmed == expected_confirmation &&
+                custody_launch_attempts == expected_launches && state->commands == commands,
+                "reopen confirms trusted effects; an absent output can only trigger a read-only retry");
         }
     }
     std::printf("desktop execution process scenarios: %u/%u PASS\n", count, count);

@@ -21,6 +21,11 @@ struct DisplayUninstallTopology {
     // can preserve their identities instead of reconstructing only a count.
     std::vector<std::wstring> interfaces, instances;
 };
+namespace display_uninstall_topology_detail {
+// Testable token-only identity reads used by the boot-bound public reader.
+bool read_token_context(HANDLE token, DisplayUninstallDesktopContext& context, std::string* error);
+bool read_process_token_context(DisplayUninstallDesktopContext& context, std::string* error);
+}
 using DisplayUninstallTopologyReader = std::function<bool(std::vector<uint8_t>&, std::string*)>;
 // Reads the process token and the documented Windows successful-boot counter.
 // No registry or desktop writes. Missing/unreadable evidence fails closed.

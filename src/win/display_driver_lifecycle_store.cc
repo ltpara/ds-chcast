@@ -6,10 +6,12 @@
 #include <bcrypt.h>
 #include <cfgmgr32.h>
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
 #include <iterator>
+#include <memory>
 #include <sddl.h>
 #include <vector>
 
@@ -199,10 +201,12 @@ bool abandoned_inventory_valid(const VirtualDisplayProbe& baseline, const Virtua
         (!observed.service_registered || baseline.service_registered);
 }
 std::wstring path_of(HANDLE file) {
-    wchar_t path[32768]{};
-    const auto size = GetFinalPathNameByHandleW(file, path, static_cast<DWORD>(std::size(path)),
-        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    return size && size < std::size(path) ? std::wstring(path, size) : std::wstring();
+    constexpr DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+    const DWORD required = GetFinalPathNameByHandleW(file, nullptr, 0, flags);
+    if (!required) return {};
+    std::vector<wchar_t> path(static_cast<size_t>(required) + 1);
+    const DWORD size = GetFinalPathNameByHandleW(file, path.data(), static_cast<DWORD>(path.size()), flags);
+    return size && size < path.size() ? std::wstring(path.data(), size) : std::wstring();
 }
 bool file_and_parent_trusted(HANDLE file, std::string* error) {
     const auto path = path_of(file);
@@ -226,11 +230,14 @@ bool valid_timestamp(const std::string& time) {
     }
     return true;
 }
+bool audit_empty(const AuditFields& audit) {
+    return audit.present == 0 &&
+        std::all_of(std::begin(audit.decision_id), std::end(audit.decision_id), [](char c) { return c == '\0'; }) &&
+        std::all_of(std::begin(audit.actor_sid), std::end(audit.actor_sid), [](char c) { return c == '\0'; }) &&
+        std::all_of(std::begin(audit.acknowledged_at), std::end(audit.acknowledged_at), [](char c) { return c == '\0'; });
+}
 bool audit_valid(const AuditFields& audit, DisplayDriverLifecyclePhase phase) {
-    if (phase != DisplayDriverLifecyclePhase::Abandoned) {
-        const AuditFields empty{};
-        return std::memcmp(&audit, &empty, sizeof(audit)) == 0;
-    }
+    if (phase != DisplayDriverLifecyclePhase::Abandoned) return audit_empty(audit);
     if (audit.present != 1 ||
         !std::memchr(audit.decision_id, 0, sizeof(audit.decision_id)) ||
         !std::memchr(audit.actor_sid, 0, sizeof(audit.actor_sid)) ||
@@ -246,8 +253,7 @@ bool pack_audit(const DisplayDriverLifecycleAcknowledgment& source, AuditFields&
 }
 bool unpack_audit(const AuditFields& source, DisplayDriverLifecycleAcknowledgment& out, bool* present) {
     if (!source.present) {
-        const AuditFields empty{};
-        if (std::memcmp(&source, &empty, sizeof(source))) return false;
+        if (!audit_empty(source)) return false;
         out = {};
         if (present) *present = false;
         return true;
@@ -278,10 +284,12 @@ bool read_all(HANDLE file, Frame& last, uint64_t& count, std::string* error) {
         return fail(error, "uninstall lifecycle version or frame size is invalid");
     count = static_cast<uint64_t>(size.QuadPart / header[1]);
     for (uint64_t i = 0; i < count; ++i) {
-        Frame frame{};
+        auto frame_storage = std::make_unique<Frame>();
+        auto& frame = *frame_storage;
         DWORD bytes = 0;
         if (legacy) {
-            FrameV1 old{};
+            auto old_storage = std::make_unique<FrameV1>();
+            auto& old = *old_storage;
             if (!ReadFile(file, &old, sizeof(old), &bytes, nullptr) || bytes != sizeof(old) ||
                 old.magic != kMagicV1 || old.bytes != sizeof(old) || old.checksum != checksum(old))
                 return fail(error, "legacy uninstall lifecycle frame is invalid or damaged");
@@ -289,7 +297,8 @@ bool read_all(HANDLE file, Frame& last, uint64_t& count, std::string* error) {
             std::copy(std::begin(old.operation_id), std::end(old.operation_id), frame.operation_id);
             frame.phase = old.phase; frame.baseline = old.baseline; frame.observed = old.observed; frame.audit = old.audit;
         } else if (v2) {
-            FrameV2 old{};
+            auto old_storage = std::make_unique<FrameV2>();
+            auto& old = *old_storage;
             if (!ReadFile(file, &old, sizeof(old), &bytes, nullptr) || bytes != sizeof(old) ||
                 old.magic != kMagicV2 || old.bytes != sizeof(old) || old.checksum != checksum(old))
                 return fail(error, "CDL2 uninstall lifecycle frame is invalid or damaged");
@@ -359,11 +368,14 @@ bool read_all(HANDLE file, Frame& last, uint64_t& count, std::string* error) {
 }
 bool identity_matches(HANDLE file, const std::wstring& path, std::string* error) {
     auto actual = path_of(file);
-    wchar_t full[32768]{};
-    const DWORD size = GetFullPathNameW(path.c_str(), static_cast<DWORD>(std::size(full)), full, nullptr);
-    if (actual.empty() || !size || size >= std::size(full))
+    const DWORD required = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+    if (actual.empty() || !required)
         return fail(error, "cannot verify the uninstall lifecycle journal path identity");
-    std::wstring expected(full, size);
+    std::vector<wchar_t> full(static_cast<size_t>(required) + 1);
+    const DWORD size = GetFullPathNameW(path.c_str(), static_cast<DWORD>(full.size()), full.data(), nullptr);
+    if (!size || size >= full.size())
+        return fail(error, "cannot verify the uninstall lifecycle journal path identity");
+    std::wstring expected(full.data(), size);
     const auto strip_extended = [](std::wstring& value) {
         if (value.starts_with(L"\\\\?\\UNC\\")) value = L"\\\\" + value.substr(8);
         else if (value.starts_with(L"\\\\?\\")) value.erase(0, 4);
@@ -372,6 +384,69 @@ bool identity_matches(HANDLE file, const std::wstring& path, std::string* error)
     if (CompareStringOrdinal(actual.c_str(), -1, expected.c_str(), -1, TRUE) != CSTR_EQUAL)
         return fail(error, "uninstall lifecycle path changed while opening its journal");
     return file_and_parent_trusted(file, error);
+}
+bool staged_path(const std::wstring& destination, std::wstring& staged, std::string* error) {
+    std::array<BYTE, 16> random{};
+    if (BCryptGenRandom(nullptr, random.data(), static_cast<ULONG>(random.size()),
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+        return fail(error, "cannot generate a unique temporary journal name");
+    static constexpr wchar_t hex[] = L"0123456789abcdef";
+    staged = (std::filesystem::path(destination).parent_path() / L".chast-stage-").wstring();
+    for (const BYTE byte : random) {
+        staged.push_back(hex[byte >> 4]);
+        staged.push_back(hex[byte & 15]);
+    }
+    return true;
+}
+HANDLE create_staged_machine_state_file(const std::wstring& destination, std::wstring& staged,
+    std::string* error) {
+    const auto directory = std::filesystem::path(destination).parent_path().wstring();
+    if (!machine_state_directory_trusted(directory, error)) return INVALID_HANDLE_VALUE;
+    for (unsigned attempt = 0; attempt != 8; ++attempt) {
+        if (!staged_path(destination, staged, error)) return INVALID_HANDLE_VALUE;
+        HANDLE file = CreateFileW(staged.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE | READ_CONTROL |
+            WRITE_DAC | WRITE_OWNER, FILE_SHARE_READ, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            const DWORD code = GetLastError();
+            if (code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS) continue;
+            const std::string detail = "cannot create a unique staged journal in the protected state directory (Windows error " +
+                std::to_string(code) + ")";
+            fail(error, detail.c_str());
+            return INVALID_HANDLE_VALUE;
+        }
+        if (!identity_matches(file, staged, error) || !harden_machine_state_file_handle(file, staged, error)) {
+            CloseHandle(file);
+            DeleteFileW(staged.c_str());
+            return INVALID_HANDLE_VALUE;
+        }
+        return file;
+    }
+    fail(error, "cannot allocate a unique staged journal name");
+    return INVALID_HANDLE_VALUE;
+}
+void discard_staged_machine_state_file(HANDLE file, const std::wstring& staged) {
+    if (file && file != INVALID_HANDLE_VALUE) {
+        FILE_DISPOSITION_INFO disposition{TRUE};
+        SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition));
+    } else if (!staged.empty()) {
+        DeleteFileW(staged.c_str());
+    }
+}
+bool publish_staged_machine_state_file(HANDLE file, const std::wstring& staged,
+    const std::wstring& destination, std::string* error) {
+    if (!identity_matches(file, staged, error) || !FlushFileBuffers(file))
+        return fail(error, "cannot verify and flush the staged journal before publication");
+    std::vector<BYTE> storage(sizeof(FILE_RENAME_INFO) + (destination.size() + 1) * sizeof(wchar_t));
+    auto* rename = reinterpret_cast<FILE_RENAME_INFO*>(storage.data());
+    rename->ReplaceIfExists = FALSE;
+    rename->RootDirectory = nullptr;
+    rename->FileNameLength = static_cast<DWORD>(destination.size() * sizeof(wchar_t));
+    std::copy(destination.c_str(), destination.c_str() + destination.size() + 1, rename->FileName);
+    if (!SetFileInformationByHandle(file, FileRenameInfo, rename, static_cast<DWORD>(storage.size())) ||
+        !identity_matches(file, destination, error))
+        return fail(error, "cannot atomically publish the staged journal without replacing existing recovery state");
+    return true;
 }
 bool make_ack(DisplayDriverLifecycleAcknowledgment& ack, std::string* error) {
     unsigned char raw[16]{};
@@ -405,16 +480,20 @@ bool make_ack(DisplayDriverLifecycleAcknowledgment& ack, std::string* error) {
 bool append(HANDLE file, Frame& frame, uint64_t sequence, std::string* error) {
     const bool legacy = frame.magic == kMagicV1;
     frame.sequence = sequence;
-    FrameV1 old{};
-    FrameV2 previous{};
     const void* data = &frame;
     DWORD size = sizeof(frame);
+    std::unique_ptr<FrameV1> old_storage;
+    std::unique_ptr<FrameV2> previous_storage;
     if (legacy) {
+        old_storage = std::make_unique<FrameV1>();
+        auto& old = *old_storage;
         old.sequence = sequence;
         std::copy(std::begin(frame.operation_id), std::end(frame.operation_id), old.operation_id);
         old.phase = frame.phase; old.baseline = frame.baseline; old.observed = frame.observed; old.audit = frame.audit;
         old.checksum = checksum(old); data = &old; size = sizeof(old);
     } else if (frame.magic == kMagicV2) {
+        previous_storage = std::make_unique<FrameV2>();
+        auto& previous = *previous_storage;
         previous.sequence = sequence;
         std::copy(std::begin(frame.operation_id), std::end(frame.operation_id), previous.operation_id);
         previous.phase = frame.phase; previous.baseline = frame.baseline; previous.observed = frame.observed;
@@ -706,7 +785,8 @@ std::string new_display_driver_lifecycle_id(std::string* error) {
 
 HANDLE create_display_driver_lifecycle_store(const std::wstring& path, const std::string& operation_id,
     const VirtualDisplayProbe& baseline, std::string* error, const DisplayDriverRestoreBaseline* restore_baseline) {
-    Frame initial{};
+    auto initial_storage = std::make_unique<Frame>();
+    auto& initial = *initial_storage;
     if (restore_baseline && !pack_restore(baseline, *restore_baseline, initial.restore)) {
         fail(error, "cannot persist an incomplete uninstall restore baseline");
         return INVALID_HANDLE_VALUE;
@@ -743,19 +823,19 @@ HANDLE create_display_driver_lifecycle_store(const std::wstring& path, const std
         fail(error, "cannot inspect the durable driver command journal");
         return INVALID_HANDLE_VALUE;
     }
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE | READ_CONTROL |
-        WRITE_DAC | WRITE_OWNER, FILE_SHARE_READ, nullptr, CREATE_NEW,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        fail(error, "cannot create the exclusive uninstall lifecycle journal; another operation may be pending");
-        return file;
-    }
-    if (!identity_matches(file, path, error) || !harden_machine_state_file_handle(file, path, error)) {
-        CloseHandle(file); return INVALID_HANDLE_VALUE;
-    }
+    std::wstring staged;
+    HANDLE file = create_staged_machine_state_file(path, staged, error);
+    if (file == INVALID_HANDLE_VALUE) return file;
     if (!copy(initial.operation_id, sizeof(initial.operation_id), operation_id) ||
         !pack_display_inventory(baseline, initial.baseline) || !pack_display_inventory(baseline, initial.observed) ||
-        !append(file, initial, 1, error)) { CloseHandle(file); return INVALID_HANDLE_VALUE; }
+        !append(file, initial, 1, error)) {
+        discard_staged_machine_state_file(file, staged);
+        CloseHandle(file); return INVALID_HANDLE_VALUE;
+    }
+    if (!publish_staged_machine_state_file(file, staged, path, error)) {
+        discard_staged_machine_state_file(file, staged);
+        CloseHandle(file); return INVALID_HANDLE_VALUE;
+    }
     return file;
 }
 
@@ -790,7 +870,9 @@ HANDLE open_display_driver_lifecycle_store(const std::wstring& path, const std::
 }
 
 bool load_display_driver_lifecycle_store(HANDLE file, DisplayDriverLifecycleState& out, std::string* error) {
-    Frame frame{}; uint64_t count = 0;
+    auto frame_storage = std::make_unique<Frame>();
+    auto& frame = *frame_storage;
+    uint64_t count = 0;
     if (!read_all(file, frame, count, error)) return false;
     if (!inventory_valid(frame.baseline, out.baseline) || !inventory_valid(frame.observed, out.observed))
         return fail(error, "uninstall lifecycle inventory could not be decoded");
@@ -848,7 +930,9 @@ bool append_display_driver_lifecycle_store(HANDLE file, DisplayDriverLifecyclePh
     const VirtualDisplayProbe& observed, std::string* error,
     const DisplayDriverLifecycleAcknowledgment* acknowledgment) {
     if (!display_driver_compensation_disk_idle(error)) return false;
-    Frame last{}; uint64_t count = 0;
+    auto last_storage = std::make_unique<Frame>();
+    auto& last = *last_storage;
+    uint64_t count = 0;
     if (!read_all(file, last, count, error) || count >= 4 ||
         !same_virtual_display_inventory(observed, observed) || observed.scan_error.size())
         return fail(error, "cannot append an incomplete uninstall lifecycle observation");
@@ -862,7 +946,8 @@ bool append_display_driver_lifecycle_store(HANDLE file, DisplayDriverLifecyclePh
     if (!allowed) return fail(error, "uninstall lifecycle phase transition is invalid");
     VirtualDisplayProbe baseline;
     if (!inventory_valid(last.baseline, baseline)) return fail(error, "uninstall lifecycle baseline is invalid");
-    Frame next = last;
+    auto next_storage = std::make_unique<Frame>(last);
+    auto& next = *next_storage;
     next.phase = phase;
     if (!pack_display_inventory(observed, next.observed)) return fail(error, "cannot encode uninstall lifecycle observation");
     if (phase == DisplayDriverLifecyclePhase::StopConfirmed) {
@@ -1100,12 +1185,14 @@ static_assert(offsetof(CompensationFrame, execution) == offsetof(CompensationFra
 static_assert(offsetof(CompensationFrame, desktop_execution) == offsetof(CompensationFrameV2, checksum));
 uint64_t frame_checksum(const CompensationFrame& frame) {
     if (frame.magic == kCompensationMagicV2) {
-        CompensationFrameV2 old{};
+        auto old_storage = std::make_unique<CompensationFrameV2>();
+        auto& old = *old_storage;
         std::memcpy(&old, &frame, offsetof(CompensationFrameV2, checksum));
         return checksum(old);
     }
     if (frame.magic != kCompensationMagicV1) return checksum(frame);
-    CompensationFrameV1 legacy{};
+    auto legacy_storage = std::make_unique<CompensationFrameV1>();
+    auto& legacy = *legacy_storage;
     std::memcpy(&legacy, &frame, offsetof(CompensationFrameV1, checksum));
     return checksum(legacy);
 }
@@ -1272,6 +1359,10 @@ bool validate_frame(const CompensationFrame& frame, const CompensationFrame* pre
         (before == Phase::AdapterDrained && after == Phase::AdapterConfirmed && frame.adapter_index == previous->adapter_index) ||
         (before == Phase::OutputsIntent && after == Phase::OutputsDrained) ||
         (before == Phase::OutputsDrained && after == Phase::OutputsConfirmed) ||
+        (before == Phase::OutputsDrained && after == Phase::OutputsIntent &&
+            previous->desktop_execution.recorded && previous->desktop_execution.receipt_valid &&
+            previous->desktop_execution.submission == static_cast<UINT>(DisplayLayoutRestoreSubmission::NotSubmitted) &&
+            !previous->desktop_execution.system_error) ||
         (before == Phase::OutputsConfirmed && after == Phase::LayoutIntent) ||
         (before == Phase::LayoutIntent && after == Phase::LayoutDrained) ||
         (before == Phase::LayoutDrained && after == Phase::LayoutConfirmed) ||
@@ -1330,15 +1421,18 @@ bool read_compensation(HANDLE file, HANDLE lifecycle, CompensationFrame& last, u
         return fail(error, "compensation journal version or frame size is invalid");
     const auto count = static_cast<uint64_t>(size.QuadPart / frame_bytes);
     for (uint64_t i = 0; i < count; ++i) {
-        CompensationFrame frame{};
+        auto frame_storage = std::make_unique<CompensationFrame>();
+        auto& frame = *frame_storage;
         DWORD read = 0;
         if (legacy) {
-            CompensationFrameV1 old{};
+            auto old_storage = std::make_unique<CompensationFrameV1>();
+            auto& old = *old_storage;
             if (!ReadFile(file, &old, sizeof(old), &read, nullptr) || read != sizeof(old)) return false;
             std::memcpy(&frame, &old, offsetof(CompensationFrameV1, checksum));
             frame.checksum = old.checksum;
         } else if (v2) {
-            CompensationFrameV2 old{};
+            auto old_storage = std::make_unique<CompensationFrameV2>();
+            auto& old = *old_storage;
             if (!ReadFile(file, &old, sizeof(old), &read, nullptr) || read != sizeof(old)) return false;
             std::memcpy(&frame, &old, offsetof(CompensationFrameV2, checksum)); frame.checksum = old.checksum;
         } else if (!ReadFile(file, &frame, sizeof(frame), &read, nullptr) || read != sizeof(frame)) return false;
@@ -1350,11 +1444,13 @@ bool read_compensation(HANDLE file, HANDLE lifecycle, CompensationFrame& last, u
 bool write_compensation(HANDLE file, const CompensationFrame& frame, std::string* error) {
     LARGE_INTEGER end{};
     DWORD written = 0;
-    CompensationFrameV2 old{};
     const void* data = &frame; DWORD bytes = sizeof(frame);
+    std::unique_ptr<CompensationFrameV2> old_storage;
     if (frame.magic == kCompensationMagicV2) {
+        old_storage = std::make_unique<CompensationFrameV2>();
+        auto& old = *old_storage;
         std::memcpy(&old, &frame, offsetof(CompensationFrameV2, checksum)); old.checksum = frame.checksum;
-        data = &old; bytes = sizeof(old);
+        data = old_storage.get(); bytes = sizeof(old);
     }
     return (SetFilePointerEx(file, end, nullptr, FILE_END) &&
         WriteFile(file, data, bytes, &written, nullptr) && written == bytes &&
@@ -1398,9 +1494,11 @@ HANDLE authorize_display_driver_compensation_store(HANDLE lifecycle, const std::
         !display_driver_compensation_disk_idle(error) || !display_driver_command_disk_idle(error)) return INVALID_HANDLE_VALUE;
     DisplayUninstallDesktopContext before;
     if (!read_display_uninstall_context(before, error)) return INVALID_HANDLE_VALUE;
-    Frame source{};
+    auto source_storage = std::make_unique<Frame>();
+    auto& source = *source_storage;
     DisplayDriverLifecycleState original;
-    CompensationFrame initial{};
+    auto initial_storage = std::make_unique<CompensationFrame>();
+    auto& initial = *initial_storage;
     DisplayDriverLifecycleAcknowledgment decision;
     DisplayDriverCompensationAssessment assessment;
     if (!source_state(lifecycle, source, original, error) || !context_matches(original, before, error)) return INVALID_HANDLE_VALUE;
@@ -1419,15 +1517,14 @@ HANDLE authorize_display_driver_compensation_store(HANDLE lifecycle, const std::
     uint32_t confirmed = 0;
     if (!validate_frame(initial, nullptr, source, original, confirmed, error) ||
         !current_context_matches(original, error)) return INVALID_HANDLE_VALUE;
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
-        FILE_SHARE_READ, nullptr, CREATE_NEW,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        fail(error, "cannot exclusively create the compensation journal; preserve existing recovery state");
-        return file;
+    std::wstring staged;
+    HANDLE file = create_staged_machine_state_file(path, staged, error);
+    if (file == INVALID_HANDLE_VALUE) return file;
+    if (!write_compensation(file, initial, error) ||
+        !publish_staged_machine_state_file(file, staged, path, error)) {
+        discard_staged_machine_state_file(file, staged);
+        CloseHandle(file); return INVALID_HANDLE_VALUE;
     }
-    if (!harden_machine_state_file_handle(file, path, error) || !identity_matches(file, path, error) ||
-        !write_compensation(file, initial, error)) { CloseHandle(file); return INVALID_HANDLE_VALUE; }
     return file;
 }
 HANDLE open_display_driver_compensation_store(HANDLE lifecycle, const std::string& operation_id, std::string* error) {
@@ -1446,8 +1543,10 @@ HANDLE open_display_driver_compensation_store(HANDLE lifecycle, const std::strin
         fail(error, "compensation journal is absent, inaccessible or still owned by another writer");
         return file;
     }
-    CompensationFrame frame{};
-    Frame source{};
+    auto frame_storage = std::make_unique<CompensationFrame>();
+    auto& frame = *frame_storage;
+    auto source_storage = std::make_unique<Frame>();
+    auto& source = *source_storage;
     DisplayDriverLifecycleState original;
     uint32_t confirmed = 0;
     if (!read_compensation(file, lifecycle, frame, confirmed, source, original, error) ||
@@ -1466,8 +1565,10 @@ bool load_display_driver_compensation_store(HANDLE file, HANDLE lifecycle,
     using namespace compensation_detail;
     out = {};
     if (error) error->clear();
-    CompensationFrame frame{};
-    Frame source{};
+    auto frame_storage = std::make_unique<CompensationFrame>();
+    auto& frame = *frame_storage;
+    auto source_storage = std::make_unique<Frame>();
+    auto& source = *source_storage;
     DisplayDriverLifecycleState original;
     uint32_t confirmed = 0;
     if (!read_compensation(file, lifecycle, frame, confirmed, source, original, error)) return false;
@@ -1494,15 +1595,18 @@ bool append_display_driver_compensation_store(HANDLE file, HANDLE lifecycle,
         !display_driver_finalization_disk_idle(error) || !display_driver_command_disk_idle(error)) return false;
     DisplayUninstallDesktopContext before;
     if (!read_display_uninstall_context(before, error)) return false;
-    CompensationFrame last{};
-    Frame source{};
+    auto last_storage = std::make_unique<CompensationFrame>();
+    auto& last = *last_storage;
+    auto source_storage = std::make_unique<Frame>();
+    auto& source = *source_storage;
     DisplayDriverLifecycleState original;
     uint32_t confirmed = 0;
     if (!read_compensation(file, lifecycle, last, confirmed, source, original, error) ||
         !context_matches(original, before, error) || !original_actor(last, error)) return false;
     if (last.magic != kCompensationMagic && (last.magic != kCompensationMagicV2 || !adapter_phase(phase)))
         return fail(error, "legacy compensation is observation-only; missing request evidence cannot be upgraded");
-    CompensationFrame next = last;
+    auto next_storage = std::make_unique<CompensationFrame>(last);
+    auto& next = *next_storage;
     next.sequence = last.sequence + 1; next.previous_checksum = last.checksum;
     next.phase = phase; next.adapter_index = adapter_index;
     if (phase == Phase::AdapterDrained) {
@@ -1595,7 +1699,10 @@ void publish_result(const Receipt& receipt, bool retired, DisplayDriverCompensat
 }
 bool verify_journals(HANDLE lifecycle, HANDLE compensation, const std::wstring& lifecycle_path, const std::wstring& compensation_path,
     const Receipt& receipt, std::string* error) {
-    compensation_detail::CompensationFrame last{}; Frame source{};
+    auto last_storage = std::make_unique<compensation_detail::CompensationFrame>();
+    auto& last = *last_storage;
+    auto source_storage = std::make_unique<Frame>();
+    auto& source = *source_storage;
     DisplayDriverLifecycleState original; uint32_t confirmed = 0;
     if (!compensation_detail::read_compensation(compensation, lifecycle, last, confirmed, source, original, error, compensation_path, lifecycle_path) ||
         last.magic != compensation_detail::kCompensationMagic || last.phase != DisplayDriverCompensationPhase::RollbackVerified ||
@@ -1673,7 +1780,10 @@ bool finalize_display_driver_compensation_store(HANDLE file, HANDLE lifecycle,
     const auto pending = display_driver_finalization_pending_path();
     if (!gate.acquire(std::filesystem::path(pending).parent_path().wstring(), error, true) ||
         !display_driver_finalization_disk_idle(error) || !display_driver_command_disk_idle(error)) return false;
-    compensation_detail::CompensationFrame last{}; Frame source{};
+    auto last_storage = std::make_unique<compensation_detail::CompensationFrame>();
+    auto& last = *last_storage;
+    auto source_storage = std::make_unique<Frame>();
+    auto& source = *source_storage;
     DisplayDriverLifecycleState original; uint32_t confirmed = 0;
     if (!compensation_detail::read_compensation(file, lifecycle, last, confirmed, source, original, error) ||
         last.magic != compensation_detail::kCompensationMagic || last.phase != DisplayDriverCompensationPhase::RollbackVerified ||
@@ -1693,16 +1803,22 @@ bool finalize_display_driver_compensation_store(HANDLE file, HANDLE lifecycle,
     receipt.checksum = checksum(receipt);
     if (!receipt_valid(receipt, operation, error) || !compensation_detail::current_context_matches(original, error)) return false;
     LifecycleHandle marker;
-    marker.value = CreateFileW(pending.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
-        FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
-    if (marker.value == INVALID_HANDLE_VALUE) return fail(error, "cannot create a unique joint finalization receipt");
+    std::wstring staged;
+    marker.value = create_staged_machine_state_file(pending, staged, error);
+    if (marker.value == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
-    if (!harden_machine_state_file_handle(marker.value, pending, error) || !identity_matches(marker.value, pending, error) ||
-        !WriteFile(marker.value, &receipt, sizeof(receipt), &written, nullptr) || written != sizeof(receipt) || !FlushFileBuffers(marker.value))
+    if (!WriteFile(marker.value, &receipt, sizeof(receipt), &written, nullptr) ||
+        written != sizeof(receipt) || !FlushFileBuffers(marker.value)) {
+        discard_staged_machine_state_file(marker.value, staged);
         return fail(error, "cannot durably publish rollback finalization; preserve the marker and both original journals");
+    }
     Receipt verified;
-    if (!read_receipt(marker.value, pending, operation, verified, error) || !verify_journals(lifecycle, file,
-        display_driver_lifecycle_pending_path(), display_driver_compensation_pending_path(), verified, error)) return false;
+    if (!read_receipt(marker.value, staged, operation, verified, error) || !verify_journals(lifecycle, file,
+        display_driver_lifecycle_pending_path(), display_driver_compensation_pending_path(), verified, error) ||
+        !publish_staged_machine_state_file(marker.value, staged, pending, error)) {
+        discard_staged_machine_state_file(marker.value, staged);
+        return false;
+    }
     publish_result(verified, false, result);
     return archive_remaining(marker.value, lifecycle, file, false, false, verified, result, error);
 }
@@ -1809,7 +1925,11 @@ bool verify(const Record& record, HANDLE lifecycle, HANDLE compensation, HANDLE 
     const std::string& operation, const std::string& decision, const std::string& transaction, bool allow_progress,
     DisplayDriverRecoveryBinding& binding, std::string* error) {
     DisplayDriverRecoveryBinding candidate;
-    compensation_detail::CompensationFrame frame{}; Frame original_frame{}; DisplayDriverLifecycleState original;
+    auto frame_storage = std::make_unique<compensation_detail::CompensationFrame>();
+    auto& frame = *frame_storage;
+    auto original_frame_storage = std::make_unique<Frame>();
+    auto& original_frame = *original_frame_storage;
+    DisplayDriverLifecycleState original;
     if (!decode(record, candidate, error) || candidate.operation_id != operation || candidate.authorization.decision_id != decision ||
         candidate.recovery.identity.transaction_id != transaction || candidate.recovery.identity.kind != kind ||
         !source(lifecycle, compensation, operation, decision, frame, original_frame, original, error) || frame.sequence < record.sequence ||
@@ -1825,7 +1945,9 @@ bool verify(const Record& record, HANDLE lifecycle, HANDLE compensation, HANDLE 
         (!allow_progress && compensation_now.bytes != record.compensation.bytes))
         return fail(error, "desktop binding source journals were replaced, truncated or changed");
     LARGE_INTEGER position{}; position.QuadPart = static_cast<LONGLONG>(record.compensation.bytes - sizeof(frame));
-    DWORD read = 0; compensation_detail::CompensationFrame bound{};
+    DWORD read = 0;
+    auto bound_storage = std::make_unique<compensation_detail::CompensationFrame>();
+    auto& bound = *bound_storage;
     if (!SetFilePointerEx(compensation, position, nullptr, FILE_BEGIN) || !ReadFile(compensation, &bound, sizeof(bound), &read, nullptr) ||
         read != sizeof(bound) || bound.sequence != record.sequence || bound.checksum != record.compensation.last_checksum ||
         !validate_display_recovery_reference(recovery, recovery_path(kind), candidate.recovery, allow_progress, error))
@@ -1855,7 +1977,11 @@ bool bind_display_driver_recovery_reference(HANDLE lifecycle, HANDLE compensatio
     DisplayDriverRecoveryBinding& binding, std::string* error) {
     binding = {}; if (error) error->clear();
     using namespace compensation_binding_detail;
-    compensation_detail::CompensationFrame frame{}; Frame original_frame{}; DisplayDriverLifecycleState original;
+    auto frame_storage = std::make_unique<compensation_detail::CompensationFrame>();
+    auto& frame = *frame_storage;
+    auto original_frame_storage = std::make_unique<Frame>();
+    auto& original_frame = *original_frame_storage;
+    DisplayDriverLifecycleState original;
     DisplayRecoveryReference reference;
     if (recovery_path(kind).empty() || !source(lifecycle, compensation, operation, decision, frame, original_frame, original, error) ||
         !capture_display_recovery_reference(recovery, recovery_path(kind), kind, reference, error) ||
@@ -1881,13 +2007,16 @@ bool bind_display_driver_recovery_reference(HANDLE lifecycle, HANDLE compensatio
     DisplayDriverRecoveryBinding checked;
     if (!verify(record, lifecycle, compensation, recovery, kind, operation, decision, reference.identity.transaction_id, false, checked, error)) return false;
     LifecycleHandle file;
-    file.value = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC, FILE_SHARE_READ, nullptr,
-        CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
+    std::wstring staged;
+    file.value = create_staged_machine_state_file(path, staged, error);
     DWORD written = 0;
-    if (file.value == INVALID_HANDLE_VALUE || !harden_machine_state_file_handle(file.value, path, error) ||
-        !identity_matches(file.value, path, error) || !WriteFile(file.value, &record, sizeof(record), &written, nullptr) ||
-        written != sizeof(record) || !FlushFileBuffers(file.value))
+    if (file.value == INVALID_HANDLE_VALUE) return false;
+    if (!WriteFile(file.value, &record, sizeof(record), &written, nullptr) ||
+        written != sizeof(record) || !FlushFileBuffers(file.value) ||
+        !publish_staged_machine_state_file(file.value, staged, path, error)) {
+        discard_staged_machine_state_file(file.value, staged);
         return fail(error, "desktop binding publication failed; preserve any existing partial record");
+    }
     if (!verify(record, lifecycle, compensation, recovery, kind, operation, decision, reference.identity.transaction_id, false, checked, error)) return false;
     binding = std::move(checked); return true;
 }

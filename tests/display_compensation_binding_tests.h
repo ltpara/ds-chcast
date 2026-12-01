@@ -131,8 +131,10 @@ void compensation_binding_tests() {
         auto& source = f.prepared.source;
         chast::DisplayDriverRecoveryBinding first, reopened;
         const auto decision = f.decision();
-        require(chast::bind_display_driver_recovery_reference(source.lifecycle.value, source.compensation.value,
-            f.topology.value, chast::DisplayRecoveryKind::Topology, source.operation, decision, first, &source.error) &&
+        const bool bound = chast::bind_display_driver_recovery_reference(source.lifecycle.value, source.compensation.value,
+            f.topology.value, chast::DisplayRecoveryKind::Topology, source.operation, decision, first, &source.error);
+        if (!bound) std::printf("CDB1 bind failed: %s\n", source.error.c_str());
+        require(bound &&
             first.operation_id == source.operation && first.authorization.decision_id == decision &&
             first.recovery == f.topology_reference,
             "publish CDB1 only for the original operation, CDC3 decision and exact desktop prefix");

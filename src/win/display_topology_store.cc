@@ -2,11 +2,13 @@
 #include "win/display_topology_store.h"
 
 #include <aclapi.h>
+#include <bcrypt.h>
 #include <sddl.h>
 #include <algorithm>
 #include <array>
 #include <filesystem>
 #include <limits>
+#include <string_view>
 #include <vector>
 
 namespace chast {
@@ -254,6 +256,60 @@ std::wstring path_from_handle(HANDLE file) {
     if (path.starts_with(L"\\\\?\\")) path.erase(0, 4);
     return path;
 }
+
+bool staged_destination(HANDLE file, std::wstring& staged, std::wstring& destination) {
+    staged = path_from_handle(file);
+    constexpr std::wstring_view marker = L".chast-stage-";
+    const auto marker_at = staged.rfind(marker);
+    if (marker_at == std::wstring::npos || marker_at == 0 || staged.size() - marker_at != marker.size() + 32)
+        return false;
+    for (size_t i = marker_at + marker.size(); i < staged.size(); ++i) {
+        const wchar_t c = staged[i];
+        if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return false;
+    }
+    destination.assign(staged.data(), marker_at);
+    return true;
+}
+
+bool publish_staged(HANDLE file, std::string* error) {
+    std::wstring staged, destination;
+    if (!staged_destination(file, staged, destination)) return true;
+    if (!FlushFileBuffers(file)) return fail(error, "cannot flush the first complete topology journal frame", GetLastError());
+    const size_t storage_size = sizeof(FILE_RENAME_INFO) + (destination.size() + 1) * sizeof(wchar_t);
+    if (storage_size > MAXDWORD) return fail(error, "topology journal destination path is too long");
+    std::vector<uint8_t> storage(storage_size);
+    auto* rename = reinterpret_cast<FILE_RENAME_INFO*>(storage.data());
+    rename->ReplaceIfExists = FALSE;
+    rename->RootDirectory = nullptr;
+    rename->FileNameLength = static_cast<DWORD>(destination.size() * sizeof(wchar_t));
+    std::copy(destination.c_str(), destination.c_str() + destination.size() + 1, rename->FileName);
+    if (!SetFileInformationByHandle(file, FileRenameInfo, rename, static_cast<DWORD>(storage.size())))
+        return fail(error, "cannot atomically publish the first complete topology journal frame", GetLastError());
+    return validate_display_topology_store_handle(file, destination, error);
+}
+
+bool create_staged_path(const std::wstring& destination, std::wstring& staged, std::string* error) {
+    static constexpr wchar_t hex[] = L"0123456789abcdef";
+    for (unsigned attempt = 0; attempt != 8; ++attempt) {
+        std::array<uint8_t, 16> random{};
+        if (BCryptGenRandom(nullptr, random.data(), static_cast<ULONG>(random.size()),
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+            return fail(error, "cannot generate a unique staged topology journal name");
+        staged = destination + L".chast-stage-";
+        for (const uint8_t byte : random) {
+            staged.push_back(hex[byte >> 4]);
+            staged.push_back(hex[byte & 15]);
+        }
+        const DWORD attributes = GetFileAttributesW(destination.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES)
+            return fail(error, "a topology journal is already pending");
+        const DWORD inspect = GetLastError();
+        if (inspect != ERROR_FILE_NOT_FOUND && inspect != ERROR_PATH_NOT_FOUND)
+            return fail(error, "cannot inspect the final topology journal path", inspect);
+        return true;
+    }
+    return fail(error, "cannot allocate a unique staged topology journal name");
+}
 } // namespace
 
 std::wstring display_topology_store_path() {
@@ -281,16 +337,29 @@ HANDLE create_display_topology_store(const std::wstring& path, std::string* erro
     PSECURITY_DESCRIPTOR descriptor = security_descriptor(sid);
     if (!descriptor) { fail(error, "cannot build topology journal ACL", GetLastError()); return INVALID_HANDLE_VALUE; }
     SECURITY_ATTRIBUTES attributes{sizeof(attributes), descriptor, FALSE};
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE | READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ, &attributes, CREATE_NEW,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
-    const DWORD code = GetLastError();
+    HANDLE file = INVALID_HANDLE_VALUE;
+    std::wstring staged;
+    for (unsigned attempt = 0; attempt != 8; ++attempt) {
+        if (!create_staged_path(path, staged, error)) break;
+        file = CreateFileW(staged.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE | READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, &attributes, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
+        if (file != INVALID_HANDLE_VALUE) break;
+        const DWORD code = GetLastError();
+        if (code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS) continue;
+        fail(error, "cannot create a staged topology journal in the protected state directory", code);
+        break;
+    }
     LocalFree(descriptor);
     if (file == INVALID_HANDLE_VALUE) {
-        fail(error, "cannot create an exclusive topology journal; recovery may already be pending", code);
+        if (error && error->empty()) fail(error, "cannot allocate a unique staged topology journal name");
         return INVALID_HANDLE_VALUE;
     }
-    if (!secure_object(file, false, sid, error)) { CloseHandle(file); return INVALID_HANDLE_VALUE; }
+    if (!secure_object(file, false, sid, error)) {
+        CloseHandle(file);
+        DeleteFileW(staged.c_str());
+        return INVALID_HANDLE_VALUE;
+    }
     return file;
 }
 
@@ -369,7 +438,8 @@ bool append_display_topology_record(HANDLE file, DisplayTopologyRecordKind kind,
     header.sequence = records.empty() ? 1 : records.back().sequence + 1;
     header.checksum = checksum(header, static_cast<const uint8_t*>(payload));
     const bool written = write_exact(file, &header, sizeof(header), error) &&
-        write_exact(file, payload, static_cast<DWORD>(size), error) && FlushFileBuffers(file);
+        write_exact(file, payload, static_cast<DWORD>(size), error) && FlushFileBuffers(file) &&
+        publish_staged(file, error);
     if (!written && error && error->empty()) *error = "cannot flush the topology journal";
     unlock(file, overlapped);
     return written;

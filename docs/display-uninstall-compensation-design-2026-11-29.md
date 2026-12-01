@@ -513,3 +513,22 @@ CDC3 记录补偿决定、每个动作的意图、进程树结束、独立效果
 隔离回归新增 CUT2-only 唯一/缺失/错 adapter/歧义映射，并验证 CPM1-only reservation 无需 CVD6 也会返回原输出身份；CVD6 一致、错 target、无交集交叉映射既有用例继续通过。Release `persistent_display_mode` **1/1 PASS（8.74 秒）**、`display_compensation_run` **1/1 PASS（10.08 秒）**、`display_topology_recovery` **1/1 PASS（74.96 秒）**、`display_installer` **1/1 PASS（82.60 秒）**；相关三个 Release 测试目标构建成功。运行仅使用隔离日志与合成拓扑，未查询/写入真实显示、驱动或注册表，未提交/推送。
 
 后续：先决定联合结果是否加入可选 CVD6 交叉映射（含旧 CVD5/缺失/无交集的显式状态），再明确 CPM1 saved plane 的目标与多事务 disposition；未完成前不创建 CCO1 执行计划、不启动真实恢复。
+
+### 2026-12-02 静态审核修正与剩余边界
+
+针对 `d3ac469` 的静态审核，本轮补齐并验证以下可安全修正项：
+
+- **UAC 登录身份：**完整令牌统一使用其已验证的 linked limited token 身份；新增真实 `CreateRestrictedToken` 回归，确认托盘式受限令牌与提升恢复令牌解析到同一 SID、session 和 AuthenticationId。令牌配对不符时仍拒绝。
+- **日志首帧发布：**CDL/CDP/CDC/CCF 与 CTP（含 CVD6、CPM1、CDB1）都先在受保护目录创建随机暂存文件，完整首帧刷盘后才以不覆盖方式改名到 pending 名称。首帧前崩溃或 ACL 加固失败不会发布空 pending 文件；若最终名已有记录则发布失败并保留原记录。
+- **补偿启动：**进程映射、继承句柄、启动属性和已挂起 worker 均在写 Intent 前准备；写入并刷盘 Intent 后才恢复 worker。恢复失败或协调者在 Intent 后退出时，执行结果仍可能不明，继续保留 pending，禁止自动重放。
+- **输出探测：**适配器恢复后对缺席原输出最多进行三次只读探测，之后保留原决定，允许显式继续；该探测不提交显示设置。
+- **其他审核项：**卸载错误在后续日志读取成功时仍保留；大日志帧改由堆承载；空审计字段逐字段验证；ProgramData 使用 Known Folder API；abandon 参数加入帮助文本，且确认未知驱动命令后会继续独立的模式/拓扑恢复。
+
+定向 Windows Release 构建通过；`persistent_display_mode`、`display_installer`、`display_desktop_compensation`、`display_compensation_finalization`、`display_compensation_run`、`display_topology_recovery`、`display_topology_store` 共 **7/7 CTest 通过**（197.82 秒）。覆盖均为隔离日志、模拟拓扑或 token API；未执行真实驱动、显示设置或重启操作。
+
+仍有两项不能靠放宽检查安全关闭：
+
+1. **适配器重启后 LUID 改变：**布局恢复继续要求原 CCD route 与 PnP 身份精确一致。当前回归证明 LUID/source/target 路由变化会被拒绝，但没有稳定映射可证明新 route 就是同一输出。若要支持，需设计新的 CUT 格式保存输出到适配器 PnP 身份的关联、要求唯一映射，并在可回滚专用 Windows 设备上验证；此前保留 pending。
+2. **跨启动人工裁决：**BootId/login 不同的活动 CVD6/CPM1 事务仍不能恢复或归档，也没有覆盖这些日志的管理员 abandon 命令；pending 继续阻止新的显示事务。应另行设计按精确事务 ID 选择、逐日志保存不可变证据与审计决定、可中断续接且不隐式写显示设置的裁决流程。生命周期卸载的 `--acknowledge-abandoned-uninstall` 不构成此授权。
+
+补偿 Intent 刷盘后、worker 开始前若协调者被终止，磁盘记录无法证明设备调用未发生；这是有意保留的 fail-closed 边界。worker 对设备 API 的无限等待也仍可能长期持有独立监督资源；在没有可证明安全的中止/接管协议前，不将超时等同于动作未发生。

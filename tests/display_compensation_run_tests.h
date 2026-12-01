@@ -122,10 +122,16 @@ void compensation_run_tests() {
                 "timed-out coordinator independently drains and releases its exact resources");
             require(f.command() == chast::kVdisplayExitOk, "same explicit command continues only durable progress after a caller timeout");
         } else if (kind == "worker-failure") {
-            require(!success && !chast::display_driver_disk_idle(), "worker launch failure preserves an unresolved intent");
+            require(!success && !chast::display_driver_disk_idle() &&
+                state->effect_observed != static_cast<LONG>(DesktopPhase::AdapterIntent) &&
+                state->effect_observed != static_cast<LONG>(DesktopPhase::OutputsIntent) &&
+                state->effect_observed != static_cast<LONG>(DesktopPhase::LayoutIntent),
+                "worker creation failure leaves no durable action intent");
             const auto after = custody_launch_attempts;
-            require(f.command() == chast::kVdisplayExitInstall && custody_launch_attempts == after,
-                "another approval cannot replay the unresolved worker intent");
+            state->desktop_case = 101;
+            require(f.command() == chast::kVdisplayExitOk && chast::display_driver_disk_idle() &&
+                custody_launch_attempts == after + 2,
+                "the same authorization can safely retry after worker creation fails before the intent");
             continue;
         } else if (kind == "archive-failure") {
             require(!success && !chast::display_driver_disk_idle(), "partial archive failure is never reported as rollback success");

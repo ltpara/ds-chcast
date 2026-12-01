@@ -637,7 +637,7 @@ BOOL WINAPI execution_create_process(LPCWSTR, LPWSTR command, LPSECURITY_ATTRIBU
         InterlockedExchange(&state->checkpoint, 1);
         const auto deadline = GetTickCount64() + 10000;
         while (!state->effect_stage && GetTickCount64() < deadline) Sleep(10);
-        require(state->effect_stage != 0, "test runner controls the durable-intent-before-worker boundary");
+        require(state->effect_stage != 0, "test runner controls the suspended-worker-before-intent boundary");
     }
     wchar_t path[32768]{}; GetModuleFileNameW(nullptr, path, 32768);
     const std::wstring original = command;
@@ -862,6 +862,25 @@ struct StoreDirectory {
 void store_tests() {
     using chast::DisplayDriverAction;
     using chast::DisplayDriverEffectJournal;
+    {
+        chast::driver_store_detail::AcknowledgmentFields acknowledgment{};
+        constexpr char decision[] = "0123456789abcdef0123456789abcdef";
+        constexpr char actor[] = "S-1-5-21-1-2-3-1001";
+        constexpr char timestamp[] = "2026-12-01T00:00:00Z";
+        std::memcpy(acknowledgment.decision_id, decision, sizeof(decision));
+        std::memcpy(acknowledgment.actor_sid, actor, sizeof(actor));
+        std::memcpy(acknowledgment.acknowledged_at, timestamp, sizeof(timestamp));
+        DisplayDriverEffectJournal journal;
+        journal.action = DisplayDriverAction::Install;
+        journal.execution = 3;
+        acknowledgment.kind = 1;
+        require(!chast::driver_store_detail::acknowledgment_valid(acknowledgment, journal),
+            "reader rejects unchanged-install acknowledgment at an execution phase the writer cannot create");
+        journal.action = DisplayDriverAction::Stop;
+        acknowledgment.kind = 2;
+        require(chast::driver_store_detail::acknowledgment_valid(acknowledgment, journal),
+            "reader still accepts the separately audited drained-stop acknowledgment phase");
+    }
     unsigned index = 0;
     for (const auto* name : {L"prepared", L"intent", L"drained", L"terminal", L"torn", L"flush", L"corrupt", L"untrusted", L"hardlink", L"retire-retry"}) {
         StoreDirectory dir(++index);
@@ -1547,7 +1566,8 @@ void store_tests() {
             chast::display_driver_disk_idle(), "untrusted directory refusal creates no driver journal");
         deny_store_directory = false; deny_store_hardening = true;
         require(chast::create_display_driver_store(chast::display_driver_pending_path(), journal, &error) == INVALID_HANDLE_VALUE &&
-            !chast::display_driver_disk_idle(), "failed hardening retains the incomplete record as pending");
+            chast::display_driver_disk_idle() && GetFileAttributesW(chast::display_driver_pending_path().c_str()) == INVALID_FILE_ATTRIBUTES,
+            "failed hardening leaves no final pending journal to block future work");
         deny_store_hardening = false;
     }
     std::printf("driver journal filesystem scenarios: %u/%u PASS\n", index, index);
@@ -1815,6 +1835,23 @@ void lifecycle_store_tests() {
                 GetFileSizeEx(last.value, &final_size) && final_size.QuadPart == 2 * initial_size.QuadPart,
             "headless abandonment records only StopIntent and its audit decision, with no invented stop confirmation");
     }
+    {
+        StoreDirectory dir(++index);
+        const auto path = chast::display_driver_lifecycle_pending_path();
+        const auto baseline = driver_probe(chast::DisplayDriverAction::Stop, false);
+        std::string error;
+        deny_store_hardening = true;
+        const auto file = chast::create_display_driver_lifecycle_store(path, std::string(32, 'a'), baseline, &error);
+        deny_store_hardening = false;
+        WIN32_FIND_DATAW entry{};
+        const auto pattern = dir.root + L"\\chast\\.chast-stage-*";
+        HANDLE search = FindFirstFileW(pattern.c_str(), &entry);
+        const bool no_staging_file = search == INVALID_HANDLE_VALUE;
+        if (search != INVALID_HANDLE_VALUE) FindClose(search);
+        require(file == INVALID_HANDLE_VALUE && no_staging_file &&
+            GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES && chast::display_driver_disk_idle(),
+            "lifecycle hardening failure never publishes a partial pending journal");
+    }
     std::printf("uninstall lifecycle journal scenarios: %u/%u PASS\n", index, index);
 }
 chast::DisplayUninstallTopology uninstall_desktop_fixture() {
@@ -1862,6 +1899,45 @@ chast::DisplayUninstallTopology select_uninstall_outputs(const chast::DisplayUni
     return result;
 }
 void uninstall_desktop_tests() {
+    {
+        Handle token; token.value = nullptr;
+        require(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token.value) != FALSE,
+            "open the current process token for UAC identity normalization");
+        DWORD bytes = 0;
+        TOKEN_ELEVATION_TYPE elevation{};
+        require(GetTokenInformation(token.value, TokenElevationType, &elevation, sizeof(elevation), &bytes) != FALSE,
+            "read the current token elevation type");
+        chast::DisplayUninstallDesktopContext current;
+        std::string error;
+        require(chast::display_uninstall_topology_detail::read_token_context(token.value, current, &error),
+            "read the current token's normalized interactive identity");
+        Handle restricted;
+        require(CreateRestrictedToken(token.value, DISABLE_MAX_PRIVILEGE, 0, nullptr, 0, nullptr, 0, nullptr,
+                &restricted.value) != FALSE,
+            "derive the same kind of restricted token used by the tray host");
+        chast::DisplayUninstallDesktopContext restricted_context;
+        require(chast::display_uninstall_topology_detail::read_token_context(restricted.value, restricted_context, &error) &&
+            current.owner_sid == restricted_context.owner_sid && current.session_id == restricted_context.session_id &&
+            current.authentication_id == restricted_context.authentication_id,
+            "a restricted tray-host token and its elevated recovery token resolve to one logon identity");
+        if (elevation == TokenElevationTypeFull || elevation == TokenElevationTypeLimited) {
+            TOKEN_LINKED_TOKEN linked_info{};
+            require(GetTokenInformation(token.value, TokenLinkedToken, &linked_info, sizeof(linked_info), &bytes) != FALSE &&
+                linked_info.LinkedToken != nullptr, "obtain the matching UAC linked token");
+            Handle linked; linked.value = linked_info.LinkedToken;
+            TOKEN_ELEVATION_TYPE linked_elevation{};
+            require(GetTokenInformation(linked.value, TokenElevationType, &linked_elevation, sizeof(linked_elevation), &bytes) != FALSE &&
+                linked_elevation != elevation, "linked tokens have opposite UAC elevation types");
+            chast::DisplayUninstallDesktopContext paired;
+            require(chast::display_uninstall_topology_detail::read_token_context(linked.value, paired, &error) &&
+                current.owner_sid == paired.owner_sid && current.session_id == paired.session_id &&
+                current.authentication_id == paired.authentication_id,
+                "UAC full and filtered tokens normalize to one user, session and authentication identity");
+        } else {
+            require(elevation == TokenElevationTypeDefault,
+                "tokens outside the UAC full/limited pair use the default elevation type");
+        }
+    }
     const auto desktop = uninstall_desktop_fixture();
     unsigned count = 0;
     for (const std::string scenario : {"valid", "headless", "query-failed", "identity-failed", "context-failed",
@@ -2404,8 +2480,8 @@ void compensation_preparation_tests() {
         fail_store_flush = false;
         require(!authorized && !f.source.error.empty() && session_package_locked(),
             "authorization rechecks changed live state, owner thread and durable publication while retaining resources");
-        require(chast::display_driver_compensation_disk_idle() == (scenario != "flush"),
-            "only a failed attempted publication leaves a new compensation marker");
+        require(chast::display_driver_compensation_disk_idle(),
+            "failed authorization publication leaves no final compensation marker");
         chast::DisplayDriverCompensationObservation observed = f.source.observed;
         chast::DisplayDriverCompensationAssessment assessment;
         if (scenario != "other-thread" && scenario != "flush") require(!session->observe(observed, assessment, &f.source.error) &&
@@ -2686,7 +2762,7 @@ void compensation_custody_tests() {
 }
 bool execution_success(LONG scenario) {
     return scenario == 1 || scenario == 2 || scenario == 3 || scenario == 4 || scenario == 5 ||
-        scenario == 13 || scenario == 14 || scenario == 21 || scenario == 25;
+        scenario == 13 || scenario == 14 || scenario == 25;
 }
 int execution_owner() {
     Mapping map(map_name(), false); execution_test_mode = true;
@@ -2713,7 +2789,11 @@ int execution_owner() {
     if (state->compensation_case == 2 || state->compensation_case == 7 || state->compensation_case == 21) {
         require(until([] { return state->ownership_commits != 0; }), "runner controls only this fixture parent's death"); return 0;
     }
-    if (state->compensation_case == 3) { guard.reset(); InterlockedExchange(&state->result, 1); return 0; }
+    if (state->compensation_case == 3) {
+        require(until([] { return state->effect_observed == LONG(chast::DisplayDriverCompensationPhase::AdapterIntent); }),
+            "the original owner exits only after the action intent is durable");
+        guard.reset(); InterlockedExchange(&state->result, 1); return 0;
+    }
     if (state->compensation_case == 4) {
         require(guard->release_and_wait(10, &error) == chast::DisplayCompensationGuardWait::Pending,
             "bounded caller wait leaves adapter execution with its independent coordinator");
@@ -2770,10 +2850,10 @@ void compensation_execution_tests() {
             "owner reaches confirmed handoff or an unarmed timeout");
         if (state->guardian) helper.value = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, state->guardian);
         const bool before_worker = scenario == 21 || scenario == 22;
-        const bool has_api = scenario != 8 && scenario != 9 && scenario != 18 && scenario != 20 && scenario != 22 && scenario != 23 && scenario != 26 && scenario != 30;
+        const bool has_api = scenario != 8 && scenario != 9 && scenario != 18 && scenario != 20 && scenario != 21 && scenario != 22 && scenario != 23 && scenario != 26 && scenario != 30;
         if (before_worker) {
-            require(until([] { return state->checkpoint == 1; }) && state->effect_observed == LONG(Phase::AdapterIntent) && !state->commands,
-                "durable intent precedes worker creation and no API can run before it");
+            require(until([] { return state->checkpoint == 1; }) && state->effect_observed != LONG(Phase::AdapterIntent) && !state->commands,
+                "worker creation remains suspended before the durable intent and no API can run");
             stop(scenario == 21 ? GetProcessId(parent.value) : state->guardian);
             InterlockedExchange(&state->effect_stage, 1);
         }
@@ -2816,8 +2896,9 @@ void compensation_execution_tests() {
         require(f.source.lifecycle.value != INVALID_HANDLE_VALUE && f.source.compensation.value != INVALID_HANDLE_VALUE &&
             chast::load_display_driver_compensation_store(f.source.compensation.value, f.source.lifecycle.value, record, &f.source.error),
             "a fresh reader obtains the original bound compensation record after supervision releases");
-        const auto expected_phase = execution_success(scenario) || scenario == 11 ? Phase::AdapterConfirmed : scenario == 20 ? Phase::Authorized :
-            scenario == 6 || scenario == 7 || scenario == 8 || scenario == 9 || scenario == 22 || scenario == 24 || scenario == 31 || scenario == 33 ? Phase::AdapterIntent : Phase::AdapterDrained;
+        const auto expected_phase = execution_success(scenario) || scenario == 11 ? Phase::AdapterConfirmed :
+            scenario == 8 || scenario == 20 || scenario == 21 || scenario == 22 ? Phase::Authorized :
+            scenario == 6 || scenario == 7 || scenario == 9 || scenario == 24 || scenario == 31 || scenario == 33 ? Phase::AdapterIntent : Phase::AdapterDrained;
         if (record.phase != expected_phase) std::printf("phase actual=%u expected=%u error=%s\n", UINT(record.phase), UINT(expected_phase), f.source.error.c_str());
         require(record.phase == expected_phase && record.operation_id == f.source.operation && !chast::display_driver_compensation_disk_idle(),
             "device evidence determines the retained phase; no adapter action retires the full compensation transaction");
@@ -2939,8 +3020,8 @@ void compensation_store_tests() {
         const bool expected = scenario == "valid" || scenario == "remove-intent";
         require(ok == expected, "authorization requires explicit operation, administrator and eligible original evidence");
         const bool marker = GetFileAttributesW(chast::display_driver_compensation_pending_path().c_str()) != INVALID_FILE_ATTRIBUTES;
-        require(marker == (expected || scenario == "torn" || scenario == "flush" || scenario == "harden-failure"),
-            "failed publication retains its marker while rejected requests create no compensation record");
+        require(marker == expected,
+            "failed publication keeps incomplete bytes under a temporary name and never publishes pending state");
         if (ok) {
             chast::DisplayDriverCompensationState saved;
             require(chast::load_display_driver_compensation_store(fixture.compensation.value, fixture.lifecycle.value, saved, &fixture.error) &&
@@ -3678,8 +3759,9 @@ void restore_baseline_tests() {
             scenario == "missing" ? nullptr : &expected);
         short_store_write = false; fail_store_flush = false;
         if (scenario == "torn" || scenario == "flush") {
-            require(file.value == INVALID_HANDLE_VALUE && !chast::display_driver_disk_idle(),
-                "failed snapshot persistence blocks uninstall and preserves pending evidence");
+            require(file.value == INVALID_HANDLE_VALUE && chast::display_driver_disk_idle() &&
+                GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES,
+                "failed snapshot persistence leaves the final pending name unpublished");
             continue;
         }
         require(file.value != INVALID_HANDLE_VALUE, "create CDL3 restore-baseline journal");
