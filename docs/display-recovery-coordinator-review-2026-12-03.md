@@ -41,3 +41,7 @@ Windows Release `chast-host` 与 `chast-display-installer-test` 构建通过，�
 下一步补 helper 启动后异常退出与协调器进程崩溃的端到端接班/日志恢复故障注入；再实现获批模式写入、adapter LUID 变化映射、精确 PnP 输出重建和源事务最终归档。布局恢复的生产写入路径仍需在专门可回滚环境中验收；本轮只走了错误前置摘要的安全拒绝路径。
 
 适配器重启后的新 LUID 与旧身份映射、usbmmidd 对已删除 PnP 输出的精确重建能力、跨启动人工裁决、真实 Windows 显示/驱动/ACL/UAC/SCM/重启验收，以及 W1/W5 发布门禁仍待。H01 签名正向验收需要用户目前没有的真实发布证书和签名映像；该限制不阻碍隔离协调器开发。
+
+2026-12-03 跨进程协调器崩溃接班验证：测试使用真实独立协调器子进程、受保护 CCOJ1/CCOA1 文件及生产 recovery reservation；两个边界分别在 ActionIntent 刷盘后、模拟布局效果写入后立即强杀协调器。新进程重新取得源日志与拓扑 lease，确认磁盘上仅有完整 ActionIntent：若合成当前状态仍等于持久前置状态则按原批准动作重试，若已等于精确目标则不重放写动作而写入 RecoveryReceipt，之后均独立确认效果并完成布局验证。测试覆盖 2/2 崩溃边界；Release installer test 构建通过，关联 CTest 15/15 PASS，103.33 秒。桌面状态通过隔离文件和 fake worker 表示，未调用真实 SetDisplayConfig，也没有改动物理显示器；该验证证明协调器日志/租约的进程级接手，不证明真实 worker 在设备写入窗口内崩溃时的驱动与 CCD 行为。
+
+当前下一步：覆盖生产 helper 在设备提交前退出、提交结果不确定及 coordinator/helper 交界处回执丢失的隔离故障注入；实现获批 runtime/saved mode 写入、adapter LUID 变化映射、精确 PnP 输出重建及源事务最终归档。随后在专门可回滚环境验收真实布局恢复及 Windows 显示/驱动/ACL/UAC/SCM/重启路径，并完成 W1/W5 发布门禁。H01 签名正向验收因缺少真实发布证书和签名映像暂不可做，但不阻碍隔离开发。

@@ -4808,6 +4808,9 @@ int wmain(int argc, wchar_t** argv) {
         if (argc > 1 && std::wstring(argv[1]) == L"--recovery-coordinator-job-close-wait-worker") {
             return display_recovery_coordinator_job_close_wait_worker(argc, argv);
         }
+        if (argc > 1 && std::wstring(argv[1]) == L"--recovery-coordinator-crash-owner") {
+            return display_recovery_coordinator_crash_owner(argc, argv);
+        }
         if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-plan-tests") {
             display_recovery_coordinator_plan_tests(); return 0;
         }
@@ -4828,6 +4831,9 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-helper-timeout-tests") {
             display_recovery_coordinator_helper_timeout_tests(); return 0;
+        }
+        if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-crash-takeover-tests") {
+            display_recovery_coordinator_crash_takeover_tests(); return 0;
         }
         if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-journal-tests") {
             display_recovery_coordinator_journal_tests(); return 0;

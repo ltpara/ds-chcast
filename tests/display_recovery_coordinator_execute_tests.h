@@ -24,6 +24,68 @@ std::array<uint8_t, 32> recovery_executor_test_digest(const std::vector<uint8_t>
     if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
     return digest;
 }
+
+std::wstring recovery_coordinator_crash_layout_path() {
+    wchar_t path[32768]{};
+    const DWORD size = GetEnvironmentVariableW(L"CHAST_RECOVERY_COORDINATOR_CRASH_LAYOUT", path,
+        static_cast<DWORD>(std::size(path)));
+    return size && size < std::size(path) ? std::wstring(path, size) : std::wstring();
+}
+
+bool recovery_coordinator_crash_read_layout(std::vector<uint8_t>& bytes, std::string* error) {
+    bytes.clear();
+    const auto path = recovery_coordinator_crash_layout_path();
+    Handle file;
+    file.value = path.empty() ? INVALID_HANDLE_VALUE : CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    LARGE_INTEGER size{};
+    if (file.value == INVALID_HANDLE_VALUE || !GetFileSizeEx(file.value, &size) ||
+        size.QuadPart <= 0 || size.QuadPart > 1024 * 1024) {
+        if (error) *error = "cannot open the bounded synthetic current-layout fixture";
+        return false;
+    }
+    bytes.resize(static_cast<size_t>(size.QuadPart));
+    size_t offset = 0;
+    while (offset < bytes.size()) {
+        DWORD read = 0;
+        const DWORD request = static_cast<DWORD>(std::min<size_t>(bytes.size() - offset, 64 * 1024));
+        if (!ReadFile(file.value, bytes.data() + offset, request, &read, nullptr) || !read || read > request) {
+            bytes.clear();
+            if (error) *error = "cannot read the complete synthetic current-layout fixture";
+            return false;
+        }
+        offset += read;
+    }
+    return true;
+}
+
+bool recovery_coordinator_crash_write_layout(const std::vector<uint8_t>& bytes, std::string* error) {
+    const auto path = recovery_coordinator_crash_layout_path();
+    Handle file;
+    file.value = path.empty() ? INVALID_HANDLE_VALUE : CreateFileW(path.c_str(), GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
+    if (file.value == INVALID_HANDLE_VALUE || bytes.empty() || bytes.size() > 1024 * 1024) {
+        if (error) *error = "cannot create the bounded synthetic current-layout fixture";
+        return false;
+    }
+    size_t offset = 0;
+    while (offset < bytes.size()) {
+        DWORD written = 0;
+        const DWORD request = static_cast<DWORD>(std::min<size_t>(bytes.size() - offset, 64 * 1024));
+        if (!WriteFile(file.value, bytes.data() + offset, request, &written, nullptr) || !written || written > request) {
+            if (error) *error = "cannot write the complete synthetic current-layout fixture";
+            return false;
+        }
+        offset += written;
+    }
+    if (!FlushFileBuffers(file.value)) {
+        if (error) *error = "cannot flush the synthetic current-layout fixture";
+        return false;
+    }
+    return true;
+}
 }
 
 void display_recovery_coordinator_execute_tests() {
@@ -360,6 +422,221 @@ void display_recovery_coordinator_execute_tests() {
         }
     }
     std::printf("approved layout recovery coordinator execution scenarios passed\n");
+}
+
+int display_recovery_coordinator_crash_owner(int argc, wchar_t** argv) {
+    if (argc != 5 || std::wstring(argv[1]) != L"--recovery-coordinator-crash-owner") return 2;
+    Mapping mapping(map_name(), false);
+    custody_load_context();
+    const auto narrow = [](const wchar_t* value) {
+        std::string out;
+        for (; *value; ++value) out.push_back(static_cast<char>(*value));
+        return out;
+    };
+    const std::string operation = narrow(argv[2]);
+    const std::string topology_id = narrow(argv[3]);
+    const unsigned crash_stage = static_cast<unsigned>(std::stoul(argv[4]));
+    require(crash_stage == 1 || crash_stage == 2, "crash child receives one bounded fault-injection stage");
+
+    chast::DisplayDriverRecoverySelection selection{topology_id, {}};
+    std::string error;
+    auto reservation = chast::DisplayDriverRecoveryReservation::prepare(operation, selection, &error);
+    require(reservation && reservation->active(), "crash child acquires the exact joint recovery reservation");
+    Handle store;
+    store.value = chast::open_display_recovery_coordinator_store(*reservation, &error);
+    require(store.value != INVALID_HANDLE_VALUE, "crash child opens the exact approved pending coordinator journal");
+
+    chast::DisplayRecoveryCoordinatorExecutionHooks hooks;
+    hooks.current_topology = [](std::vector<uint8_t>& bytes, std::string* detail) {
+        return recovery_coordinator_crash_read_layout(bytes, detail);
+    };
+    hooks.desktop_ready = [](const auto&, std::string*) { return true; };
+    hooks.launch_layout_worker = [crash_stage](const std::vector<uint8_t>& target,
+        const std::array<uint8_t, 32>&, const std::array<uint8_t, 32>&, uint32_t action_id,
+        const std::array<uint8_t, 32>&, chast::DisplayRecoveryCoordinatorWorkerReceipt&,
+        std::string* detail) {
+        require(action_id == 1 && !target.empty(), "crash child reaches only the approved first layout action");
+        if (crash_stage == 2 && !recovery_coordinator_crash_write_layout(target, detail)) return false;
+        InterlockedExchange(&state->checkpoint, static_cast<LONG>(60 + crash_stage));
+        Sleep(INFINITE);
+        return false;
+    };
+    chast::DisplayRecoveryCoordinatorExecutionResult result;
+    chast::execute_display_recovery_coordinator_plan(*reservation, store.value, result, &error, hooks);
+    return 91;
+}
+
+void display_recovery_coordinator_crash_takeover_tests() {
+    using Disposition = chast::DisplayRecoveryCoordinatorDisposition;
+    using Kind = chast::DisplayRecoveryCoordinatorActionKind;
+
+    for (const unsigned crash_stage : {1u, 2u}) {
+        CompensationBindingFixture fixture(4412 + crash_stage);
+        bind_both_recovery_dependencies(fixture);
+        auto& source = fixture.prepared.source;
+        const std::string operation = source.operation;
+        const std::string topology_id = fixture.topology_reference.identity.transaction_id;
+        const auto target = source.baseline.topology;
+        release_binding_fixture_handles(fixture);
+        require(DeleteFileW(chast::display_persistent_mode_store_path().c_str()) != FALSE &&
+            DeleteFileW(fixture.mode_binding_path.c_str()) != FALSE,
+            "remove the unselected mode dependency before coordinator crash injection");
+
+        std::string error;
+        chast::DisplayDriverRecoverySelection selection{topology_id, {}};
+        auto reservation = chast::DisplayDriverRecoveryReservation::prepare(operation, selection, &error);
+        require(reservation && reservation->active(), "prepare the exact topology-only crash fixture reservation");
+        if (!reservation) continue;
+
+        chast::DisplayUninstallTopology changed;
+        require(chast::decode_display_uninstall_topology(target, changed, &error) &&
+            !changed.layout.paths.empty(), "decode the target before constructing a crash fixture state");
+        const auto mode_index = changed.layout.paths.back().sourceInfo.modeInfoIdx;
+        require(mode_index < changed.layout.modes.size(), "crash fixture retains its last source mode");
+        changed.layout.modes[mode_index].sourceMode.position.x += 24;
+        std::vector<uint8_t> before;
+        require(chast::encode_display_uninstall_topology(changed, before, &error),
+            "encode a distinct but valid pre-action layout for process-crash recovery");
+
+        chast::DisplayRecoveryCoordinatorPlanRequest request;
+        request.target_layout = target;
+        request.sources.push_back({chast::DisplayRecoveryKind::Topology, topology_id,
+            Disposition::RestoreToSelectedTarget});
+        chast::DisplayRecoveryCoordinatorPlan plan;
+        chast::DisplayDriverRecoveryObservationHooks observation_hooks;
+        observation_hooks.current_topology = [&](std::vector<uint8_t>& bytes, std::string*) {
+            bytes = before;
+            return true;
+        };
+        observation_hooks.desktop_ready = [](const auto&, std::string*) { return true; };
+        require(chast::build_display_recovery_coordinator_plan(*reservation, request, plan, &error, {},
+                observation_hooks) && plan.actions.size() == 2 &&
+            plan.actions.front().kind == Kind::RestoreLayout && plan.actions.back().kind == Kind::VerifyLayout,
+            "build the exact approved layout restore and verification DAG for crash recovery");
+
+        std::vector<uint8_t> plan_bytes;
+        require(chast::encode_display_recovery_coordinator_plan(plan, plan_bytes, &error),
+            "encode the crash fixture's canonical plan");
+        Handle store;
+        store.value = chast::create_display_recovery_coordinator_store(*reservation, plan_bytes, &error);
+        require(store.value != INVALID_HANDLE_VALUE, "publish the crash fixture's pending plan");
+        if (store.value == INVALID_HANDLE_VALUE) continue;
+        chast::DisplayRecoveryCoordinatorReview review;
+        chast::DisplayRecoveryCoordinatorApproval approval;
+        require(chast::review_display_recovery_coordinator_plan(*reservation, store.value, review, &error) &&
+            chast::approve_display_recovery_coordinator_plan(*reservation, store.value,
+                review.canonical_plan_sha256_hex, approval, &error),
+            "approve only the exact canonical crash fixture plan");
+        CloseHandle(store.value);
+        store.value = INVALID_HANDLE_VALUE;
+        reservation.reset();
+
+        const auto layout_path = fixture.prepared.source.directory.root + L"\\coordinator-current-layout.bin";
+        require(SetEnvironmentVariableW(L"CHAST_RECOVERY_COORDINATOR_CRASH_LAYOUT", layout_path.c_str()),
+            "publish the isolated synthetic desktop-state path to both processes");
+        require(recovery_coordinator_crash_write_layout(before, &error),
+            "persist the initial synthetic desktop state for the child and recovery owner");
+        const auto map = L"chast-recovery-coordinator-crash-" + std::to_wstring(GetCurrentProcessId()) +
+            L"-" + std::to_wstring(crash_stage);
+        require(SetEnvironmentVariableW(L"CHAST_INSTALLER_TEST_MAP", map.c_str()),
+            "publish the isolated crash-checkpoint mapping name");
+        Mapping shared(map, true);
+
+        std::wstring command = L"\"" + executable() + L"\" --recovery-coordinator-crash-owner " +
+            std::wstring(operation.begin(), operation.end()) + L" " +
+            std::wstring(topology_id.begin(), topology_id.end()) + L" " + std::to_wstring(crash_stage);
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION child{};
+        require(CreateProcessW(executable().c_str(), command.data(), nullptr, nullptr, FALSE,
+                CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child) != FALSE,
+            "launch a separate coordinator process against the exact approved pending plan");
+        struct ChildGuard {
+            HANDLE process = nullptr;
+            HANDLE thread = nullptr;
+            ~ChildGuard() {
+                if (thread) CloseHandle(thread);
+                if (process) {
+                    if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT) {
+                        TerminateProcess(process, 99);
+                        WaitForSingleObject(process, 5000);
+                    }
+                    CloseHandle(process);
+                }
+            }
+        } guard{child.hProcess, child.hThread};
+        require(until([&] { return state->checkpoint == static_cast<LONG>(60 + crash_stage); }, 15000),
+            "child reaches the selected crash boundary after the durable intent and before its worker receipt");
+        require(TerminateProcess(child.hProcess, 99) != FALSE &&
+            WaitForSingleObject(child.hProcess, 5000) == WAIT_OBJECT_0,
+            "terminate the coordinator process at the selected durable-action boundary");
+        guard.process = nullptr;
+        CloseHandle(child.hProcess);
+
+        std::vector<uint8_t> interrupted_state;
+        require(recovery_coordinator_crash_read_layout(interrupted_state, &error) &&
+            interrupted_state == (crash_stage == 1 ? before : target),
+            "the synthetic external desktop state reflects exactly the selected crash boundary");
+
+        reservation = chast::DisplayDriverRecoveryReservation::prepare(operation, selection, &error);
+        require(reservation && reservation->active(),
+            "a fresh process owner reacquires every source lock and the topology lease after coordinator death");
+        if (!reservation) continue;
+        store.value = chast::open_display_recovery_coordinator_store(*reservation, &error);
+        require(store.value != INVALID_HANDLE_VALUE, "fresh owner reopens the same protected pending journal");
+        if (store.value == INVALID_HANDLE_VALUE) continue;
+        chast::DisplayRecoveryCoordinatorJournal journal;
+        require(chast::load_display_recovery_coordinator_store(*reservation, store.value, journal, &error) &&
+            journal.records.size() == 1 && journal.records[0].kind ==
+                chast::DisplayRecoveryCoordinatorRecordKind::ActionIntent,
+            "coordinator death leaves a complete durable intent and no fabricated worker/effect receipt");
+
+        chast::DisplayRecoveryCoordinatorExecutionHooks hooks;
+        hooks.current_topology = [](std::vector<uint8_t>& bytes, std::string* detail) {
+            return recovery_coordinator_crash_read_layout(bytes, detail);
+        };
+        hooks.desktop_ready = [](const auto&, std::string*) { return true; };
+        unsigned launches = 0;
+        hooks.launch_layout_worker = [&](const std::vector<uint8_t>& approved_target,
+            const std::array<uint8_t, 32>&, const std::array<uint8_t, 32>&, uint32_t action_id,
+            const std::array<uint8_t, 32>& precondition,
+            chast::DisplayRecoveryCoordinatorWorkerReceipt& receipt, std::string* detail) {
+            ++launches;
+            require(crash_stage == 1 && action_id == 1 && approved_target == target,
+                "retry is allowed only from the exact pre-action state and approved action");
+            if (!recovery_coordinator_crash_write_layout(approved_target, detail)) return false;
+            receipt.process_id = 12348;
+            receipt.process_created = {126, 456};
+            receipt.exit_code = 0;
+            receipt.result = chast::DisplayRecoveryCoordinatorWorkerResult::Submitted;
+            receipt.precondition_sha256 = precondition;
+            return true;
+        };
+        chast::DisplayRecoveryCoordinatorExecutionResult result;
+        require(chast::execute_display_recovery_coordinator_plan(*reservation, store.value,
+                result, &error, hooks) && result.complete && result.completed_actions == 2 &&
+            result.sources_remain_pending && launches == (crash_stage == 1 ? 1u : 0u),
+            "fresh coordinator retries an unchanged precondition or adopts the exact already-restored target");
+        require(recovery_coordinator_crash_read_layout(interrupted_state, &error) && interrupted_state == target &&
+            chast::load_display_recovery_coordinator_store(*reservation, store.value, journal, &error) &&
+            journal.records.size() == 6 &&
+            journal.records[1].kind == (crash_stage == 1
+                ? chast::DisplayRecoveryCoordinatorRecordKind::WorkerReceipt
+                : chast::DisplayRecoveryCoordinatorRecordKind::RecoveryReceipt) &&
+            journal.records[2].kind == chast::DisplayRecoveryCoordinatorRecordKind::EffectConfirmed &&
+            journal.records[5].kind == chast::DisplayRecoveryCoordinatorRecordKind::EffectConfirmed,
+            "recovered progress records the correct retry/adoption receipt and independently confirms every action");
+
+        CloseHandle(store.value);
+        store.value = INVALID_HANDLE_VALUE;
+        reservation.reset();
+        require(DeleteFileW(chast::display_driver_recovery_coordinator_pending_path().c_str()) != FALSE &&
+            DeleteFileW(chast::display_driver_recovery_coordinator_approval_path().c_str()) != FALSE &&
+            DeleteFileW(layout_path.c_str()) != FALSE,
+            "remove only the completed isolated coordinator, approval and synthetic-layout fixtures");
+        SetEnvironmentVariableW(L"CHAST_RECOVERY_COORDINATOR_CRASH_LAYOUT", nullptr);
+        std::printf("coordinator crash boundary %u recovered with exact pending evidence\n", crash_stage);
+    }
 }
 
 int display_recovery_coordinator_helper_handoff_tests() {
