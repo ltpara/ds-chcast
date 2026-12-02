@@ -16,8 +16,10 @@
 #include "win/display_driver_lifecycle_store.h"
 #include "win/display_driver_compensation_run.h"
 #include "win/display_topology_store.h"
+#include "win/display_recovery_identity.h"
 #include "win/display_recovery_coordinator_approval.h"
 #include "win/display_recovery_coordinator.h"
+#include "win/display_recovery_coordinator_planner.h"
 #include "win/display_driver_recovery_reservation.h"
 #include <aclapi.h>
 #include <bcrypt.h>
@@ -2360,6 +2362,164 @@ void log_recovery_coordinator_review(const DisplayRecoveryCoordinatorReview& rev
         "; approve only after reviewing every target and action above; this hash is required by approve-recovery-plan --sha256");
 }
 
+bool discover_active_recovery_transaction(const std::wstring& path, DisplayRecoveryKind kind,
+    std::string& transaction_id, std::string* error) {
+    transaction_id.clear();
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const DWORD code = GetLastError();
+        if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) {
+            if (error) error->clear();
+            return true;
+        }
+        if (error) *error = "cannot inspect a fixed per-user display recovery journal";
+        return false;
+    }
+    HANDLE file = open_display_topology_store(path, error);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DisplayRecoveryReference reference;
+    const bool captured = capture_display_recovery_reference(file, path, kind, reference, error);
+    CloseHandle(file);
+    if (!captured) return false;
+    transaction_id = reference.identity.transaction_id;
+    return true;
+}
+
+bool parse_coordinator_disposition(const std::string& text,
+    DisplayRecoveryCoordinatorDisposition& disposition) {
+    if (text == "restore") {
+        disposition = DisplayRecoveryCoordinatorDisposition::RestoreToSelectedTarget;
+        return true;
+    }
+    if (text == "preserve") {
+        disposition = DisplayRecoveryCoordinatorDisposition::PreserveObservedValue;
+        return true;
+    }
+    return false;
+}
+
+int create_recovery_plan_command(const VdisplayCommand& command,
+    const std::function<void(const std::string&)>& log) {
+    if (!process_elevated()) {
+        log("administrator privileges are required to create a coordinated recovery plan");
+        return kVdisplayExitUsage;
+    }
+    std::string error;
+    DisplayDriverRecoverySelection selection;
+    if (!discover_active_recovery_transaction(display_topology_store_path(), DisplayRecoveryKind::Topology,
+            selection.topology_transaction_id, &error) ||
+        !discover_active_recovery_transaction(display_persistent_mode_store_path(), DisplayRecoveryKind::PersistentMode,
+            selection.persistent_mode_transaction_id, &error)) {
+        log("recovery plan source discovery failed without changing source journals or devices: " + error);
+        return kVdisplayExitInstall;
+    }
+    if (selection.topology_transaction_id.empty() && selection.persistent_mode_transaction_id.empty()) {
+        log("recovery plan creation requires at least one active identified topology or CPM1 journal");
+        return kVdisplayExitInstall;
+    }
+    const bool has_topology = !selection.topology_transaction_id.empty();
+    const bool has_mode = !selection.persistent_mode_transaction_id.empty();
+    DisplayRecoveryCoordinatorDisposition topology_disposition{};
+    DisplayRecoveryCoordinatorDisposition mode_disposition{};
+    if (has_topology != !command.recovery_plan_topology_disposition.empty() ||
+        (has_topology && !parse_coordinator_disposition(command.recovery_plan_topology_disposition,
+            topology_disposition))) {
+        log("specify exactly one --topology-disposition restore|preserve when a topology journal is pending");
+        return kVdisplayExitUsage;
+    }
+    if (has_mode != !command.recovery_plan_mode_disposition.empty() ||
+        (has_mode && !parse_coordinator_disposition(command.recovery_plan_mode_disposition, mode_disposition)) ||
+        (has_mode && (command.recovery_plan_runtime_target.empty() || command.recovery_plan_saved_target.empty())) ||
+        (!has_mode && (!command.recovery_plan_runtime_target.empty() || !command.recovery_plan_saved_target.empty()))) {
+        log("a pending CPM1 journal requires --mode-disposition plus explicit --runtime-target and --saved-target; do not infer saved mode from CCD");
+        return kVdisplayExitUsage;
+    }
+
+    auto reservation = DisplayDriverRecoveryReservation::prepare(command.operation_id, selection, &error);
+    if (!reservation) {
+        log("coordinated recovery reservation failed without device changes: " + error);
+        return kVdisplayExitInstall;
+    }
+    DisplayRecoveryCoordinatorPlanRequest request;
+    if (command.recovery_plan_layout_target == "baseline") {
+        request.target_layout = reservation->lifecycle().restore_baseline.topology;
+    } else if (command.recovery_plan_layout_target == "current") {
+        if (!capture_display_uninstall_topology(request.target_layout, &error)) {
+            log("cannot capture the explicitly selected current layout: " + error);
+            return kVdisplayExitInstall;
+        }
+        DisplayUninstallTopology baseline, current;
+        if (!decode_display_uninstall_topology(reservation->lifecycle().restore_baseline.topology, baseline, &error) ||
+            !decode_display_uninstall_topology(request.target_layout, current, &error)) {
+            log("current layout is not bound to the uninstall session and boot: " + error);
+            return kVdisplayExitInstall;
+        }
+        if (current.desktop != baseline.desktop) {
+            log("current layout belongs to a different uninstall session or boot; refusing plan creation");
+            return kVdisplayExitInstall;
+        }
+        if (!display_uninstall_desktop_ready(current.desktop, &error)) {
+            log("current layout is not from a ready interactive desktop: " + error);
+            return kVdisplayExitInstall;
+        }
+    } else {
+        log("unsupported explicit layout target");
+        return kVdisplayExitUsage;
+    }
+    if (has_topology) {
+        DisplayRecoveryCoordinatorSourceChoice choice;
+        choice.kind = DisplayRecoveryKind::Topology;
+        choice.transaction_id = selection.topology_transaction_id;
+        choice.disposition = topology_disposition;
+        request.sources.push_back(std::move(choice));
+    }
+    if (has_mode) {
+        DisplayRecoveryCoordinatorSourceChoice choice;
+        choice.kind = DisplayRecoveryKind::PersistentMode;
+        choice.transaction_id = selection.persistent_mode_transaction_id;
+        choice.disposition = mode_disposition;
+        request.sources.push_back(std::move(choice));
+
+        DisplayDriverRecoveryPersistentModeObservation observed;
+        if (!reservation->observe_selected_persistent_mode(observed, &error)) {
+            log("cannot obtain both reservation-bound CPM1 mode planes: " + error);
+            return kVdisplayExitInstall;
+        }
+        const auto mode_target = [&](const std::string& selected, uint32_t plane,
+            PersistentModeSemanticValue& value) {
+            if (selected == "original") value = observed.semantics.original[plane];
+            else if (selected == "current") value = observed.observed.planes[plane];
+            else return false;
+            return true;
+        };
+        PersistentModeSemanticValue runtime, saved;
+        if (!mode_target(command.recovery_plan_runtime_target, 0, runtime) ||
+            !mode_target(command.recovery_plan_saved_target, 1, saved)) {
+            log("mode targets must be selected independently as original or current");
+            return kVdisplayExitUsage;
+        }
+        request.mode_targets.push_back({selection.persistent_mode_transaction_id, 0, runtime});
+        request.mode_targets.push_back({selection.persistent_mode_transaction_id, 1, saved});
+    }
+
+    DisplayRecoveryCoordinatorPlan plan;
+    HANDLE store = publish_display_recovery_coordinator_plan(*reservation, request, plan, &error);
+    if (store == INVALID_HANDLE_VALUE) {
+        log("coordinated plan was not published; all source transactions remain pending: " + error);
+        return kVdisplayExitInstall;
+    }
+    DisplayRecoveryCoordinatorReview review;
+    const bool reviewed = review_display_recovery_coordinator_plan(*reservation, store, review, &error);
+    CloseHandle(store);
+    if (!reviewed) {
+        log("coordinated plan was published and remains pending, but immediate read-only review failed: " + error);
+        return kVdisplayExitInstall;
+    }
+    log_recovery_coordinator_review(review, log);
+    log("coordinated plan is pending explicit review and approval; no recovery action was executed");
+    return kVdisplayExitOk;
+}
+
 } // namespace
 
 VdisplayCommand parse_vdisplay_command(const std::vector<std::wstring>& args) {
@@ -2397,20 +2557,28 @@ VdisplayCommand parse_vdisplay_command(const std::vector<std::wstring>& args) {
         command.action = VdisplayAction::Compensate;
     } else if (action == L"finalize-compensation") {
         command.action = VdisplayAction::FinalizeCompensation;
+    } else if (action == L"create-recovery-plan") {
+        command.action = VdisplayAction::CreateRecoveryPlan;
     } else if (action == L"review-recovery-plan") {
         command.action = VdisplayAction::ReviewRecoveryPlan;
     } else if (action == L"approve-recovery-plan") {
         command.action = VdisplayAction::ApproveRecoveryPlan;
     } else {
-        command.error = "unknown vdisplay action; use install, uninstall, set-count, status, recover, compensate, finalize-compensation, review-recovery-plan or approve-recovery-plan";
+        command.error = "unknown vdisplay action; use install, uninstall, set-count, status, recover, compensate, finalize-compensation, create-recovery-plan, review-recovery-plan or approve-recovery-plan";
         return command;
     }
     bool count_seen = false;
     bool package_seen = false;
     bool recovery_plan_hash_seen = false;
+    bool recovery_plan_layout_seen = false;
+    bool recovery_plan_topology_disposition_seen = false;
+    bool recovery_plan_mode_disposition_seen = false;
+    bool recovery_plan_runtime_target_seen = false;
+    bool recovery_plan_saved_target_seen = false;
     for (size_t index = 1; index < rest.size(); ++index) {
         const std::wstring& argument = rest[index];
-        if ((command.action == VdisplayAction::Compensate || command.action == VdisplayAction::FinalizeCompensation) &&
+        if ((command.action == VdisplayAction::Compensate || command.action == VdisplayAction::FinalizeCompensation ||
+             command.action == VdisplayAction::CreateRecoveryPlan) &&
             argument == L"--operation" && index + 1 < rest.size()) {
             const auto& id = rest[++index];
             if (!command.operation_id.empty() || id.size() != 32 || !std::all_of(id.begin(), id.end(), [](wchar_t c) {
@@ -2437,6 +2605,51 @@ VdisplayCommand parse_vdisplay_command(const std::vector<std::wstring>& args) {
             recovery_plan_hash_seen = true;
             command.recovery_plan_sha256.reserve(64);
             for (const auto c : hash) command.recovery_plan_sha256.push_back(static_cast<char>(c));
+        } else if (command.action == VdisplayAction::CreateRecoveryPlan &&
+                   argument == L"--layout-target" && index + 1 < rest.size()) {
+            const auto& value = rest[++index];
+            if (recovery_plan_layout_seen || (value != L"baseline" && value != L"current")) {
+                command.error = "create-recovery-plan --layout-target must be baseline or current, once";
+                return command;
+            }
+            recovery_plan_layout_seen = true;
+            for (const wchar_t c : value) command.recovery_plan_layout_target.push_back(static_cast<char>(c));
+        } else if (command.action == VdisplayAction::CreateRecoveryPlan &&
+                   argument == L"--topology-disposition" && index + 1 < rest.size()) {
+            const auto& value = rest[++index];
+            if (recovery_plan_topology_disposition_seen || (value != L"restore" && value != L"preserve")) {
+                command.error = "create-recovery-plan --topology-disposition must be restore or preserve, once";
+                return command;
+            }
+            recovery_plan_topology_disposition_seen = true;
+            for (const wchar_t c : value) command.recovery_plan_topology_disposition.push_back(static_cast<char>(c));
+        } else if (command.action == VdisplayAction::CreateRecoveryPlan &&
+                   argument == L"--mode-disposition" && index + 1 < rest.size()) {
+            const auto& value = rest[++index];
+            if (recovery_plan_mode_disposition_seen || (value != L"restore" && value != L"preserve")) {
+                command.error = "create-recovery-plan --mode-disposition must be restore or preserve, once";
+                return command;
+            }
+            recovery_plan_mode_disposition_seen = true;
+            for (const wchar_t c : value) command.recovery_plan_mode_disposition.push_back(static_cast<char>(c));
+        } else if (command.action == VdisplayAction::CreateRecoveryPlan &&
+                   argument == L"--runtime-target" && index + 1 < rest.size()) {
+            const auto& value = rest[++index];
+            if (recovery_plan_runtime_target_seen || (value != L"original" && value != L"current")) {
+                command.error = "create-recovery-plan --runtime-target must be original or current, once";
+                return command;
+            }
+            recovery_plan_runtime_target_seen = true;
+            for (const wchar_t c : value) command.recovery_plan_runtime_target.push_back(static_cast<char>(c));
+        } else if (command.action == VdisplayAction::CreateRecoveryPlan &&
+                   argument == L"--saved-target" && index + 1 < rest.size()) {
+            const auto& value = rest[++index];
+            if (recovery_plan_saved_target_seen || (value != L"original" && value != L"current")) {
+                command.error = "create-recovery-plan --saved-target must be original or current, once";
+                return command;
+            }
+            recovery_plan_saved_target_seen = true;
+            for (const wchar_t c : value) command.recovery_plan_saved_target.push_back(static_cast<char>(c));
         } else if (command.action == VdisplayAction::Recover &&
             argument == L"--acknowledge-unchanged-install") {
             if (command.acknowledge_unchanged_install) {
@@ -2501,6 +2714,9 @@ VdisplayCommand parse_vdisplay_command(const std::vector<std::wstring>& args) {
     if ((command.action == VdisplayAction::Compensate || command.action == VdisplayAction::FinalizeCompensation) &&
         (command.operation_id.empty() || (command.action == VdisplayAction::Compensate && !command.approve_rollback)))
         command.error = "compensate requires --operation <id> --approve-rollback; finalize-compensation requires --operation <id>";
+    if (command.action == VdisplayAction::CreateRecoveryPlan &&
+        (command.operation_id.empty() || !recovery_plan_layout_seen))
+        command.error = "create-recovery-plan requires --operation <id> and --layout-target baseline|current";
     if (command.action == VdisplayAction::ApproveRecoveryPlan && !recovery_plan_hash_seen)
         command.error = "approve-recovery-plan requires --sha256 <64 lowercase hexadecimal digits>";
     return command;
@@ -2573,6 +2789,8 @@ int run_vdisplay_command(const std::vector<std::wstring>& args) {
         else if (!pending.empty()) log(pending);
         return kVdisplayExitOk;
     }
+    if (command.action == VdisplayAction::CreateRecoveryPlan)
+        return create_recovery_plan_command(command, log);
     if (command.action == VdisplayAction::ReviewRecoveryPlan) {
         if (!process_elevated()) {
             log("administrator privileges are required to review the pending coordinated recovery plan");

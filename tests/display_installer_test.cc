@@ -4800,10 +4800,14 @@ void effect_scenario(const std::wstring& requested, unsigned index) {
 #include "display_compensation_run_tests.h"
 #include "display_compensation_binding_tests.h"
 #include "display_recovery_coordinator_tests.h"
+#include "display_recovery_coordinator_planner_tests.h"
 int wmain(int argc, wchar_t** argv) {
     try {
         if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-plan-tests") {
             display_recovery_coordinator_plan_tests(); return 0;
+        }
+        if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-planner-tests") {
+            display_recovery_coordinator_planner_tests(); return 0;
         }
         if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-journal-tests") {
             display_recovery_coordinator_journal_tests(); return 0;
@@ -4817,6 +4821,7 @@ int wmain(int argc, wchar_t** argv) {
         if (argc == 2 && std::wstring(argv[1]) == L"--compensation-run-tests") {
             compensation_run_tests(); compensation_desktop_coordination_tests(); compensation_binding_tests();
             recovery_reservation_tests(); display_recovery_coordinator_plan_tests();
+            display_recovery_coordinator_planner_tests();
             display_recovery_coordinator_journal_tests(); display_recovery_coordinator_store_tests();
             display_recovery_coordinator_approval_tests(); return 0;
         }

@@ -333,4 +333,121 @@ bool DisplayDriverRecoveryReservation::observe_selected_persistent_mode(
     if (error) error->clear();
     return true;
 }
+
+bool DisplayDriverRecoveryReservation::observe_selected_topology(
+    DisplayDriverRecoveryTopologyObservation& observation, std::string* error,
+    const DisplayDriverRecoveryObservationHooks& hooks) {
+    observation = {};
+    if (error) error->clear();
+    if (!impl_ || !impl_->lease)
+        return reservation_fail(error, "topology observation requires a live joint recovery reservation");
+    auto& held = *impl_;
+    auto dependency = std::find_if(held.dependency_handles.begin(), held.dependency_handles.end(),
+        [](const DependencyHandle& value) { return value.kind == DisplayRecoveryKind::Topology; });
+    if (dependency == held.dependency_handles.end())
+        return reservation_fail(error, "no topology transaction was explicitly selected for this reservation");
+
+    const auto validate_binding = [&](DependencyHandle& selected) {
+        DisplayDriverRecoveryBinding current;
+        if (!validate_dependency(selected.file, display_topology_store_path(), selected.kind,
+                selected.transaction_id, held.lifecycle_file, held.compensation_file,
+                held.lifecycle_state.operation_id, held.compensation_state.authorization.decision_id,
+                *this, current, error)) return false;
+        if (current.recovery != selected.binding.recovery ||
+            current.compensation_sequence != selected.binding.compensation_sequence)
+            return reservation_fail(error, "selected topology CDB1 binding changed during its reserved observation");
+        return true;
+    };
+    if (!validate_binding(*dependency)) return false;
+
+    std::vector<DisplayTopologyRecord> before;
+    bool partial = false;
+    if (!load_display_topology_records(dependency->file, before, &partial, error) ||
+        partial || before.empty() || before.back().kind == DisplayTopologyRecordKind::Terminal)
+        return reservation_fail(error, "selected topology journal is incomplete or no longer active");
+    const auto recovery = std::find_if(before.rbegin(), before.rend(), [](const DisplayTopologyRecord& record) {
+        return record.kind == DisplayTopologyRecordKind::Recovery;
+    });
+    if (recovery == before.rend())
+        return reservation_fail(error, "selected topology journal has no recovery snapshot to observe");
+
+    DisplayDriverRecoveryTopologyObservation candidate{};
+    candidate.binding = dependency->binding;
+    candidate.baseline_layout = held.lifecycle_state.restore_baseline.topology;
+    DisplayUninstallTopology baseline;
+    if (candidate.baseline_layout.empty() ||
+        !decode_display_uninstall_topology(candidate.baseline_layout, baseline, error) ||
+        !baseline.desktop.has_boot_id)
+        return reservation_fail(error, "selected topology observation requires a complete boot-bound CUT baseline");
+
+    candidate.payload_class = classify_display_privacy_recovery_payload(recovery->payload);
+    if (candidate.payload_class == DisplayPrivacyRecoveryPayloadClass::Invalid)
+        return reservation_fail(error, "selected topology recovery snapshot has an unknown or malformed format");
+    if (candidate.payload_class == DisplayPrivacyRecoveryPayloadClass::Cvd6) {
+        if (!decode_display_privacy_recovery_semantics(recovery->payload, candidate.semantics, error))
+            return reservation_fail(error, "selected topology recovery snapshot is not valid CVD6 evidence");
+        candidate.mapping = map_display_privacy_topology_to_uninstall(baseline, candidate.semantics);
+        if (candidate.mapping.classification != DisplayRecoveryTopologyMappingClass::Complete)
+            return reservation_fail(error, "selected CVD6 outputs do not have a complete unique CUT2 identity map");
+    }
+
+    const auto capture = hooks.current_topology ? hooks.current_topology :
+        DisplayUninstallTopologyReader([](std::vector<uint8_t>& bytes, std::string* capture_error) {
+            return capture_display_uninstall_topology(bytes, capture_error);
+        });
+    const auto ready = hooks.desktop_ready ? hooks.desktop_ready :
+        std::function<bool(const DisplayUninstallDesktopContext&, std::string*)>(display_uninstall_desktop_ready);
+    std::vector<uint8_t> first, second;
+    for (auto* sample : {&first, &second}) {
+        if (!capture(*sample, error)) return false;
+        DisplayUninstallTopology current;
+        if (!decode_display_uninstall_topology(*sample, current, error) || !current.desktop.has_boot_id ||
+            current.desktop != baseline.desktop)
+            return reservation_fail(error, "current topology is not bound to the uninstall login and boot context");
+        if (!ready(current.desktop, error)) return false;
+    }
+    if (first != second)
+        return reservation_fail(error, "current CCD topology changed during its reserved double-sample observation");
+    candidate.current_layout = std::move(second);
+
+    std::vector<DisplayTopologyRecord> after;
+    partial = false;
+    if (!load_display_topology_records(dependency->file, after, &partial, error) ||
+        partial || !same_record_chain(before, after) || !validate_binding(*dependency))
+        return reservation_fail(error, "selected topology journal or binding changed during observation");
+    observation = std::move(candidate);
+    if (error) error->clear();
+    return true;
+}
+
+bool DisplayDriverRecoveryReservation::validate_unchanged(std::string* error) {
+    if (error) error->clear();
+    if (!impl_ || !impl_->lease)
+        return reservation_fail(error, "source validation requires a live joint recovery reservation");
+    auto& held = *impl_;
+    DisplayDriverLifecycleState lifecycle_now;
+    DisplayDriverCompensationState compensation_now;
+    if (!load_display_driver_lifecycle_store(held.lifecycle_file, lifecycle_now, error) ||
+        !load_display_driver_compensation_store(held.compensation_file, held.lifecycle_file, compensation_now, error) ||
+        lifecycle_now.operation_id != held.lifecycle_state.operation_id ||
+        lifecycle_now.phase != held.lifecycle_state.phase ||
+        lifecycle_now.has_restore_baseline != held.lifecycle_state.has_restore_baseline ||
+        lifecycle_now.restore_baseline.topology != held.lifecycle_state.restore_baseline.topology ||
+        compensation_now.operation_id != held.compensation_state.operation_id ||
+        compensation_now.sequence != held.compensation_state.sequence ||
+        compensation_now.authorization.decision_id != held.compensation_state.authorization.decision_id)
+        return reservation_fail(error, "source lifecycle or compensation decision changed before plan publication");
+    for (auto& dependency : held.dependency_handles) {
+        const auto& path = dependency.kind == DisplayRecoveryKind::Topology
+            ? display_topology_store_path() : display_persistent_mode_store_path();
+        DisplayDriverRecoveryBinding current;
+        if (!validate_dependency(dependency.file, path, dependency.kind, dependency.transaction_id,
+                held.lifecycle_file, held.compensation_file, held.lifecycle_state.operation_id,
+                held.compensation_state.authorization.decision_id, *this, current, error) ||
+            current.recovery != dependency.binding.recovery ||
+            current.compensation_sequence != dependency.binding.compensation_sequence)
+            return reservation_fail(error, "a selected CDB1 source binding changed before plan publication");
+    }
+    return true;
+}
 } // namespace chast

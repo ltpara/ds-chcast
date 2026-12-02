@@ -18,7 +18,15 @@ Windows Release `chast-host` 与 `chast-display-installer-test` 构建通过。�
 
 ## 尚未完成与下一步
 
-当前产品没有从现场观察生成并发布 CCO1 计划的入口，因此新 CLI 只有在有效 coordinator pending 文件已由受控流程创建后才能审阅；这一步不应靠手工拼装生产日志补足。下一项应实现计划生成器：从联合 reservation 的只读观察构造候选，要求明确选择完整布局、两个模式平面和每个源事务 disposition，写入前重新核验所有源绑定，并把计划发布为唯一 pending。
+2026-12-03 后续已补上 reservation 驱动的 CCO1 生成器及产品 CLI：
+
+```text
+chast-host.exe --vdisplay create-recovery-plan --operation <32位小写ID> --layout-target baseline|current [--topology-disposition restore|preserve] [--mode-disposition restore|preserve --runtime-target original|current --saved-target original|current]
+```
+
+命令只从固定 per-user 活动日志发现精确事务 ID；每份活动来源都必须显式给 disposition。它在联合 reservation 中双样本观察当前布局及 CPM1 runtime/saved 两个 plane，目标必须是明确选择的 current/uninstall baseline（生成器 API 也接受唯一映射的 CVD6 快照）。写入前重新核验 CDB1/source binding，并原子发布唯一 pending CCO1。CLI 目前不暴露 CVD6 snapshot 选择器。
+
+目标输出集合必须与当前活动 CCD 完全一致；不接受缺失、额外、重复或 adapter LUID 不一致的输出，因为精确 PnP 重建与跨 LUID 身份证明尚未实现。计划生成后仅供审阅/批准，批准仍不执行动作。最终 Windows Release 关联 CTest **8/8 PASS，100.72 秒**；planner 专项覆盖 **12/12 场景，0.59 秒**。测试只使用隔离日志、合成布局和 fake backend。
 
 随后仍需实现获批计划的独立执行者能力交接、helper 崩溃后的安全接班和每个设备动作的独立结果确认。当前 opaque worker receipt 不能证明动作或设备效果真实发生；计划 codec、journal 和 CCOA1 都不执行设备操作。
 

@@ -2,6 +2,7 @@
 #include "win/display_driver_compensation_store.h"
 #include "win/display_recovery_semantics.h"
 #include <array>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -37,6 +38,24 @@ struct DisplayDriverRecoveryPersistentModeObservation {
         PersistentModePlaneObservationClass::InvalidEvidence};
 };
 
+struct DisplayDriverRecoveryTopologyObservation {
+    DisplayDriverRecoveryBinding binding;
+    DisplayRecoveryTopologyMapping mapping;
+    DisplayPrivacyRecoveryPayloadClass payload_class = DisplayPrivacyRecoveryPayloadClass::Invalid;
+    DisplayPrivacyRecoverySemantics semantics;
+    std::vector<uint8_t> baseline_layout;
+    // Two identical, boot/login-bound CUT snapshots captured while the joint
+    // reservation is held. This is a current-state observation only.
+    std::vector<uint8_t> current_layout;
+};
+
+struct DisplayDriverRecoveryObservationHooks {
+    // Test seam for isolated synthetic snapshots. Production callers should
+    // leave these empty to use the real Windows CCD and desktop checks.
+    DisplayUninstallTopologyReader current_topology;
+    std::function<bool(const DisplayUninstallDesktopContext&, std::string*)> desktop_ready;
+};
+
 // Acquires and holds the exact CDL3/CDC3 source, selected CRI1/CRR1/CDB1
 // dependencies and a private topology lease. This is deliberately a
 // reservation/preflight only: it has no restore, approval, journal-write,
@@ -64,6 +83,14 @@ public:
     // or authorizes a later action.
     bool observe_selected_persistent_mode(DisplayDriverRecoveryPersistentModeObservation& observation,
         std::string* error, std::shared_ptr<PersistentDisplayModeBackend> backend = {});
+    // Reads the exact selected topology source, maps all CVD6 snapshots to
+    // CUT2 identities, and requires two stable current CCD captures. It never
+    // selects a target or performs writes.
+    bool observe_selected_topology(DisplayDriverRecoveryTopologyObservation& observation,
+        std::string* error, const DisplayDriverRecoveryObservationHooks& hooks = {});
+    // Revalidates the retained source bindings immediately before publishing a
+    // generated plan. The reservation remains read-only and active afterward.
+    bool validate_unchanged(std::string* error);
 
 private:
     struct Impl;

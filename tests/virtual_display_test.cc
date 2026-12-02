@@ -1043,6 +1043,16 @@ void test_vdisplay_cli() {
     check(command.error.empty() && command.action == chast::VdisplayAction::ApproveRecoveryPlan &&
         command.recovery_plan_sha256 == std::string(64, 'a'),
         "coordinator approval requires the full explicitly reviewed plan hash");
+    command = chast::parse_vdisplay_command({L"create-recovery-plan", L"--operation", operation,
+        L"--layout-target", L"baseline", L"--topology-disposition", L"restore",
+        L"--mode-disposition", L"restore", L"--runtime-target", L"original",
+        L"--saved-target", L"current"});
+    check(command.error.empty() && command.action == chast::VdisplayAction::CreateRecoveryPlan &&
+        command.operation_id == std::string(32, 'a') && command.recovery_plan_layout_target == "baseline" &&
+        command.recovery_plan_topology_disposition == "restore" &&
+        command.recovery_plan_mode_disposition == "restore" &&
+        command.recovery_plan_runtime_target == "original" && command.recovery_plan_saved_target == "current",
+        "plan creation requires explicit full-layout, per-source and independent mode-plane selections");
     for (const auto& args : std::vector<std::vector<std::wstring>>{
         {L"compensate"}, {L"compensate", L"--operation", operation}, {L"compensate", L"--approve-rollback"},
         {L"compensate", L"--operation", operation, L"--approve-rollback", L"--approve-rollback"},
@@ -1058,6 +1068,14 @@ void test_vdisplay_cli() {
         {L"approve-recovery-plan"}, {L"approve-recovery-plan", L"--sha256", full_hash, L"--sha256", full_hash},
         {L"approve-recovery-plan", L"--sha256", std::wstring(64, L'A')},
         {L"approve-recovery-plan", L"--sha256", std::wstring(63, L'a')},
+        {L"create-recovery-plan"},
+        {L"create-recovery-plan", L"--operation", operation},
+        {L"create-recovery-plan", L"--operation", operation, L"--layout-target", L"wanted"},
+        {L"create-recovery-plan", L"--operation", operation, L"--layout-target", L"current", L"--layout-target", L"baseline"},
+        {L"create-recovery-plan", L"--operation", operation, L"--layout-target", L"baseline", L"--topology-disposition", L"guess"},
+        {L"create-recovery-plan", L"--operation", operation, L"--layout-target", L"baseline", L"--mode-disposition", L"preserve", L"--mode-disposition", L"restore"},
+        {L"create-recovery-plan", L"--operation", std::wstring(32, L'A'), L"--layout-target", L"current"},
+        {L"create-recovery-plan", L"--operation", operation, L"--layout-target", L"current", L"--package", L"C:\\pkg"},
         {L"review-recovery-plan", L"--sha256", full_hash},
         {L"finalize-compensation"}, {L"finalize-compensation", L"--operation", operation, L"--approve-rollback"}})
         check(!chast::parse_vdisplay_command(args).error.empty(), "rollback parsing rejects missing/duplicate approval, ambiguous identity and mixed action semantics");

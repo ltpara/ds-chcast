@@ -353,6 +353,7 @@ add_library(chast.host STATIC
     src/win/display_uninstall_topology.cc
     src/win/display_recovery_semantics.cc
     src/win/display_recovery_coordinator.cc
+    src/win/display_recovery_coordinator_planner.cc
     src/win/display_recovery_coordinator_journal.cc
     src/win/display_recovery_coordinator_store.cc
     src/win/display_recovery_coordinator_approval.cc
@@ -1054,6 +1055,8 @@ if(CHAST_BUILD_TESTS)
     set_tests_properties(display_compensation_run PROPERTIES TIMEOUT 90 RESOURCE_LOCK display_change_lease)
     add_test(NAME display_recovery_coordinator_plan COMMAND chast-display-installer-test --recovery-coordinator-plan-tests)
     set_tests_properties(display_recovery_coordinator_plan PROPERTIES TIMEOUT 30 RESOURCE_LOCK display_change_lease)
+    add_test(NAME display_recovery_coordinator_planner COMMAND chast-display-installer-test --recovery-coordinator-planner-tests)
+    set_tests_properties(display_recovery_coordinator_planner PROPERTIES TIMEOUT 45 RESOURCE_LOCK display_change_lease)
     add_test(NAME display_recovery_coordinator_journal COMMAND chast-display-installer-test --recovery-coordinator-journal-tests)
     set_tests_properties(display_recovery_coordinator_journal PROPERTIES TIMEOUT 30 RESOURCE_LOCK display_change_lease)
     add_test(NAME display_recovery_coordinator_store COMMAND chast-display-installer-test --recovery-coordinator-store-tests)
