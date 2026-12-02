@@ -431,10 +431,27 @@ bool wait_display_recovery_coordinator_supervised_process(
     }
 
     const DWORD wait_error = waited == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
-    TerminateJobObject(job, waited == WAIT_TIMEOUT ? 92 : 93);
+    const DWORD termination_code = waited == WAIT_TIMEOUT ? 92 : 93;
+    DWORD job_termination_error = ERROR_SUCCESS;
+    if (!TerminateJobObject(job, termination_code)) {
+        job_termination_error = GetLastError();
+        const BOOL process_terminated = TerminateProcess(process, termination_code);
+        const DWORD process_termination_error = process_terminated ? ERROR_SUCCESS : GetLastError();
+        if (!process_terminated && WaitForSingleObject(process, 0) != WAIT_OBJECT_0) {
+            if (error) *error = "cannot terminate supervised child (Job Win32 " +
+                std::to_string(job_termination_error) + ", process Win32 " +
+                std::to_string(process_termination_error) + ")";
+            return false;
+        }
+    }
     const DWORD drained = WaitForSingleObject(process, drain_ms);
-    if (drained != WAIT_OBJECT_0)
-        return fail(error, "supervised child did not exit after its Job was terminated");
+    if (drained != WAIT_OBJECT_0) {
+        const DWORD drain_error = drained == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
+        if (error) *error = "supervised child did not exit after termination (Job Win32 " +
+            std::to_string(job_termination_error) + ", drain Win32 " +
+            std::to_string(drain_error) + ")";
+        return false;
+    }
     if (waited == WAIT_TIMEOUT)
         return fail(error, "supervised display helper timed out; pending recovery remains retryable");
     if (waited == WAIT_FAILED && error)

@@ -808,5 +808,30 @@ void display_recovery_coordinator_helper_timeout_tests() {
             GetExitCodeProcess(process.value, &observed_exit_code) != FALSE &&
             observed_exit_code == 92,
         "timeout must terminate and drain the helper Job while preserving a retryable pending action");
-    std::printf("supervised helper timeout terminated and drained its child; pending action remains retryable\n");
+
+    LocalHandle fallback_ready(CreateEventW(&security, TRUE, FALSE, nullptr));
+    require(fallback_ready.value != nullptr, "create the fallback child's inheritable ready event");
+    const std::wstring fallback_command = L"\"" + executable + L"\" --recovery-coordinator-job-close-wait-worker " +
+        std::to_wstring(reinterpret_cast<uintptr_t>(fallback_ready.value));
+    PROCESS_INFORMATION fallback_child{};
+    require(chast::create_display_recovery_coordinator_supervised_process(
+            executable, fallback_command, fallback_ready.value, job.value, fallback_child, &error),
+        "create the fallback child with the production handle whitelist and Job assignment");
+    LocalHandle fallback_process(fallback_child.hProcess), fallback_thread(fallback_child.hThread);
+    require(ResumeThread(fallback_thread.value) != DWORD(-1), "resume the fallback child");
+    fallback_thread.close();
+    require(WaitForSingleObject(fallback_ready.value, 5000) == WAIT_OBJECT_0,
+        "wait until the fallback child is running before starting its timeout");
+
+    exit_code = 0;
+    error.clear();
+    const bool fallback_completed = chast::wait_display_recovery_coordinator_supervised_process(
+        fallback_process.value, fallback_ready.value, 50, 5000, exit_code, &error);
+    observed_exit_code = STILL_ACTIVE;
+    require(!fallback_completed && error.find("timed out") != std::string::npos &&
+            WaitForSingleObject(fallback_process.value, 0) == WAIT_OBJECT_0 &&
+            GetExitCodeProcess(fallback_process.value, &observed_exit_code) != FALSE &&
+            observed_exit_code == 92,
+        "when Job termination fails, timeout must terminate and drain the child process directly");
+    std::printf("supervised helper timeout terminated and drained children through Job and process fallback; pending action remains retryable\n");
 }

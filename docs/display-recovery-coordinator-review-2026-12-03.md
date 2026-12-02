@@ -45,3 +45,5 @@ Windows Release `chast-host` 与 `chast-display-installer-test` 构建通过，�
 2026-12-03 跨进程协调器崩溃接班验证：测试使用真实独立协调器子进程、受保护 CCOJ1/CCOA1 文件及生产 recovery reservation；两个边界分别在 ActionIntent 刷盘后、模拟布局效果写入后立即强杀协调器。新进程重新取得源日志与拓扑 lease，确认磁盘上仅有完整 ActionIntent：若合成当前状态仍等于持久前置状态则按原批准动作重试，若已等于精确目标则不重放写动作而写入 RecoveryReceipt，之后均独立确认效果并完成布局验证。测试覆盖 2/2 崩溃边界；Release installer test 构建通过，关联 CTest 15/15 PASS，103.33 秒。桌面状态通过隔离文件和 fake worker 表示，未调用真实 SetDisplayConfig，也没有改动物理显示器；该验证证明协调器日志/租约的进程级接手，不证明真实 worker 在设备写入窗口内崩溃时的驱动与 CCD 行为。
 
 当前下一步：覆盖生产 helper 在设备提交前退出、提交结果不确定及 coordinator/helper 交界处回执丢失的隔离故障注入；实现获批 runtime/saved mode 写入、adapter LUID 变化映射、精确 PnP 输出重建及源事务最终归档。随后在专门可回滚环境验收真实布局恢复及 Windows 显示/驱动/ACL/UAC/SCM/重启路径，并完成 W1/W5 发布门禁。H01 签名正向验收因缺少真实发布证书和签名映像暂不可做，但不阻碍隔离开发。
+
+2026-12-03 helper 超时清理回退：生产等待函数在专属 Job 的 `TerminateJobObject` 失败时，改为直接 `TerminateProcess`，并记录 Job、进程终止及排空阶段的 Win32 错误；等待失败仍保留可重试 pending。超时专项保留 Job 终止成功场景，另用非 Job 事件句柄触发 Job 终止失败，确认直接进程终止后子进程排空且退出码为 92。Release `chast-host` 与 installer test 构建通过；关联 CTest **16/16 PASS，148.84 秒**。测试只运行隔离等待子进程，没有执行显示或驱动写入；真实 helper 提交结果不确定与跨进程崩溃接班仍待后续故障注入。
