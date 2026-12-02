@@ -412,6 +412,38 @@ bool create_display_recovery_coordinator_supervised_process(
     return true;
 }
 
+bool wait_display_recovery_coordinator_supervised_process(
+    HANDLE process, HANDLE job, DWORD timeout_ms, DWORD drain_ms,
+    DWORD& exit_code, std::string* error) {
+    exit_code = 0;
+    if (!process || process == INVALID_HANDLE_VALUE || !job || job == INVALID_HANDLE_VALUE)
+        return fail(error, "supervised child wait requires a process and its dedicated Job");
+    const DWORD waited = WaitForSingleObject(process, timeout_ms);
+    if (waited == WAIT_OBJECT_0) {
+        if (!GetExitCodeProcess(process, &exit_code)) {
+            const DWORD code_error = GetLastError();
+            if (error) *error = "cannot read supervised child exit status (Win32 " +
+                std::to_string(code_error) + ")";
+            return false;
+        }
+        if (error) error->clear();
+        return true;
+    }
+
+    const DWORD wait_error = waited == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
+    TerminateJobObject(job, waited == WAIT_TIMEOUT ? 92 : 93);
+    const DWORD drained = WaitForSingleObject(process, drain_ms);
+    if (drained != WAIT_OBJECT_0)
+        return fail(error, "supervised child did not exit after its Job was terminated");
+    if (waited == WAIT_TIMEOUT)
+        return fail(error, "supervised display helper timed out; pending recovery remains retryable");
+    if (waited == WAIT_FAILED && error)
+        *error = "waiting for supervised child failed (Win32 " + std::to_string(wait_error) + ")";
+    else if (error)
+        *error = "supervised child returned an unexpected wait result";
+    return false;
+}
+
 bool launch_display_recovery_coordinator_layout_worker(const std::vector<uint8_t>& target,
     const std::array<uint8_t, 32>& plan_sha256,
     const std::array<uint8_t, 32>& action_sha256, uint32_t action_id,
@@ -480,17 +512,11 @@ bool launch_display_recovery_coordinator_layout_worker(const std::vector<uint8_t
         UnmapViewOfFile(mapping);
         return fail(error, "cannot start the supervised display recovery worker");
     }
-    const DWORD waited = WaitForSingleObject(worker.value, kWorkerTimeoutMs);
-    if (waited != WAIT_OBJECT_0) {
-        TerminateJobObject(job.value, 92);
-        WaitForSingleObject(worker.value, kWorkerDrainMs);
-        UnmapViewOfFile(mapping);
-        return fail(error, "display recovery worker timed out; preserve the pending action for observation-based recovery");
-    }
     DWORD exit_code = 99;
-    if (!GetExitCodeProcess(worker.value, &exit_code)) {
+    if (!wait_display_recovery_coordinator_supervised_process(
+            worker.value, job.value, kWorkerTimeoutMs, kWorkerDrainMs, exit_code, error)) {
         UnmapViewOfFile(mapping);
-        return fail(error, "cannot read the completed display worker exit status");
+        return false;
     }
     receipt.process_id = process.dwProcessId;
     receipt.process_created = worker_created;

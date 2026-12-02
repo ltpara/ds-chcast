@@ -62,6 +62,16 @@ bool create_display_recovery_coordinator_supervised_process(
     PROCESS_INFORMATION& process,
     std::string* error);
 
+// Waits for one child in its dedicated Job. Timeout or wait failure terminates
+// the Job and drains the child before returning failure.
+bool wait_display_recovery_coordinator_supervised_process(
+    HANDLE process,
+    HANDLE job,
+    DWORD timeout_ms,
+    DWORD drain_ms,
+    DWORD& exit_code,
+    std::string* error);
+
 // Runs only RestoreLayout and VerifyLayout actions from an exactly approved
 // plan. A write is issued by a kill-on-owner-close helper job, conditioned on
 // the exact pre-action topology. Mode and PnP writes remain unsupported.

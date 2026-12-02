@@ -36,6 +36,8 @@ Windows Release `chast-host` 与 installer test 构建通过；新增 verifier �
 
 Windows Release `chast-host` 与 `chast-display-installer-test` 构建通过，新增 helper handoff 与 Job-close 两项实际进程测试后，关联 CTest **13/13 PASS，103.03 秒**。fake-worker 场景覆盖获批动作筛选、同前置状态安全重试、外部布局变化时拒绝重放、回执丢失后的只读接手、模式双平面验证写计数为零及 CLI 解析。真实 helper 集成测试经生产启动器创建 `chast-display-guard.exe` 子进程，将其加入指定 Job，并通过单一继承共享内存接收回执；故意错误的前置摘要使 helper 在任何 `SetDisplayConfig` 调用前返回 `ERROR_REVISION_MISMATCH`（退出码 8），实际桌面拓扑前后相同。Job-close 测试复用生产进程创建器，使用仅发 ready 信号并等待的测试子进程，验证关闭最后的 Job 句柄会终止它。此次不执行真实显示写入；父进程崩溃后的事务接班、helper 超时/异常退出和真实硬件恢复仍待。进程测试也暴露并修复了进程属性值指向 `init()` 局部句柄变量的问题；现在句柄列表由属性所有者持有，且子进程恢复前验证了 Job 成员关系。
 
-下一步补 worker 超时、启动后异常退出与协调器进程崩溃的端到端接班/日志恢复故障注入；再实现获批模式写入、adapter LUID 变化映射、精确 PnP 输出重建和源事务最终归档。布局恢复的生产写入路径仍需在专门可回滚环境中验收；本轮只走了错误前置摘要的安全拒绝路径。
+2026-12-03 已将生产 helper 等待路径提取为受监督等待函数：等待超时或 API 等待失败时终止专属 Job，并等待子进程排空；超时错误明确保留 pending 动作供后续重试。新增真实子进程超时 CTest：测试 worker 发出 ready 后无限等待，生产等待函数在 50 ms 超时后终止 Job，验证子进程退出码 92 且已退出。该测试不触碰显示状态。Windows Release `chast-host` 与 `chast-display-installer-test` 构建通过；新增超时/Job-close 专项 **2/2 PASS，0.24 秒**，14 项关联 CTest **14/14 PASS，102.21 秒**。此次仍未做真实显示写入；启动后异常退出和协调器进程崩溃后的端到端日志接班仍待。
+
+下一步补 helper 启动后异常退出与协调器进程崩溃的端到端接班/日志恢复故障注入；再实现获批模式写入、adapter LUID 变化映射、精确 PnP 输出重建和源事务最终归档。布局恢复的生产写入路径仍需在专门可回滚环境中验收；本轮只走了错误前置摘要的安全拒绝路径。
 
 适配器重启后的新 LUID 与旧身份映射、usbmmidd 对已删除 PnP 输出的精确重建能力、跨启动人工裁决、真实 Windows 显示/驱动/ACL/UAC/SCM/重启验收，以及 W1/W5 发布门禁仍待。H01 签名正向验收需要用户目前没有的真实发布证书和签名映像；该限制不阻碍隔离协调器开发。

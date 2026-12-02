@@ -484,3 +484,52 @@ void display_recovery_coordinator_job_close_tests() {
         "closing the coordinator's final Job handle terminates its waiting child");
     std::printf("kill-on-job-close terminated the waiting child after coordinator handle closure\n");
 }
+
+void display_recovery_coordinator_helper_timeout_tests() {
+    struct LocalHandle {
+        HANDLE value = nullptr;
+        explicit LocalHandle(HANDLE handle = nullptr) : value(handle) {}
+        LocalHandle(const LocalHandle&) = delete;
+        LocalHandle& operator=(const LocalHandle&) = delete;
+        ~LocalHandle() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
+        void close() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); value = nullptr; }
+    };
+
+    LocalHandle job(CreateJobObjectW(nullptr, nullptr));
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    require(job.value && SetInformationJobObject(job.value, JobObjectExtendedLimitInformation,
+            &limits, sizeof(limits)) != FALSE,
+        "create a kill-on-close Job for the timeout test child");
+    SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
+    LocalHandle ready(CreateEventW(&security, TRUE, FALSE, nullptr));
+    require(ready.value != nullptr, "create the timeout child's inheritable ready event");
+
+    std::array<wchar_t, 32768> module{};
+    const DWORD length = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));
+    require(length != 0 && length < module.size(), "resolve the test executable for the timeout child");
+    const std::wstring executable(module.data(), length);
+    const std::wstring command = L"\"" + executable + L"\" --recovery-coordinator-job-close-wait-worker " +
+        std::to_wstring(reinterpret_cast<uintptr_t>(ready.value));
+    PROCESS_INFORMATION child{};
+    std::string error;
+    require(chast::create_display_recovery_coordinator_supervised_process(
+            executable, command, ready.value, job.value, child, &error),
+        "create the timeout child with the production handle whitelist and Job assignment");
+    LocalHandle process(child.hProcess), thread(child.hThread);
+    require(ResumeThread(thread.value) != DWORD(-1), "resume the timeout child");
+    thread.close();
+    require(WaitForSingleObject(ready.value, 5000) == WAIT_OBJECT_0,
+        "wait until the child is running before starting the timeout");
+
+    DWORD exit_code = 0;
+    const bool completed = chast::wait_display_recovery_coordinator_supervised_process(
+        process.value, job.value, 50, 5000, exit_code, &error);
+    DWORD observed_exit_code = STILL_ACTIVE;
+    require(!completed && error.find("timed out") != std::string::npos &&
+            WaitForSingleObject(process.value, 0) == WAIT_OBJECT_0 &&
+            GetExitCodeProcess(process.value, &observed_exit_code) != FALSE &&
+            observed_exit_code == 92,
+        "timeout must terminate and drain the helper Job while preserving a retryable pending action");
+    std::printf("supervised helper timeout terminated and drained its child; pending action remains retryable\n");
+}
