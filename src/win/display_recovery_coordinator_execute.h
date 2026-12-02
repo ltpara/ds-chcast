@@ -51,6 +51,17 @@ bool launch_display_recovery_coordinator_layout_worker(
     DisplayRecoveryCoordinatorWorkerReceipt& receipt,
     std::string* error);
 
+// Creates a suspended child in the supplied job. The child inherits exactly
+// one caller-selected handle. On success the caller owns both returned process
+// handles and must resume or terminate the child before releasing the job.
+bool create_display_recovery_coordinator_supervised_process(
+    const std::wstring& executable,
+    const std::wstring& command_line,
+    HANDLE inherited_handle,
+    HANDLE job,
+    PROCESS_INFORMATION& process,
+    std::string* error);
+
 // Runs only RestoreLayout and VerifyLayout actions from an exactly approved
 // plan. A write is issued by a kill-on-owner-close helper job, conditioned on
 // the exact pre-action topology. Mode and PnP writes remain unsupported.

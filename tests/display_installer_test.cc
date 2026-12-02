@@ -4805,6 +4805,9 @@ void effect_scenario(const std::wstring& requested, unsigned index) {
 #include "display_recovery_coordinator_execute_tests.h"
 int wmain(int argc, wchar_t** argv) {
     try {
+        if (argc > 1 && std::wstring(argv[1]) == L"--recovery-coordinator-job-close-wait-worker") {
+            return display_recovery_coordinator_job_close_wait_worker(argc, argv);
+        }
         if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-plan-tests") {
             display_recovery_coordinator_plan_tests(); return 0;
         }
@@ -4819,6 +4822,9 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-helper-handoff-tests") {
             return display_recovery_coordinator_helper_handoff_tests();
+        }
+        if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-job-close-tests") {
+            display_recovery_coordinator_job_close_tests(); return 0;
         }
         if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-journal-tests") {
             display_recovery_coordinator_journal_tests(); return 0;

@@ -364,6 +364,54 @@ struct ProcAttributes {
 
 } // namespace
 
+bool create_display_recovery_coordinator_supervised_process(
+    const std::wstring& executable, const std::wstring& command_line,
+    HANDLE inherited_handle, HANDLE job, PROCESS_INFORMATION& process,
+    std::string* error) {
+    process = {};
+    if (executable.empty() || executable.find(L'"') != std::wstring::npos ||
+        !inherited_handle || inherited_handle == INVALID_HANDLE_VALUE ||
+        !job || job == INVALID_HANDLE_VALUE)
+        return fail(error, "supervised child process arguments are incomplete");
+    DWORD inherited_flags = 0;
+    if (!GetHandleInformation(inherited_handle, &inherited_flags) ||
+        !(inherited_flags & HANDLE_FLAG_INHERIT))
+        return fail(error, "the single child capability handle is not inheritable");
+    ProcAttributes attributes;
+    if (!attributes.init(inherited_handle, job))
+        return fail(error, "cannot prepare the child handle whitelist and job assignment");
+    std::wstring mutable_command = command_line;
+    STARTUPINFOEXW startup{};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.lpAttributeList = attributes.list;
+    BOOL in_job = FALSE;
+    if (!IsProcessInJob(GetCurrentProcess(), nullptr, &in_job)) {
+        const DWORD query_error = GetLastError();
+        if (error) *error = "cannot determine coordinator job membership (Win32 " +
+            std::to_string(query_error) + ")";
+        return false;
+    }
+    const DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT |
+        (in_job ? CREATE_BREAKAWAY_FROM_JOB : 0);
+    if (!CreateProcessW(executable.c_str(), mutable_command.data(), nullptr, nullptr, TRUE, flags,
+            nullptr, nullptr, &startup.StartupInfo, &process)) {
+        const DWORD create_error = GetLastError();
+        if (error) *error = "cannot create the suspended supervised child process (Win32 " +
+            std::to_string(create_error) + ")";
+        return false;
+    }
+    BOOL supervised = FALSE;
+    if (!IsProcessInJob(process.hProcess, job, &supervised) || !supervised) {
+        TerminateProcess(process.hProcess, 90);
+        WaitForSingleObject(process.hProcess, kWorkerDrainMs);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        process = {};
+        return fail(error, "supervised child process was not assigned to the supplied Job");
+    }
+    return true;
+}
+
 bool launch_display_recovery_coordinator_layout_worker(const std::vector<uint8_t>& target,
     const std::array<uint8_t, 32>& plan_sha256,
     const std::array<uint8_t, 32>& action_sha256, uint32_t action_id,
@@ -409,40 +457,22 @@ bool launch_display_recovery_coordinator_layout_worker(const std::vector<uint8_t
         UnmapViewOfFile(mapping);
         return fail(error, "cannot create the restricted layout worker capability handle");
     }
-    ProcAttributes attributes;
     const auto executable = helper_path();
-    if (executable.empty() || executable.find(L'"') != std::wstring::npos ||
-        !attributes.init(inherited.value, job.value)) {
+    if (executable.empty() || executable.find(L'"') != std::wstring::npos) {
         UnmapViewOfFile(mapping);
-        return fail(error, "cannot prepare the fixed display helper and handle whitelist");
+        return fail(error, "cannot locate the fixed display helper");
     }
     std::wstring command = L"\"" + executable + L"\" --recovery-layout-worker " +
         std::to_wstring(reinterpret_cast<uintptr_t>(inherited.value));
-    STARTUPINFOEXW startup{};
-    startup.StartupInfo.cb = sizeof(startup);
-    startup.lpAttributeList = attributes.list;
     PROCESS_INFORMATION process{};
-    BOOL in_job = FALSE;
-    const DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT |
-        (IsProcessInJob(GetCurrentProcess(), nullptr, &in_job) && in_job ? CREATE_BREAKAWAY_FROM_JOB : 0);
-    if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE, flags,
-            nullptr, nullptr, &startup.StartupInfo, &process)) {
-        const DWORD create_error = GetLastError();
+    if (!create_display_recovery_coordinator_supervised_process(executable, command,
+            inherited.value, job.value, process, error)) {
         UnmapViewOfFile(mapping);
-        if (error) *error = "cannot create the suspended display recovery worker (Win32 " +
-            std::to_string(create_error) + ")";
         return false;
     }
     OwnedHandle worker(process.hProcess), thread(process.hThread);
     CloseHandle(inherited.value);
     inherited.value = nullptr;
-    BOOL supervised = FALSE;
-    if (!IsProcessInJob(worker.value, job.value, &supervised) || !supervised) {
-        TerminateJobObject(job.value, 90);
-        WaitForSingleObject(worker.value, kWorkerDrainMs);
-        UnmapViewOfFile(mapping);
-        return fail(error, "display recovery worker was not assigned to its supervision job");
-    }
     FILETIME worker_created{};
     if (!filetime(worker.value, worker_created) || ResumeThread(thread.value) == DWORD(-1)) {
         TerminateJobObject(job.value, 91);

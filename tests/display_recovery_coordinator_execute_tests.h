@@ -3,6 +3,7 @@
 #include "win/display_uninstall_topology.h"
 #include "chast/machine_state_security.h"
 #include <bcrypt.h>
+#include <limits>
 
 namespace {
 std::array<uint8_t, 32> recovery_executor_test_digest(const std::vector<uint8_t>& bytes) {
@@ -421,4 +422,65 @@ int display_recovery_coordinator_helper_handoff_tests() {
         "launch the real helper in its assigned Job, read its shared-memory rejection receipt, and prove no display change occurred");
     std::printf("real helper handoff rejected stale precondition without changing the desktop\n");
     return 0;
+}
+
+int display_recovery_coordinator_job_close_wait_worker(int argc, wchar_t** argv) {
+    if (argc != 3 || std::wstring(argv[1]) != L"--recovery-coordinator-job-close-wait-worker") return 2;
+    uintptr_t raw = 0;
+    for (const wchar_t* digit = argv[2]; *digit; ++digit) {
+        if (*digit < L'0' || *digit > L'9' ||
+            raw > (std::numeric_limits<uintptr_t>::max() - (*digit - L'0')) / 10) return 2;
+        raw = raw * 10 + (*digit - L'0');
+    }
+    if (!raw || raw == std::numeric_limits<uintptr_t>::max()) return 2;
+    HANDLE ready = reinterpret_cast<HANDLE>(raw);
+    DWORD flags = 0;
+    if (!GetHandleInformation(ready, &flags) || !(flags & HANDLE_FLAG_INHERIT) || !SetEvent(ready)) return 3;
+    Sleep(INFINITE);
+    return 4;
+}
+
+void display_recovery_coordinator_job_close_tests() {
+    struct LocalHandle {
+        HANDLE value = nullptr;
+        explicit LocalHandle(HANDLE handle = nullptr) : value(handle) {}
+        LocalHandle(const LocalHandle&) = delete;
+        LocalHandle& operator=(const LocalHandle&) = delete;
+        ~LocalHandle() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
+        void close() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); value = nullptr; }
+    };
+
+    LocalHandle job(CreateJobObjectW(nullptr, nullptr));
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    require(job.value && SetInformationJobObject(job.value, JobObjectExtendedLimitInformation,
+            &limits, sizeof(limits)) != FALSE,
+        "create a kill-on-job-close fixture without touching display state");
+    SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
+    LocalHandle ready(CreateEventW(&security, TRUE, FALSE, nullptr));
+    require(ready.value != nullptr, "create the sole inheritable ready event for the child");
+
+    std::array<wchar_t, 32768> module{};
+    const DWORD length = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));
+    require(length != 0 && length < module.size(), "resolve the test executable for the suspended child");
+    const std::wstring executable(module.data(), length);
+    const std::wstring command = L"\"" + executable + L"\" --recovery-coordinator-job-close-wait-worker " +
+        std::to_wstring(reinterpret_cast<uintptr_t>(ready.value));
+    PROCESS_INFORMATION child{};
+    std::string error;
+    require(chast::create_display_recovery_coordinator_supervised_process(
+            executable, command, ready.value, job.value, child, &error),
+        "create a suspended child with the production handle whitelist and Job assignment");
+    LocalHandle process(child.hProcess), thread(child.hThread);
+    BOOL assigned = FALSE;
+    require(IsProcessInJob(process.value, job.value, &assigned) != FALSE && assigned,
+        "verify the suspended test child belongs to the exact kill-on-close Job");
+    require(ResumeThread(thread.value) != DWORD(-1), "resume the child to its ready wait");
+    thread.close();
+    const DWORD ready_wait = WaitForSingleObject(ready.value, 5000);
+    job.close();
+    const DWORD child_wait = WaitForSingleObject(process.value, 5000);
+    require(ready_wait == WAIT_OBJECT_0 && child_wait == WAIT_OBJECT_0,
+        "closing the coordinator's final Job handle terminates its waiting child");
+    std::printf("kill-on-job-close terminated the waiting child after coordinator handle closure\n");
 }
