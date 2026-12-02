@@ -4826,6 +4826,9 @@ int wmain(int argc, wchar_t** argv) {
         if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-helper-handoff-tests") {
             return display_recovery_coordinator_helper_handoff_tests();
         }
+        if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-mode-handoff-tests") {
+            return display_recovery_coordinator_mode_handoff_tests();
+        }
         if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-job-close-tests") {
             display_recovery_coordinator_job_close_tests(); return 0;
         }

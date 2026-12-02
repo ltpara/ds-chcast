@@ -740,6 +740,11 @@ if(CHAST_BUILD_TESTS)
     # ProgramData override never enters the production chast.host library.
     target_compile_definitions(chast-display-installer-test PRIVATE CHAST_DISPLAY_DRIVER_TEST_ROOT=1)
     target_link_libraries(chast-display-installer-test PRIVATE chast.host)
+    add_dependencies(chast-display-installer-test chast-display-guard)
+    add_custom_command(TARGET chast-display-installer-test POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:chast-display-guard> $<TARGET_FILE_DIR:chast-display-installer-test>
+        VERBATIM)
     add_executable(chast-virtual-display-probe-test tests/virtual_display_probe_test.cc)
     target_include_directories(chast-virtual-display-probe-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(chast-virtual-display-probe-test PRIVATE chast.host)
@@ -1065,6 +1070,8 @@ if(CHAST_BUILD_TESTS)
     set_tests_properties(display_recovery_coordinator_execute PROPERTIES TIMEOUT 60 RESOURCE_LOCK display_change_lease)
     add_test(NAME display_recovery_coordinator_helper_handoff COMMAND chast-display-installer-test --recovery-coordinator-helper-handoff-tests)
     set_tests_properties(display_recovery_coordinator_helper_handoff PROPERTIES TIMEOUT 30 RESOURCE_LOCK display_change_lease SKIP_RETURN_CODE 77)
+    add_test(NAME display_recovery_coordinator_mode_handoff COMMAND chast-display-installer-test --recovery-coordinator-mode-handoff-tests)
+    set_tests_properties(display_recovery_coordinator_mode_handoff PROPERTIES TIMEOUT 30 RESOURCE_LOCK display_change_lease SKIP_RETURN_CODE 77)
     add_test(NAME display_recovery_coordinator_job_close COMMAND chast-display-installer-test --recovery-coordinator-job-close-tests)
     set_tests_properties(display_recovery_coordinator_job_close PROPERTIES TIMEOUT 30 RESOURCE_LOCK display_change_lease)
     add_test(NAME display_recovery_coordinator_helper_timeout COMMAND chast-display-installer-test --recovery-coordinator-helper-timeout-tests)

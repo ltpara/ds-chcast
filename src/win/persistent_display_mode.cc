@@ -92,6 +92,23 @@ bool valid_mode(const DEVMODEW& mode) {
         mode.dmDisplayFrequency && mode.dmDisplayFrequency <= 1000 && mode.dmBitsPerPel && mode.dmBitsPerPel <= 128 &&
         (!(mode.dmFields & DM_DISPLAYORIENTATION) || mode.dmDisplayOrientation <= DMDO_270);
 }
+bool mode_from_semantic_value(const PersistentModeSemanticValue& value, DEVMODEW& mode) {
+    constexpr DWORD allowed_fields = mode_fields | layout_fields;
+    mode = {};
+    if ((value.fields & ~allowed_fields) || (value.fields & mode_fields) != mode_fields) return false;
+    mode.dmSize = sizeof(mode);
+    mode.dmFields = value.fields;
+    mode.dmPelsWidth = value.width;
+    mode.dmPelsHeight = value.height;
+    mode.dmDisplayFrequency = value.refresh_hz;
+    mode.dmBitsPerPel = value.bits_per_pixel;
+    mode.dmPosition.x = value.position_x;
+    mode.dmPosition.y = value.position_y;
+    mode.dmDisplayOrientation = value.orientation;
+    mode.dmDisplayFlags = value.display_flags;
+    mode.dmDisplayFixedOutput = value.fixed_output;
+    return valid_mode(mode);
+}
 bool terminated(const wchar_t* value, size_t size) {
     return *value && std::find(value, value + size, L'\0') != value + size;
 }
@@ -473,6 +490,55 @@ bool observe_persistent_display_mode_planes(const PersistentDisplayModeSemantics
         candidate.planes[plane] = semantic_value(samples[1][plane]);
     observed = candidate;
     return true;
+}
+bool conditionally_write_persistent_display_mode_plane(
+    const PersistentDisplayModeSemantics& semantics, uint32_t plane,
+    const PersistentModeSemanticValue& precondition,
+    const PersistentModeSemanticValue& target,
+    PersistentModePlaneWriteResult& result, LONG* change_status,
+    std::string* error, std::shared_ptr<PersistentDisplayModeBackend> backend) {
+    result = PersistentModePlaneWriteResult::Rejected;
+    if (change_status) *change_status = DISP_CHANGE_FAILED;
+    if (error) error->clear();
+    DEVMODEW expected_mode{}, target_mode{};
+    if (plane > 1 || !mode_from_semantic_value(precondition, expected_mode) ||
+        !mode_from_semantic_value(target, target_mode) || precondition.fields != target.fields)
+        return fail(error, "conditional persistent mode write has an invalid plane or semantic target");
+    if (!backend) backend = std::make_shared<WindowsBackend>();
+
+    PersistentModeObservedPlanes before{};
+    if (!observe_persistent_display_mode_planes(semantics, before, error, backend)) return false;
+    if (before.planes[plane] == target) {
+        result = PersistentModePlaneWriteResult::AlreadyTarget;
+        if (error) error->clear();
+        return true;
+    }
+    if (before.planes[plane] != precondition)
+        return fail(error, "persistent mode plane no longer matches its recorded write precondition");
+
+    const auto request = mode_request(target_mode);
+    const DWORD flags = plane == 1 ? CDS_UPDATEREGISTRY | CDS_NORESET : 0;
+    const LONG status = backend->change(semantics.device, request, flags);
+    if (change_status) *change_status = status;
+
+    PersistentModeObservedPlanes after{};
+    if (!observe_persistent_display_mode_planes(semantics, after, error, backend)) {
+        result = PersistentModePlaneWriteResult::Failed;
+        return false;
+    }
+    if (after.planes[plane] == target) {
+        result = PersistentModePlaneWriteResult::Submitted;
+        if (error) error->clear();
+        return true;
+    }
+    if (after.planes[plane] == precondition) {
+        result = PersistentModePlaneWriteResult::Failed;
+        if (error) *error = "persistent mode plane remains at its precondition after ChangeDisplaySettingsEx (result " +
+            std::to_string(status) + ")";
+        return false;
+    }
+    result = PersistentModePlaneWriteResult::Rejected;
+    return fail(error, "persistent mode plane changed to an unapproved value during the conditional write");
 }
 bool set_persistent_display_mode(const std::wstring& device, const VirtualDisplayMode& wanted,
     const DisplayChangeLease& owner, std::string* error,

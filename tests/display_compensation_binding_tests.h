@@ -122,8 +122,17 @@ public:
         }
         return true;
     }
-    LONG change(const std::wstring&, const DEVMODEW&, DWORD) override {
+    LONG change(const std::wstring&, const DEVMODEW& value, DWORD flags) override {
         ++state_->changes;
+        const bool saved = (flags & CDS_UPDATEREGISTRY) != 0;
+        require(flags == (saved ? DWORD(CDS_UPDATEREGISTRY | CDS_NORESET) : DWORD(0)) &&
+            value.dmFields == (DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL),
+            "coordinator mode backend receives only the exact plane and size/rate/depth request");
+        auto& plane = saved ? state_->saved : state_->runtime;
+        plane.dmPelsWidth = value.dmPelsWidth;
+        plane.dmPelsHeight = value.dmPelsHeight;
+        plane.dmDisplayFrequency = value.dmDisplayFrequency;
+        plane.dmBitsPerPel = value.dmBitsPerPel;
         return DISP_CHANGE_SUCCESSFUL;
     }
 private:

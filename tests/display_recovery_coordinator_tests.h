@@ -64,18 +64,18 @@ chast::DisplayRecoveryCoordinatorPlan coordinator_fixture_plan(CompensationBindi
 
     using Action = chast::DisplayRecoveryCoordinatorAction;
     using Kind = chast::DisplayRecoveryCoordinatorActionKind;
-    Action runtime_restore; runtime_restore.id = 1; runtime_restore.kind = Kind::RestoreRuntimeMode;
-    runtime_restore.source_index = 1; runtime_restore.mode_target_index = 0;
-    plan.actions.push_back(runtime_restore);
-    Action runtime_verify; runtime_verify.id = 2; runtime_verify.kind = Kind::VerifyRuntimeMode;
-    runtime_verify.source_index = 1; runtime_verify.mode_target_index = 0; runtime_verify.predecessors = {1};
-    plan.actions.push_back(runtime_verify);
-    Action saved_restore; saved_restore.id = 3; saved_restore.kind = Kind::RestoreSavedMode;
-    saved_restore.source_index = 1; saved_restore.mode_target_index = 1; saved_restore.predecessors = {2};
+    Action saved_restore; saved_restore.id = 1; saved_restore.kind = Kind::RestoreSavedMode;
+    saved_restore.source_index = 1; saved_restore.mode_target_index = 1;
     plan.actions.push_back(saved_restore);
-    Action saved_verify; saved_verify.id = 4; saved_verify.kind = Kind::VerifySavedMode;
-    saved_verify.source_index = 1; saved_verify.mode_target_index = 1; saved_verify.predecessors = {3};
+    Action saved_verify; saved_verify.id = 2; saved_verify.kind = Kind::VerifySavedMode;
+    saved_verify.source_index = 1; saved_verify.mode_target_index = 1; saved_verify.predecessors = {1};
     plan.actions.push_back(saved_verify);
+    Action runtime_restore; runtime_restore.id = 3; runtime_restore.kind = Kind::RestoreRuntimeMode;
+    runtime_restore.source_index = 1; runtime_restore.mode_target_index = 0; runtime_restore.predecessors = {2};
+    plan.actions.push_back(runtime_restore);
+    Action runtime_verify; runtime_verify.id = 4; runtime_verify.kind = Kind::VerifyRuntimeMode;
+    runtime_verify.source_index = 1; runtime_verify.mode_target_index = 0; runtime_verify.predecessors = {3};
+    plan.actions.push_back(runtime_verify);
     Action preserved_topology; preserved_topology.id = 5; preserved_topology.kind = Kind::VerifyLayout;
     preserved_topology.source_index = 0; preserved_topology.predecessors = {2, 4};
     plan.actions.push_back(preserved_topology);

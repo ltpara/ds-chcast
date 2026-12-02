@@ -9,12 +9,14 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <type_traits>
 
 namespace chast {
 namespace {
 constexpr uint32_t kIntentMagic = 0x31574943; // CIW1
 constexpr uint32_t kReceiptMagic = 0x31525743; // CWR1
 constexpr uint32_t kWorkerMagic = 0x31574c43; // CLW1
+constexpr uint32_t kModeWorkerMagic = 0x314d5743; // CWM1
 constexpr uint32_t kProtocolVersion = 1;
 constexpr DWORD kWorkerTimeoutMs = 120000;
 constexpr DWORD kWorkerDrainMs = 5000;
@@ -43,6 +45,16 @@ bool sha256(const uint8_t* data, size_t size, std::array<uint8_t, 32>& output) {
     if (hash) BCryptDestroyHash(hash);
     if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
     return ok;
+}
+
+bool is_mode_write(DisplayRecoveryCoordinatorActionKind kind) {
+    return kind == DisplayRecoveryCoordinatorActionKind::RestoreRuntimeMode ||
+        kind == DisplayRecoveryCoordinatorActionKind::RestoreSavedMode;
+}
+
+uint32_t mode_action_plane(DisplayRecoveryCoordinatorActionKind kind) {
+    return kind == DisplayRecoveryCoordinatorActionKind::RestoreRuntimeMode ||
+        kind == DisplayRecoveryCoordinatorActionKind::VerifyRuntimeMode ? 0u : 1u;
 }
 
 void put_u32(std::vector<uint8_t>& bytes, uint32_t value) {
@@ -122,6 +134,8 @@ bool is_layout_kind(DisplayRecoveryCoordinatorActionKind kind) {
 
 bool is_supported_action(DisplayRecoveryCoordinatorActionKind kind) {
     return is_layout_kind(kind) ||
+        kind == DisplayRecoveryCoordinatorActionKind::RestoreRuntimeMode ||
+        kind == DisplayRecoveryCoordinatorActionKind::RestoreSavedMode ||
         kind == DisplayRecoveryCoordinatorActionKind::VerifyRuntimeMode ||
         kind == DisplayRecoveryCoordinatorActionKind::VerifySavedMode;
 }
@@ -155,20 +169,18 @@ std::vector<uint8_t> encode_mode_value(const PersistentModeSemanticValue& value)
     return bytes;
 }
 
-bool observe_mode(DisplayDriverRecoveryReservation& reservation,
+bool observe_mode_state(DisplayDriverRecoveryReservation& reservation,
     const DisplayRecoveryCoordinatorPlan& plan, const DisplayRecoveryCoordinatorAction& action,
-    std::shared_ptr<PersistentDisplayModeBackend> backend,
-    std::vector<uint8_t>& evidence, std::string* error) {
-    evidence.clear();
+    uint32_t expected_plane, std::shared_ptr<PersistentDisplayModeBackend> backend,
+    DisplayDriverRecoveryPersistentModeObservation& observed, std::string* error) {
+    observed = {};
     if (action.source_index >= plan.sources.size() || action.mode_target_index >= plan.mode_targets.size())
-        return fail(error, "mode verification action has no exact approved source and target");
+        return fail(error, "mode action has no exact approved source and target");
     const auto& source = plan.sources[action.source_index];
     const auto& target = plan.mode_targets[action.mode_target_index];
-    const uint32_t plane = action.kind == DisplayRecoveryCoordinatorActionKind::VerifyRuntimeMode ? 0u : 1u;
     if (source.binding.recovery.identity.kind != DisplayRecoveryKind::PersistentMode ||
-        target.output_index != source.output_index || target.plane != plane)
-        return fail(error, "mode verification action does not match its CCO1 source or plane");
-    DisplayDriverRecoveryPersistentModeObservation observed;
+        target.output_index != source.output_index || target.plane != expected_plane)
+        return fail(error, "mode action does not match its CCO1 source or plane");
     if (!reservation.observe_selected_persistent_mode(observed, error, std::move(backend)) ||
         !same_binding(observed.binding, source.binding) ||
         observed.output_mapping.classification != DisplayRecoveryOutputMappingClass::UniqueBaselineMatch ||
@@ -177,7 +189,19 @@ bool observe_mode(DisplayDriverRecoveryReservation& reservation,
         !same_luid(observed.output_mapping.target_adapter, source.target_adapter) ||
         observed.output_mapping.target_id != source.target_id ||
         _wcsicmp(observed.semantics.monitor.c_str(), source.monitor_interface.c_str()) != 0)
-        return fail(error, "mode verification could not revalidate the exact reserved CPM1 identity");
+        return fail(error, "mode action could not revalidate the exact reserved CPM1 identity");
+    return true;
+}
+
+bool observe_mode(DisplayDriverRecoveryReservation& reservation,
+    const DisplayRecoveryCoordinatorPlan& plan, const DisplayRecoveryCoordinatorAction& action,
+    std::shared_ptr<PersistentDisplayModeBackend> backend,
+    std::vector<uint8_t>& evidence, std::string* error) {
+    evidence.clear();
+    const uint32_t plane = mode_action_plane(action.kind);
+    DisplayDriverRecoveryPersistentModeObservation observed;
+    if (!observe_mode_state(reservation, plan, action, plane, std::move(backend), observed, error)) return false;
+    const auto& target = plan.mode_targets[action.mode_target_index];
     const auto& value = observed.observed.planes[plane];
     if (value != target.value)
         return fail(error, plane == 0
@@ -253,6 +277,22 @@ bool validate_completed_layout_actions(const DisplayRecoveryCoordinatorPlan& pla
                 return fail(error, "completed mode verification lacks exact target-bound observations");
             continue;
         }
+        if (is_mode_write(action.kind)) {
+            if (action.mode_target_index >= plan.mode_targets.size() ||
+                action.source_index >= plan.sources.size())
+                return fail(error, "completed mode write has no exact approved source or target");
+            std::array<uint8_t, 32> precondition{};
+            if (!read_intent(intent, action.id, precondition))
+                return fail(error, "completed mode write has an invalid durable pre-action precondition");
+            const auto expected = make_evidence(action.kind,
+                encode_mode_value(plan.mode_targets[action.mode_target_index].value));
+            const bool receipt_valid = receipt.kind == DisplayRecoveryCoordinatorRecordKind::WorkerReceipt
+                ? read_worker_receipt(receipt, action.id, precondition)
+                : receipt.kind == DisplayRecoveryCoordinatorRecordKind::RecoveryReceipt && receipt.payload == expected;
+            if (!receipt_valid || expected.empty() || effect.payload != expected)
+                return fail(error, "completed mode write lacks a valid worker/adoption receipt and exact effect confirmation");
+            continue;
+        }
         std::array<uint8_t, 32> precondition{};
         if (!read_intent(intent, action.id, precondition))
             return fail(error, "completed layout write has an invalid durable pre-action precondition");
@@ -309,6 +349,30 @@ struct WorkerMappingHeader {
     std::array<uint8_t, 32> precondition_sha256{};
     uint32_t layout_bytes = 0;
 };
+
+struct ModeWorkerMappingHeader {
+    uint32_t magic = kModeWorkerMagic;
+    uint32_t version = kProtocolVersion;
+    uint32_t mapping_bytes = 0;
+    uint32_t action_id = 0;
+    uint32_t plane = UINT32_MAX;
+    DWORD parent_pid = 0;
+    FILETIME parent_created{};
+    DWORD worker_pid = 0;
+    FILETIME worker_created{};
+    volatile LONG status = 0;
+    DWORD system_error = ERROR_SUCCESS;
+    uint32_t result = 0;
+    std::array<uint8_t, 32> plan_sha256{};
+    std::array<uint8_t, 32> action_sha256{};
+    std::array<uint8_t, 32> precondition_sha256{};
+    wchar_t device[256]{};
+    wchar_t monitor[512]{};
+    LUID adapter{};
+    PersistentModeSemanticValue precondition{};
+    PersistentModeSemanticValue target{};
+};
+static_assert(std::is_trivially_copyable_v<ModeWorkerMappingHeader>);
 
 std::wstring helper_path() {
     std::array<wchar_t, 32768> path{};
@@ -553,6 +617,113 @@ bool launch_display_recovery_coordinator_layout_worker(const std::vector<uint8_t
     return true;
 }
 
+bool launch_display_recovery_coordinator_mode_worker(
+    const DisplayRecoveryCoordinatorModeWorkerRequest& request,
+    DisplayRecoveryCoordinatorWorkerReceipt& receipt, std::string* error) {
+    receipt = {};
+    if (error) error->clear();
+    const auto has_digest = [](const std::array<uint8_t, 32>& digest) {
+        return std::any_of(digest.begin(), digest.end(), [](uint8_t byte) { return byte != 0; });
+    };
+    const auto& semantics = request.semantics;
+    if (request.plane > 1 || !request.action_id || semantics.device.empty() || semantics.device.size() >= 256 ||
+        semantics.monitor.empty() || semantics.monitor.size() >= 512 ||
+        semantics.device.find(L'\0') != std::wstring::npos || semantics.monitor.find(L'\0') != std::wstring::npos ||
+        !has_digest(request.plan_sha256) || !has_digest(request.action_sha256) ||
+        !has_digest(request.precondition_sha256))
+        return fail(error, "approved mode helper request is incomplete or outside its bounds");
+    const auto precondition_bytes = encode_mode_value(request.precondition);
+    std::array<uint8_t, 32> precondition_digest{};
+    if (!sha256(precondition_bytes.data(), precondition_bytes.size(), precondition_digest) ||
+        precondition_digest != request.precondition_sha256)
+        return fail(error, "approved mode helper precondition digest does not bind its exact mode value");
+
+    OwnedHandle section(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+        0, sizeof(ModeWorkerMappingHeader), nullptr));
+    if (!section.value) return fail(error, "cannot allocate the isolated mode worker request");
+    auto* mapping = static_cast<ModeWorkerMappingHeader*>(MapViewOfFile(section.value,
+        FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(ModeWorkerMappingHeader)));
+    if (!mapping) return fail(error, "cannot map the isolated mode worker request");
+    *mapping = {};
+    mapping->mapping_bytes = sizeof(ModeWorkerMappingHeader);
+    mapping->action_id = request.action_id;
+    mapping->plane = request.plane;
+    mapping->parent_pid = GetCurrentProcessId();
+    mapping->plan_sha256 = request.plan_sha256;
+    mapping->action_sha256 = request.action_sha256;
+    mapping->precondition_sha256 = request.precondition_sha256;
+    std::copy(semantics.device.begin(), semantics.device.end(), mapping->device);
+    std::copy(semantics.monitor.begin(), semantics.monitor.end(), mapping->monitor);
+    mapping->adapter = semantics.adapter;
+    mapping->precondition = request.precondition;
+    mapping->target = request.target;
+    OwnedHandle parent(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, mapping->parent_pid));
+    if (!parent.value || !filetime(parent.value, mapping->parent_created)) {
+        UnmapViewOfFile(mapping);
+        return fail(error, "cannot bind the mode worker to its live coordinator process");
+    }
+
+    OwnedHandle job(CreateJobObjectW(nullptr, nullptr));
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!job.value || !SetInformationJobObject(job.value, JobObjectExtendedLimitInformation,
+            &limits, sizeof(limits))) {
+        UnmapViewOfFile(mapping);
+        return fail(error, "cannot establish kill-on-owner-close mode worker supervision");
+    }
+    OwnedHandle inherited;
+    if (!DuplicateHandle(GetCurrentProcess(), section.value, GetCurrentProcess(), &inherited.value,
+            FILE_MAP_READ | FILE_MAP_WRITE, TRUE, 0)) {
+        UnmapViewOfFile(mapping);
+        return fail(error, "cannot create the restricted mode worker capability handle");
+    }
+    const auto executable = helper_path();
+    if (executable.empty() || executable.find(L'"') != std::wstring::npos) {
+        UnmapViewOfFile(mapping);
+        return fail(error, "cannot locate the fixed display helper");
+    }
+    std::wstring command = L"\"" + executable + L"\" --recovery-mode-worker " +
+        std::to_wstring(reinterpret_cast<uintptr_t>(inherited.value));
+    PROCESS_INFORMATION process{};
+    if (!create_display_recovery_coordinator_supervised_process(executable, command,
+            inherited.value, job.value, process, error)) {
+        UnmapViewOfFile(mapping);
+        return false;
+    }
+    OwnedHandle worker(process.hProcess), thread(process.hThread);
+    CloseHandle(inherited.value);
+    inherited.value = nullptr;
+    FILETIME worker_created{};
+    if (!filetime(worker.value, worker_created) || ResumeThread(thread.value) == DWORD(-1)) {
+        TerminateJobObject(job.value, 91);
+        WaitForSingleObject(worker.value, kWorkerDrainMs);
+        UnmapViewOfFile(mapping);
+        return fail(error, "cannot start the supervised display recovery mode worker");
+    }
+    DWORD exit_code = 99;
+    if (!wait_display_recovery_coordinator_supervised_process(
+            worker.value, job.value, kWorkerTimeoutMs, kWorkerDrainMs, exit_code, error)) {
+        UnmapViewOfFile(mapping);
+        return false;
+    }
+    receipt.process_id = process.dwProcessId;
+    receipt.process_created = worker_created;
+    receipt.exit_code = exit_code;
+    receipt.result = static_cast<DisplayRecoveryCoordinatorWorkerResult>(
+        InterlockedCompareExchange(&mapping->status, 0, 0));
+    receipt.system_error = mapping->system_error;
+    receipt.precondition_sha256 = request.precondition_sha256;
+    if (mapping->worker_pid != process.dwProcessId ||
+        CompareFileTime(&mapping->worker_created, &worker_created) != 0 ||
+        (receipt.result != DisplayRecoveryCoordinatorWorkerResult::Submitted &&
+         receipt.result != DisplayRecoveryCoordinatorWorkerResult::AlreadyTarget) || exit_code != 0) {
+        UnmapViewOfFile(mapping);
+        return fail(error, "display mode helper did not report a completed conditional mode write");
+    }
+    UnmapViewOfFile(mapping);
+    return true;
+}
+
 namespace {
 
 bool exact_output_identity(const DisplayUninstallTopology& current,
@@ -708,6 +879,101 @@ int run_display_recovery_coordinator_layout_worker(int argc, wchar_t** argv) {
     return code;
 }
 
+int run_display_recovery_coordinator_mode_worker(int argc, wchar_t** argv) {
+    if (argc != 3 || std::wstring(argv[1]) != L"--recovery-mode-worker" ||
+        !process_is_elevated_administrator()) return 2;
+    HANDLE section = nullptr;
+    if (!parse_inherited_handle(argv[2], section)) return 2;
+    MEMORY_BASIC_INFORMATION memory{};
+    auto* mapping = static_cast<uint8_t*>(MapViewOfFile(section, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0));
+    if (!mapping || !VirtualQuery(mapping, &memory, sizeof(memory))) {
+        if (mapping) UnmapViewOfFile(mapping);
+        return 3;
+    }
+    auto* header = reinterpret_cast<ModeWorkerMappingHeader*>(mapping);
+    const auto finish = [&](DisplayRecoveryCoordinatorWorkerResult result, DWORD system_error, int exit_code) {
+        header->system_error = system_error;
+        header->result = static_cast<uint32_t>(result);
+        InterlockedExchange(&header->status, static_cast<LONG>(result));
+        return exit_code;
+    };
+    const size_t mapping_bytes = sizeof(ModeWorkerMappingHeader);
+    if (header->magic != kModeWorkerMagic || header->version != kProtocolVersion ||
+        header->mapping_bytes != mapping_bytes || mapping_bytes > memory.RegionSize ||
+        !header->action_id || header->plane > 1) {
+        UnmapViewOfFile(mapping);
+        return 3;
+    }
+    header->worker_pid = GetCurrentProcessId();
+    if (!filetime(GetCurrentProcess(), header->worker_created)) {
+        const DWORD error = GetLastError();
+        const int code = finish(DisplayRecoveryCoordinatorWorkerResult::Failed, error, 4);
+        UnmapViewOfFile(mapping);
+        return code;
+    }
+    InterlockedExchange(&header->status, static_cast<LONG>(DisplayRecoveryCoordinatorWorkerResult::None));
+    const auto has_digest = [](const std::array<uint8_t, 32>& digest) {
+        return std::any_of(digest.begin(), digest.end(), [](uint8_t byte) { return byte != 0; });
+    };
+    const auto device_end = std::find(std::begin(header->device), std::end(header->device), L'\0');
+    const auto monitor_end = std::find(std::begin(header->monitor), std::end(header->monitor), L'\0');
+    if (device_end == std::begin(header->device) || device_end == std::end(header->device) ||
+        monitor_end == std::begin(header->monitor) || monitor_end == std::end(header->monitor) ||
+        !has_digest(header->plan_sha256) || !has_digest(header->action_sha256) ||
+        !has_digest(header->precondition_sha256)) {
+        const int code = finish(DisplayRecoveryCoordinatorWorkerResult::Rejected, ERROR_INVALID_DATA, 5);
+        UnmapViewOfFile(mapping);
+        return code;
+    }
+    std::array<uint8_t, 32> precondition_digest{};
+    const auto precondition_bytes = encode_mode_value(header->precondition);
+    if (!sha256(precondition_bytes.data(), precondition_bytes.size(), precondition_digest) ||
+        precondition_digest != header->precondition_sha256) {
+        const int code = finish(DisplayRecoveryCoordinatorWorkerResult::Rejected, ERROR_INVALID_DATA, 5);
+        UnmapViewOfFile(mapping);
+        return code;
+    }
+
+    OwnedHandle parent(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, header->parent_pid));
+    FILETIME parent_created{};
+    DWORD parent_session = 0, worker_session = 0;
+    if (!parent.value || !filetime(parent.value, parent_created) ||
+        CompareFileTime(&parent_created, &header->parent_created) != 0 ||
+        WaitForSingleObject(parent.value, 0) != WAIT_TIMEOUT ||
+        !ProcessIdToSessionId(header->parent_pid, &parent_session) ||
+        !ProcessIdToSessionId(GetCurrentProcessId(), &worker_session) || parent_session != worker_session) {
+        const int code = finish(DisplayRecoveryCoordinatorWorkerResult::Rejected, ERROR_ACCESS_DENIED, 6);
+        UnmapViewOfFile(mapping);
+        return code;
+    }
+
+    PersistentDisplayModeSemantics semantics;
+    semantics.device.assign(std::begin(header->device), device_end);
+    semantics.monitor.assign(std::begin(header->monitor), monitor_end);
+    semantics.adapter = header->adapter;
+    PersistentModePlaneWriteResult write_result = PersistentModePlaneWriteResult::Rejected;
+    LONG change_status = DISP_CHANGE_FAILED;
+    std::string error;
+    const bool written = conditionally_write_persistent_display_mode_plane(semantics, header->plane,
+        header->precondition, header->target, write_result, &change_status, &error);
+    if (written && write_result == PersistentModePlaneWriteResult::Submitted) {
+        const int code = finish(DisplayRecoveryCoordinatorWorkerResult::Submitted, ERROR_SUCCESS, 0);
+        UnmapViewOfFile(mapping);
+        return code;
+    }
+    if (written && write_result == PersistentModePlaneWriteResult::AlreadyTarget) {
+        const int code = finish(DisplayRecoveryCoordinatorWorkerResult::AlreadyTarget, ERROR_SUCCESS, 0);
+        UnmapViewOfFile(mapping);
+        return code;
+    }
+    const bool uncertain_failure = write_result == PersistentModePlaneWriteResult::Failed;
+    const DWORD system_error = uncertain_failure ? ERROR_GEN_FAILURE : ERROR_REVISION_MISMATCH;
+    const int code = finish(uncertain_failure ? DisplayRecoveryCoordinatorWorkerResult::Failed
+        : DisplayRecoveryCoordinatorWorkerResult::Rejected, system_error, uncertain_failure ? 8 : 7);
+    UnmapViewOfFile(mapping);
+    return code;
+}
+
 bool execute_display_recovery_coordinator_plan(
     DisplayDriverRecoveryReservation& reservation, HANDLE store,
     DisplayRecoveryCoordinatorExecutionResult& result, std::string* error,
@@ -798,6 +1064,118 @@ bool execute_display_recovery_coordinator_plan(
                 return fail(error, "independent mode confirmation differs from its durable observation receipt");
             if (!append_progress(reservation, store, journal,
                     DisplayRecoveryCoordinatorRecordKind::EffectConfirmed, action.id, receipt, error)) return false;
+            continue;
+        }
+
+        if (is_mode_write(action.kind)) {
+            if (action.mode_target_index >= plan.mode_targets.size())
+                return fail(error, "mode write action has no exact approved target");
+            const uint32_t plane = mode_action_plane(action.kind);
+            const auto& target = plan.mode_targets[action.mode_target_index];
+            if (target.plane != plane)
+                return fail(error, "mode write action names the wrong persistent mode plane");
+
+            std::array<uint8_t, 32> precondition{};
+            if (stage == 0) {
+                DisplayDriverRecoveryPersistentModeObservation before;
+                if (!observe_mode_state(reservation, plan, action, plane,
+                        hooks.mode_backend, before, error)) return false;
+                const auto before_bytes = encode_mode_value(before.observed.planes[plane]);
+                if (!sha256(before_bytes.data(), before_bytes.size(), precondition))
+                    return fail(error, "cannot establish a stable pre-action mode-plane digest");
+                if (!append_progress(reservation, store, journal,
+                        DisplayRecoveryCoordinatorRecordKind::ActionIntent, action.id,
+                        make_intent(action.id, precondition), error)) return false;
+                continue;
+            }
+            if (!read_intent(journal.records[action_index * 3], action.id, precondition))
+                return fail(error, "pending mode intent has no valid exact pre-action digest; preserve the plan");
+
+            if (journal.records.size() == action_index * 3 + 1) {
+                DisplayDriverRecoveryPersistentModeObservation current;
+                if (!observe_mode_state(reservation, plan, action, plane,
+                        hooks.mode_backend, current, error)) return false;
+                const auto& current_value = current.observed.planes[plane];
+                const auto current_bytes = encode_mode_value(current_value);
+                std::array<uint8_t, 32> current_digest{};
+                if (!sha256(current_bytes.data(), current_bytes.size(), current_digest))
+                    return fail(error, "cannot hash the current identity-bound mode plane");
+                if (current_value == target.value) {
+                    const auto evidence = make_evidence(action.kind, current_bytes);
+                    if (evidence.empty() || !append_progress(reservation, store, journal,
+                            DisplayRecoveryCoordinatorRecordKind::RecoveryReceipt, action.id, evidence, error))
+                        return false;
+                    continue;
+                }
+                if (current_digest != precondition)
+                    return fail(error, "current mode plane matches neither its durable precondition nor the approved target; preserve pending recovery");
+
+                DisplayRecoveryCoordinatorModeWorkerRequest request;
+                request.semantics = current.semantics;
+                request.plane = plane;
+                request.precondition = current_value;
+                request.target = target.value;
+                request.action_id = action.id;
+                request.plan_sha256 = journal.plan_sha256;
+                request.action_sha256 = action.target_sha256;
+                request.precondition_sha256 = precondition;
+                DisplayRecoveryCoordinatorWorkerReceipt worker_receipt;
+                const auto launch = hooks.launch_mode_worker ? hooks.launch_mode_worker :
+                    std::function<bool(const DisplayRecoveryCoordinatorModeWorkerRequest&,
+                        DisplayRecoveryCoordinatorWorkerReceipt&, std::string*)>(
+                            launch_display_recovery_coordinator_mode_worker);
+                const bool launched = launch(request, worker_receipt, error);
+
+                DisplayDriverRecoveryPersistentModeObservation after;
+                if (!observe_mode_state(reservation, plan, action, plane,
+                        hooks.mode_backend, after, error)) return false;
+                const auto& after_value = after.observed.planes[plane];
+                const auto after_bytes = encode_mode_value(after_value);
+                std::array<uint8_t, 32> after_digest{};
+                if (!sha256(after_bytes.data(), after_bytes.size(), after_digest))
+                    return fail(error, "cannot hash the mode plane after helper completion");
+                if (!launched || worker_receipt.result == DisplayRecoveryCoordinatorWorkerResult::None) {
+                    if (after_value == target.value) {
+                        const auto evidence = make_evidence(action.kind, after_bytes);
+                        if (evidence.empty() || !append_progress(reservation, store, journal,
+                                DisplayRecoveryCoordinatorRecordKind::RecoveryReceipt, action.id, evidence, error))
+                            return false;
+                        continue;
+                    }
+                    return fail(error, after_digest == precondition
+                        ? "mode helper did not complete; the pre-action plane is intact and this intent may be retried"
+                        : "mode helper outcome is unknown; preserve the pending action for read-only review");
+                }
+                if (worker_receipt.precondition_sha256 != precondition || !worker_receipt.process_id ||
+                    (worker_receipt.process_created.dwLowDateTime == 0 && worker_receipt.process_created.dwHighDateTime == 0) ||
+                    worker_receipt.exit_code != 0 ||
+                    (worker_receipt.result != DisplayRecoveryCoordinatorWorkerResult::Submitted &&
+                     worker_receipt.result != DisplayRecoveryCoordinatorWorkerResult::AlreadyTarget))
+                    return fail(error, "mode worker receipt is not bound to the exact intent and process identity");
+                const auto receipt_bytes = make_worker_receipt(action.id, worker_receipt);
+                if (!append_progress(reservation, store, journal,
+                        DisplayRecoveryCoordinatorRecordKind::WorkerReceipt, action.id, receipt_bytes, error)) return false;
+                continue;
+            }
+
+            const auto& receipt = journal.records[action_index * 3 + 1];
+            const auto expected = make_evidence(action.kind, encode_mode_value(target.value));
+            if (receipt.kind == DisplayRecoveryCoordinatorRecordKind::WorkerReceipt) {
+                if (!read_worker_receipt(receipt, action.id, precondition))
+                    return fail(error, "persisted mode worker receipt is malformed or bound to another precondition");
+            } else if (receipt.kind == DisplayRecoveryCoordinatorRecordKind::RecoveryReceipt) {
+                if (expected.empty() || receipt.payload != expected)
+                    return fail(error, "persisted mode recovery receipt does not prove the exact approved plane");
+            } else {
+                return fail(error, "pending mode write has no worker or observation-based recovery receipt");
+            }
+            std::vector<uint8_t> first, second;
+            if (!observe_mode(reservation, plan, action, hooks.mode_backend, first, error) ||
+                !observe_mode(reservation, plan, action, hooks.mode_backend, second, error) ||
+                first != expected || second != first)
+                return fail(error, "mode write is not independently observed at the exact approved plane");
+            if (!append_progress(reservation, store, journal,
+                    DisplayRecoveryCoordinatorRecordKind::EffectConfirmed, action.id, expected, error)) return false;
             continue;
         }
 

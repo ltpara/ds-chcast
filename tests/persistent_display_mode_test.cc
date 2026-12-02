@@ -287,6 +287,118 @@ void verify_semantic_decoder(const std::wstring& path, const std::wstring& scena
     require(!chast::decode_persistent_display_mode_semantics(invalid_outcome, semantics, &error) &&
             semantics.device.empty(), "out-of-range CPM1 result is rejected rather than normalized");
 }
+chast::PersistentModeSemanticValue mode_semantic_for_test(const DEVMODEW& value) {
+    chast::PersistentModeSemanticValue semantic;
+    semantic.fields = value.dmFields & (DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY |
+        DM_BITSPERPEL | DM_POSITION | DM_DISPLAYORIENTATION | DM_DISPLAYFLAGS | DM_DISPLAYFIXEDOUTPUT);
+    semantic.width = value.dmPelsWidth;
+    semantic.height = value.dmPelsHeight;
+    semantic.refresh_hz = value.dmDisplayFrequency;
+    semantic.bits_per_pixel = value.dmBitsPerPel;
+    semantic.position_x = value.dmPosition.x;
+    semantic.position_y = value.dmPosition.y;
+    semantic.orientation = value.dmDisplayOrientation;
+    semantic.display_flags = value.dmDisplayFlags;
+    semantic.fixed_output = value.dmDisplayFixedOutput;
+    return semantic;
+}
+void conditional_plane_write_tests() {
+    using Result = chast::PersistentModePlaneWriteResult;
+    const auto fixture_name = [](const wchar_t* suffix) {
+        return L"chast-mode-plane-write-" + std::to_wstring(GetCurrentProcessId()) + L"-" + suffix;
+    };
+    const auto semantics = [] {
+        chast::PersistentDisplayModeSemantics value;
+        value.device = L"memory-display";
+        value.monitor = L"VIRTUAL#persistent-test";
+        value.adapter = {1, 0};
+        return value;
+    };
+    std::string error;
+    {
+        Memory memory(fixture_name(L"runtime"), true);
+        owner_process = false;
+        const auto before = mode_semantic_for_test(state->current);
+        const auto target = mode_semantic_for_test(mode(2560, 1440));
+        Result result = Result::Failed;
+        LONG status = DISP_CHANGE_FAILED;
+        require(chast::conditionally_write_persistent_display_mode_plane(semantics(), 0, before, target,
+                result, &status, &error, std::make_shared<Backend>()) &&
+            result == Result::Submitted && status == DISP_CHANGE_SUCCESSFUL && state->current.dmPelsWidth == 2560 &&
+            state->saved.dmPelsWidth == 1600 && state->current_writes == 1 && state->saved_writes == 0 &&
+            state->current.dmPosition.x == before.position_x,
+            "conditional runtime write confirms only size/rate/depth and preserves both saved mode and layout");
+    }
+    {
+        Memory memory(fixture_name(L"saved"), true);
+        owner_process = false;
+        const auto before = mode_semantic_for_test(state->saved);
+        auto wanted_mode = mode(2560, 1440);
+        wanted_mode.dmPosition.x = -1600;
+        const auto target = mode_semantic_for_test(wanted_mode);
+        Result result = Result::Failed;
+        LONG status = DISP_CHANGE_FAILED;
+        require(chast::conditionally_write_persistent_display_mode_plane(semantics(), 1, before, target,
+                result, &status, &error, std::make_shared<Backend>()) &&
+            result == Result::Submitted && status == DISP_CHANGE_SUCCESSFUL && state->saved.dmPelsWidth == 2560 &&
+            state->current.dmPelsWidth == 1920 && state->saved_writes == 1 && state->current_writes == 0 &&
+            state->saved.dmPosition.x == -1600,
+            "conditional saved-plane write uses the registry-only flags and preserves runtime mode and layout");
+    }
+    {
+        Memory memory(fixture_name(L"already-target"), true);
+        owner_process = false;
+        state->current = mode(2560, 1440);
+        const auto before = mode_semantic_for_test(mode(1920, 1080));
+        const auto target = mode_semantic_for_test(state->current);
+        Result result = Result::Failed;
+        LONG status = DISP_CHANGE_FAILED;
+        require(chast::conditionally_write_persistent_display_mode_plane(semantics(), 0, before, target,
+                result, &status, &error, std::make_shared<Backend>()) &&
+            result == Result::AlreadyTarget && state->writes == 0,
+            "an already-restored mode plane is adopted without issuing another write");
+    }
+    {
+        Memory memory(fixture_name(L"mismatch"), true);
+        owner_process = false;
+        const auto wrong_before = mode_semantic_for_test(mode(1600, 900));
+        const auto target = mode_semantic_for_test(mode(2560, 1440));
+        Result result = Result::Failed;
+        LONG status = DISP_CHANGE_FAILED;
+        require(!chast::conditionally_write_persistent_display_mode_plane(semantics(), 0, wrong_before, target,
+                result, &status, &error, std::make_shared<Backend>()) &&
+            result == Result::Rejected && state->writes == 0,
+            "an intervening runtime mode change rejects the intent before any write");
+    }
+    {
+        Memory memory(fixture_name(L"failed"), true);
+        owner_process = true;
+        state->fault = 1;
+        const auto before = mode_semantic_for_test(state->current);
+        const auto target = mode_semantic_for_test(mode(2560, 1440));
+        Result result = Result::Submitted;
+        LONG status = DISP_CHANGE_FAILED;
+        require(!chast::conditionally_write_persistent_display_mode_plane(semantics(), 0, before, target,
+                result, &status, &error, std::make_shared<Backend>()) &&
+            result == Result::Failed && status == DISP_CHANGE_SUCCESSFUL && state->current.dmPelsWidth == 1920,
+            "a successful API return without the target readback remains an unconfirmed failed action");
+        owner_process = false;
+    }
+    {
+        Memory memory(fixture_name(L"unexpected"), true);
+        owner_process = true;
+        state->fault = 7;
+        const auto before = mode_semantic_for_test(state->current);
+        const auto target = mode_semantic_for_test(mode(2560, 1440));
+        Result result = Result::Submitted;
+        LONG status = DISP_CHANGE_FAILED;
+        require(!chast::conditionally_write_persistent_display_mode_plane(semantics(), 0, before, target,
+                result, &status, &error, std::make_shared<Backend>()) &&
+            result == Result::Rejected && state->current.dmPelsWidth == 2400,
+            "an unexpected post-write mode is rejected for independent recovery review");
+        owner_process = false;
+    }
+}
 int owner(const std::wstring& name, const std::wstring& scenario) {
     Memory memory(name, false); owner_process = true;
     SetEnvironmentVariableW(L"CHAST_PERSISTENT_MODE_TEST_MAP", name.c_str());
@@ -522,6 +634,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         StoreEnvironment store_environment;
         require(store_environment.create(), "redirect persistent mode journals to one isolated temporary profile");
+        conditional_plane_write_tests();
         unsigned index = 0;
         for (const auto* name : {L"success", L"no-effect", L"runtime-only", L"restart", L"write-failed", L"runtime-read-failed",
                 L"saved-read-failed", L"external-runtime", L"external-saved", L"replacement", L"default-rate", L"missing-helper",

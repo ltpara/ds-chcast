@@ -58,6 +58,7 @@ public:
     virtual bool query(const std::wstring& device, DWORD index, DEVMODEW&, std::string* error) = 0;
     virtual LONG change(const std::wstring& device, const DEVMODEW&, DWORD flags) = 0;
 };
+enum class PersistentModePlaneWriteResult { Failed, Rejected, AlreadyTarget, Submitted };
 // Pure DPM1 payload decoder for semantic comparison. It does not authenticate
 // CRI1/CRR1/CDB1, open a journal, observe the desktop, acquire a lease, or grant
 // execution rights. Callers must validate those bindings separately.
@@ -72,6 +73,16 @@ bool decode_persistent_display_mode_semantics(const std::vector<uint8_t>& payloa
 bool observe_persistent_display_mode_planes(const PersistentDisplayModeSemantics& semantics,
     PersistentModeObservedPlanes& observed, std::string* error,
     std::shared_ptr<PersistentDisplayModeBackend> backend = {});
+// Applies one approved mode plane only when a stable, identity-bracketed
+// observation still equals the recorded precondition. The Windows request
+// contains only size/rate/depth fields; position and orientation are verified
+// but never written. Saved settings use UPDATEREGISTRY|NORESET.
+bool conditionally_write_persistent_display_mode_plane(
+    const PersistentDisplayModeSemantics& semantics, uint32_t plane,
+    const PersistentModeSemanticValue& precondition,
+    const PersistentModeSemanticValue& target,
+    PersistentModePlaneWriteResult& result, LONG* change_status,
+    std::string* error, std::shared_ptr<PersistentDisplayModeBackend> backend = {});
 // Persistent preparation owns only size/rate/depth. Runtime and saved modes
 // are separate baselines; no write may move or rotate the operator's display.
 // The optional backend/helper are used only by the isolated process harness.

@@ -527,6 +527,25 @@ bool validate_actions(const DisplayRecoveryCoordinatorPlan& plan, std::string* e
                     return fail(error, "CCO1 mode restoration must follow required adapter, output and layout actions");
         }
     }
+    for (size_t source_index = 0; source_index < plan.sources.size(); ++source_index) {
+        const auto& source = plan.sources[source_index];
+        if (source.binding.recovery.identity.kind != DisplayRecoveryKind::PersistentMode ||
+            source.disposition != DisplayRecoveryCoordinatorDisposition::RestoreToSelectedTarget)
+            continue;
+        size_t runtime_target = SIZE_MAX, saved_target = SIZE_MAX;
+        for (size_t target_index = 0; target_index < plan.mode_targets.size(); ++target_index) {
+            const auto& target = plan.mode_targets[target_index];
+            if (target.output_index != source.output_index) continue;
+            if (target.plane == 0) runtime_target = target_index;
+            if (target.plane == 1) saved_target = target_index;
+        }
+        if (runtime_target == SIZE_MAX || saved_target == SIZE_MAX ||
+            !mode_restore[runtime_target] || !mode_restore[saved_target] ||
+            !mode_verify[saved_target] ||
+            !ancestors[mode_restore[runtime_target]][mode_restore[saved_target]] ||
+            !ancestors[mode_restore[runtime_target]][mode_verify[saved_target]])
+            return fail(error, "CCO1 runtime mode restoration must follow saved-mode restoration and verification");
+    }
     if (adapters_action && recreate_action && !ancestors[recreate_action][adapters_action])
         return fail(error, "CCO1 output recreation must depend on adapter restoration");
     if (adapters_action && global_layout_restore && !ancestors[global_layout_restore][adapters_action])

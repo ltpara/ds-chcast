@@ -359,20 +359,29 @@ bool build_display_recovery_coordinator_plan(
         append_action(candidate, DisplayRecoveryCoordinatorActionKind::RestoreLayout,
             UINT32_MAX, UINT32_MAX, previous), previous = 1;
 
-    for (uint32_t i = 0; i < candidate.mode_targets.size(); ++i) {
-        const auto& mode_source = candidate.sources[mode_source_index];
-        const bool restore = mode_source.disposition == DisplayRecoveryCoordinatorDisposition::RestoreToSelectedTarget;
-        const auto plane = candidate.mode_targets[i].plane;
-        if (restore) {
-            append_action(candidate, plane == 0 ? DisplayRecoveryCoordinatorActionKind::RestoreRuntimeMode
-                                               : DisplayRecoveryCoordinatorActionKind::RestoreSavedMode,
+    if (mode_source_index != SIZE_MAX) {
+        // Restore the saved per-user profile first. If the machine restarts
+        // while recovery is pending, the abandoned profile must not be applied again.
+        for (const uint32_t plane_index : {1u, 0u}) {
+            const auto target_it = std::find_if(candidate.mode_targets.begin(), candidate.mode_targets.end(),
+                [plane_index](const auto& value) { return value.plane == plane_index; });
+            if (target_it == candidate.mode_targets.end())
+                return fail(error, "approved mode plan is missing a required plane target");
+            const uint32_t i = static_cast<uint32_t>(target_it - candidate.mode_targets.begin());
+            const auto& mode_source = candidate.sources[mode_source_index];
+            const bool restore = mode_source.disposition == DisplayRecoveryCoordinatorDisposition::RestoreToSelectedTarget;
+            const auto target_plane = candidate.mode_targets[i].plane;
+            if (restore) {
+                append_action(candidate, target_plane == 0 ? DisplayRecoveryCoordinatorActionKind::RestoreRuntimeMode
+                                                           : DisplayRecoveryCoordinatorActionKind::RestoreSavedMode,
+                    static_cast<uint32_t>(mode_source_index), i, previous);
+                previous = static_cast<uint32_t>(candidate.actions.size());
+            }
+            append_action(candidate, target_plane == 0 ? DisplayRecoveryCoordinatorActionKind::VerifyRuntimeMode
+                                                       : DisplayRecoveryCoordinatorActionKind::VerifySavedMode,
                 static_cast<uint32_t>(mode_source_index), i, previous);
             previous = static_cast<uint32_t>(candidate.actions.size());
         }
-        append_action(candidate, plane == 0 ? DisplayRecoveryCoordinatorActionKind::VerifyRuntimeMode
-                                           : DisplayRecoveryCoordinatorActionKind::VerifySavedMode,
-            static_cast<uint32_t>(mode_source_index), i, previous);
-        previous = static_cast<uint32_t>(candidate.actions.size());
     }
     if (topology_source_index != SIZE_MAX && dispositions[topology_source_index] ==
             DisplayRecoveryCoordinatorDisposition::PreserveObservedValue) {
