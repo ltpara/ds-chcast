@@ -16,6 +16,9 @@
 #include "win/display_driver_lifecycle_store.h"
 #include "win/display_driver_compensation_run.h"
 #include "win/display_topology_store.h"
+#include "win/display_recovery_coordinator_approval.h"
+#include "win/display_recovery_coordinator.h"
+#include "win/display_driver_recovery_reservation.h"
 #include <aclapi.h>
 #include <bcrypt.h>
 #include <cfgmgr32.h>
@@ -2189,6 +2192,176 @@ std::string virtual_display_timestamp_utc() {
     return buffer;
 }
 
+namespace {
+
+std::string coordinator_luid_text(LUID value) {
+    return std::to_string(static_cast<uint32_t>(value.HighPart)) + ":" +
+        std::to_string(value.LowPart);
+}
+
+std::string coordinator_hash_text(const uint8_t* bytes, size_t size) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string result;
+    result.reserve(size * 2);
+    for (size_t i = 0; i < size; ++i) {
+        result.push_back(digits[bytes[i] >> 4]);
+        result.push_back(digits[bytes[i] & 0x0f]);
+    }
+    return result;
+}
+
+const char* coordinator_kind_name(DisplayRecoveryKind kind) {
+    switch (kind) {
+    case DisplayRecoveryKind::Topology: return "topology";
+    case DisplayRecoveryKind::PersistentMode: return "persistent-mode";
+    }
+    return "unknown";
+}
+
+const char* coordinator_disposition_name(DisplayRecoveryCoordinatorDisposition disposition) {
+    switch (disposition) {
+    case DisplayRecoveryCoordinatorDisposition::RestoreToSelectedTarget: return "restore-to-selected-target";
+    case DisplayRecoveryCoordinatorDisposition::PreserveObservedValue: return "preserve-observed-value";
+    }
+    return "unknown";
+}
+
+const char* coordinator_action_name(DisplayRecoveryCoordinatorActionKind kind) {
+    switch (kind) {
+    case DisplayRecoveryCoordinatorActionKind::EnsureOriginalAdapters: return "ensure-original-adapters";
+    case DisplayRecoveryCoordinatorActionKind::RecreateExactOutputs: return "recreate-exact-outputs";
+    case DisplayRecoveryCoordinatorActionKind::RestoreLayout: return "restore-layout";
+    case DisplayRecoveryCoordinatorActionKind::RestoreRuntimeMode: return "restore-runtime-mode";
+    case DisplayRecoveryCoordinatorActionKind::RestoreSavedMode: return "restore-saved-mode";
+    case DisplayRecoveryCoordinatorActionKind::VerifyLayout: return "verify-layout";
+    case DisplayRecoveryCoordinatorActionKind::VerifyRuntimeMode: return "verify-runtime-mode";
+    case DisplayRecoveryCoordinatorActionKind::VerifySavedMode: return "verify-saved-mode";
+    }
+    return "unknown";
+}
+
+void log_recovery_coordinator_review(const DisplayRecoveryCoordinatorReview& review,
+    const std::function<void(const std::string&)>& log) {
+    const auto& plan = review.plan;
+    log("recovery plan review: read-only; no device or display settings were changed");
+    log("recovery plan operation=" + plan.operation_id + " decision=" + plan.decision_id +
+        " source_decision=" + plan.source_decision_id);
+    log("recovery plan claimed_actor_sid_untrusted=" + plan.claimed_administrator_sid +
+        " claimed_time_untrusted=" + plan.claimed_approved_at_utc);
+
+    DisplayUninstallTopology layout;
+    std::string error;
+    if (!decode_display_uninstall_topology(plan.target_layout, layout, &error)) {
+        log("recovery plan review failed to decode its validated target layout: " + error);
+        return;
+    }
+    log("target layout: paths=" + std::to_string(layout.layout.paths.size()) +
+        " modes=" + std::to_string(layout.layout.modes.size()) +
+        " owner_sid=" + layout.desktop.owner_sid +
+        " session=" + std::to_string(layout.desktop.session_id) +
+        " boot_id=" + std::to_string(layout.desktop.boot_id));
+    for (size_t i = 0; i < layout.layout.paths.size(); ++i) {
+        const auto& path = layout.layout.paths[i];
+        const std::string interface_name = i < layout.interfaces.size() ? to_utf8(layout.interfaces[i]) : "";
+        const std::string instance_name = i < layout.instances.size() ? to_utf8(layout.instances[i]) : "";
+        log("target path[" + std::to_string(i) + "] source_adapter=" + coordinator_luid_text(path.sourceInfo.adapterId) +
+            " source_id=" + std::to_string(path.sourceInfo.id) +
+            " source_mode_index=" + std::to_string(path.sourceInfo.modeInfoIdx) +
+            " target_adapter=" + coordinator_luid_text(path.targetInfo.adapterId) +
+            " target_id=" + std::to_string(path.targetInfo.id) +
+            " target_mode_index=" + std::to_string(path.targetInfo.modeInfoIdx) +
+            " refresh=" + std::to_string(path.targetInfo.refreshRate.Numerator) + "/" +
+                std::to_string(path.targetInfo.refreshRate.Denominator) +
+            " flags=" + std::to_string(path.flags) +
+            " monitor_interface=" + interface_name + " monitor_instance=" + instance_name);
+    }
+    for (size_t i = 0; i < layout.layout.modes.size(); ++i) {
+        const auto& mode = layout.layout.modes[i];
+        std::string line = "target mode[" + std::to_string(i) + "] type=" +
+            std::to_string(static_cast<uint32_t>(mode.infoType)) + " id=" + std::to_string(mode.id) +
+            " adapter=" + coordinator_luid_text(mode.adapterId);
+        if (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+            line += " width=" + std::to_string(mode.sourceMode.width) +
+                " height=" + std::to_string(mode.sourceMode.height) +
+                " pixel_format=" + std::to_string(static_cast<uint32_t>(mode.sourceMode.pixelFormat)) +
+                " position=" + std::to_string(mode.sourceMode.position.x) + "," +
+                    std::to_string(mode.sourceMode.position.y);
+        } else if (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
+            const auto& signal = mode.targetMode.targetVideoSignalInfo;
+            line += " active=" + std::to_string(signal.activeSize.cx) + "x" +
+                std::to_string(signal.activeSize.cy) + " total=" +
+                std::to_string(signal.totalSize.cx) + "x" + std::to_string(signal.totalSize.cy) +
+                " pixel_rate=" + std::to_string(signal.pixelRate) +
+                " refresh=" + std::to_string(signal.vSyncFreq.Numerator) + "/" +
+                    std::to_string(signal.vSyncFreq.Denominator);
+        }
+        log(line);
+    }
+
+    for (size_t i = 0; i < plan.sources.size(); ++i) {
+        const auto& source = plan.sources[i];
+        const auto& binding = source.binding;
+        const auto& reference = binding.recovery;
+        log("source[" + std::to_string(i) + "] kind=" + coordinator_kind_name(reference.identity.kind) +
+            " transaction=" + reference.identity.transaction_id +
+            " disposition=" + coordinator_disposition_name(source.disposition) +
+            " original_decision=" + binding.authorization.decision_id +
+            " original_actor_sid=" + binding.authorization.actor_sid +
+            " original_decision_time=" + binding.authorization.acknowledged_at +
+            " compensation_sequence=" + std::to_string(binding.compensation_sequence) +
+            " boot_id=" + std::to_string(reference.identity.context.boot_id) +
+            " session=" + std::to_string(reference.identity.context.session_id) +
+            " file_volume=" + std::to_string(reference.volume) +
+            " file_index=" + std::to_string(reference.file_index_high) + ":" +
+                std::to_string(reference.file_index_low) +
+            " prefix_bytes=" + std::to_string(reference.prefix_bytes) +
+            " prefix_sequence=" + std::to_string(reference.sequence) +
+            " prefix_sha256=" + coordinator_hash_text(reference.prefix_sha256.data(), reference.prefix_sha256.size()));
+        if (reference.identity.kind == DisplayRecoveryKind::PersistentMode) {
+            log("source[" + std::to_string(i) + "] selected_output=" + std::to_string(source.output_index) +
+                " adapter=" + coordinator_luid_text(source.target_adapter) +
+                " target_id=" + std::to_string(source.target_id) +
+                " monitor_interface=" + to_utf8(source.monitor_interface) +
+                " monitor_instance=" + to_utf8(source.monitor_instance));
+        }
+    }
+    for (size_t i = 0; i < plan.mode_targets.size(); ++i) {
+        const auto& target = plan.mode_targets[i];
+        const auto& value = target.value;
+        log("mode target[" + std::to_string(i) + "] plane=" +
+            std::string(target.plane == 0 ? "runtime" : "saved-registry") +
+            " output=" + std::to_string(target.output_index) +
+            " adapter=" + coordinator_luid_text(target.target_adapter) +
+            " target_id=" + std::to_string(target.target_id) +
+            " monitor_interface=" + to_utf8(target.monitor_interface) +
+            " monitor_instance=" + to_utf8(target.monitor_instance) +
+            " fields=" + std::to_string(value.fields) +
+            " size=" + std::to_string(value.width) + "x" + std::to_string(value.height) +
+            " refresh_hz=" + std::to_string(value.refresh_hz) +
+            " bits_per_pixel=" + std::to_string(value.bits_per_pixel) +
+            " position=" + std::to_string(value.position_x) + "," + std::to_string(value.position_y) +
+            " orientation=" + std::to_string(value.orientation) +
+            " display_flags=" + std::to_string(value.display_flags) +
+            " fixed_output=" + std::to_string(value.fixed_output));
+    }
+    for (const auto& action : plan.actions) {
+        std::string predecessors;
+        for (const auto id : action.predecessors) {
+            if (!predecessors.empty()) predecessors += ",";
+            predecessors += std::to_string(id);
+        }
+        log("action[" + std::to_string(action.id) + "] kind=" + coordinator_action_name(action.kind) +
+            " source_index=" + std::to_string(action.source_index) +
+            " mode_target_index=" + std::to_string(action.mode_target_index) +
+            " predecessors=" + (predecessors.empty() ? "none" : predecessors) +
+            " target_sha256=" + coordinator_hash_text(action.target_sha256.data(), action.target_sha256.size()));
+    }
+    log("recovery plan canonical_sha256=" + review.canonical_plan_sha256_hex +
+        "; approve only after reviewing every target and action above; this hash is required by approve-recovery-plan --sha256");
+}
+
+} // namespace
+
 VdisplayCommand parse_vdisplay_command(const std::vector<std::wstring>& args) {
     VdisplayCommand command;
     if (args.empty()) {
@@ -2224,12 +2397,17 @@ VdisplayCommand parse_vdisplay_command(const std::vector<std::wstring>& args) {
         command.action = VdisplayAction::Compensate;
     } else if (action == L"finalize-compensation") {
         command.action = VdisplayAction::FinalizeCompensation;
+    } else if (action == L"review-recovery-plan") {
+        command.action = VdisplayAction::ReviewRecoveryPlan;
+    } else if (action == L"approve-recovery-plan") {
+        command.action = VdisplayAction::ApproveRecoveryPlan;
     } else {
-        command.error = "unknown vdisplay action; use install, uninstall, set-count, status, recover, compensate or finalize-compensation";
+        command.error = "unknown vdisplay action; use install, uninstall, set-count, status, recover, compensate, finalize-compensation, review-recovery-plan or approve-recovery-plan";
         return command;
     }
     bool count_seen = false;
     bool package_seen = false;
+    bool recovery_plan_hash_seen = false;
     for (size_t index = 1; index < rest.size(); ++index) {
         const std::wstring& argument = rest[index];
         if ((command.action == VdisplayAction::Compensate || command.action == VdisplayAction::FinalizeCompensation) &&
@@ -2247,6 +2425,18 @@ VdisplayCommand parse_vdisplay_command(const std::vector<std::wstring>& args) {
                 command.error = "rollback approval may be specified only once"; return command;
             }
             command.approve_rollback = true;
+        } else if (command.action == VdisplayAction::ApproveRecoveryPlan && argument == L"--sha256" &&
+                   index + 1 < rest.size()) {
+            const auto& hash = rest[++index];
+            if (recovery_plan_hash_seen || hash.size() != 64 || !std::all_of(hash.begin(), hash.end(), [](wchar_t c) {
+                    return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f');
+                })) {
+                command.error = "approve-recovery-plan requires one full SHA-256 as 64 lowercase hexadecimal digits";
+                return command;
+            }
+            recovery_plan_hash_seen = true;
+            command.recovery_plan_sha256.reserve(64);
+            for (const auto c : hash) command.recovery_plan_sha256.push_back(static_cast<char>(c));
         } else if (command.action == VdisplayAction::Recover &&
             argument == L"--acknowledge-unchanged-install") {
             if (command.acknowledge_unchanged_install) {
@@ -2311,6 +2501,8 @@ VdisplayCommand parse_vdisplay_command(const std::vector<std::wstring>& args) {
     if ((command.action == VdisplayAction::Compensate || command.action == VdisplayAction::FinalizeCompensation) &&
         (command.operation_id.empty() || (command.action == VdisplayAction::Compensate && !command.approve_rollback)))
         command.error = "compensate requires --operation <id> --approve-rollback; finalize-compensation requires --operation <id>";
+    if (command.action == VdisplayAction::ApproveRecoveryPlan && !recovery_plan_hash_seen)
+        command.error = "approve-recovery-plan requires --sha256 <64 lowercase hexadecimal digits>";
     return command;
 }
 
@@ -2379,6 +2571,38 @@ int run_vdisplay_command(const std::vector<std::wstring>& args) {
         pending.clear();
         if (display_recovery_store_pending(&pending)) log(pending);
         else if (!pending.empty()) log(pending);
+        return kVdisplayExitOk;
+    }
+    if (command.action == VdisplayAction::ReviewRecoveryPlan) {
+        if (!process_elevated()) {
+            log("administrator privileges are required to review the pending coordinated recovery plan");
+            return kVdisplayExitUsage;
+        }
+        DisplayRecoveryCoordinatorReview review;
+        std::string error;
+        if (!review_pending_display_recovery_coordinator_plan(review, &error)) {
+            log("recovery plan review failed without changing coordinator or device state: " + error);
+            return kVdisplayExitInstall;
+        }
+        log_recovery_coordinator_review(review, log);
+        return kVdisplayExitOk;
+    }
+    if (command.action == VdisplayAction::ApproveRecoveryPlan) {
+        if (!process_elevated()) {
+            log("administrator privileges are required to approve the pending coordinated recovery plan");
+            return kVdisplayExitUsage;
+        }
+        DisplayRecoveryCoordinatorApproval approval;
+        std::string error;
+        if (!approve_pending_display_recovery_coordinator_plan(command.recovery_plan_sha256, approval, &error)) {
+            log("coordinated recovery approval was not recorded: " + error);
+            return kVdisplayExitInstall;
+        }
+        log("coordinated recovery plan explicitly approved: operation=" + approval.operation_id +
+            " decision=" + approval.decision_id + " actor_sid=" + approval.administrator_sid +
+            " approved_at=" + approval.approved_at_utc +
+            " canonical_sha256=" + command.recovery_plan_sha256 +
+            "; this approval does not execute recovery actions");
         return kVdisplayExitOk;
     }
     if (command.action == VdisplayAction::Compensate || command.action == VdisplayAction::FinalizeCompensation) {

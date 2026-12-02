@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "win/display_recovery_coordinator_store.h"
+#include "win/display_recovery_coordinator_approval.h"
 #include "win/display_driver_pending.h"
 #include "win/machine_state_file_store.h"
 #include "chast/machine_state_security.h"
@@ -92,8 +93,22 @@ HANDLE create_display_recovery_coordinator_store(DisplayDriverRecoveryReservatio
     if (error) error->clear();
     if (!administrator(error)) return INVALID_HANDLE_VALUE;
     const auto path = display_driver_recovery_coordinator_pending_path();
+    const auto approval_path = display_driver_recovery_coordinator_approval_path();
     if (path.empty() || !machine_state_directory_trusted(std::filesystem::path(path).parent_path().wstring(), error))
         return INVALID_HANDLE_VALUE;
+    if (approval_path.empty()) {
+        fail(error, "cannot resolve the fixed CCOA1 approval path");
+        return INVALID_HANDLE_VALUE;
+    }
+    if (GetFileAttributesW(approval_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        fail(error, "an orphaned or existing CCOA1 approval prevents publishing a new coordinator plan");
+        return INVALID_HANDLE_VALUE;
+    }
+    const DWORD approval_error = GetLastError();
+    if (approval_error != ERROR_FILE_NOT_FOUND && approval_error != ERROR_PATH_NOT_FOUND) {
+        fail(error, "cannot inspect the CCOA1 approval path before publishing a coordinator plan");
+        return INVALID_HANDLE_VALUE;
+    }
     DisplayRecoveryCoordinatorJournal journal;
     std::vector<uint8_t> bytes;
     if (!create_display_recovery_coordinator_journal(plan_bytes, journal, error) ||
@@ -137,6 +152,61 @@ HANDLE open_display_recovery_coordinator_store(DisplayDriverRecoveryReservation&
     return file;
 }
 
+HANDLE open_display_recovery_coordinator_store_readonly(DisplayDriverRecoveryReservation& reservation,
+    std::string* error) {
+    if (error) error->clear();
+    if (!administrator(error)) return INVALID_HANDLE_VALUE;
+    const auto path = display_driver_recovery_coordinator_pending_path();
+    if (path.empty() || !machine_state_directory_trusted(std::filesystem::path(path).parent_path().wstring(), error))
+        return INVALID_HANDLE_VALUE;
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | READ_CONTROL, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        if (error) *error = "cannot exclusively open the recovery coordinator journal for read-only review (Windows error " +
+            std::to_string(GetLastError()) + ")";
+        return file;
+    }
+    DisplayRecoveryCoordinatorJournal ignored;
+    if (!valid_store_handle(file, error) ||
+        !load_display_recovery_coordinator_store(reservation, file, ignored, error)) {
+        CloseHandle(file);
+        return INVALID_HANDLE_VALUE;
+    }
+    return file;
+}
+
+bool read_display_recovery_coordinator_plan_bootstrap(DisplayRecoveryCoordinatorPlan& plan,
+    std::vector<uint8_t>& canonical_plan_bytes, std::string* error) {
+    plan = {};
+    canonical_plan_bytes.clear();
+    if (error) error->clear();
+    if (!administrator(error)) return false;
+    const auto path = display_driver_recovery_coordinator_pending_path();
+    if (path.empty() || !machine_state_directory_trusted(std::filesystem::path(path).parent_path().wstring(), error))
+        return false;
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | READ_CONTROL, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        if (error) *error = "cannot open the fixed recovery coordinator journal for dependency discovery (Windows error " +
+            std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    std::vector<uint8_t> bytes;
+    DisplayRecoveryCoordinatorJournal journal;
+    DisplayRecoveryCoordinatorPlan candidate;
+    const bool valid = valid_store_handle(file, error) && read_bytes(file, bytes, error) &&
+        decode_display_recovery_coordinator_journal(bytes, journal, error) &&
+        decode_display_recovery_coordinator_plan(journal.canonical_plan_bytes, candidate, error);
+    CloseHandle(file);
+    if (!valid) {
+        if (error && error->empty()) *error = "the fixed coordinator journal has no valid canonical CCO1 plan";
+        return false;
+    }
+    canonical_plan_bytes = journal.canonical_plan_bytes;
+    plan = std::move(candidate);
+    return true;
+}
+
 bool load_display_recovery_coordinator_store(DisplayDriverRecoveryReservation& reservation, HANDLE file,
     DisplayRecoveryCoordinatorJournal& journal, std::string* error) {
     journal = {};
@@ -162,6 +232,8 @@ bool append_display_recovery_coordinator_store(DisplayDriverRecoveryReservation&
     if (!administrator(error) || !valid_store_handle(file, error)) return false;
     DisplayRecoveryCoordinatorJournal current;
     if (!load_display_recovery_coordinator_store(reservation, file, current, error)) return false;
+    DisplayRecoveryCoordinatorApproval approval;
+    if (!validate_display_recovery_coordinator_approval(reservation, file, approval, error)) return false;
     std::vector<uint8_t> previous_bytes;
     if (!encode_display_recovery_coordinator_journal(current, previous_bytes, error) ||
         !append_display_recovery_coordinator_record(current, kind, action_id, payload, error)) return false;

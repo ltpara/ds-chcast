@@ -365,6 +365,8 @@ enum class VdisplayAction {
     Recover,
     Compensate,
     FinalizeCompensation,
+    ReviewRecoveryPlan,
+    ApproveRecoveryPlan,
 };
 
 struct VdisplayCommand {
@@ -376,6 +378,7 @@ struct VdisplayCommand {
     bool acknowledge_abandoned_uninstall = false;
     std::string operation_id;
     bool approve_rollback = false;
+    std::string recovery_plan_sha256;
     std::string error;
 };
 
@@ -387,6 +390,8 @@ struct VdisplayCommand {
 // %ProgramData%\chast\vdisplay.log. compensate requires --operation <32 lowercase
 // hex digits> --approve-rollback; finalize-compensation requires only that ID
 // and completes previously verified archival without any device action.
+// review-recovery-plan displays the exact pending multi-transaction plan;
+// approve-recovery-plan requires --sha256 with its full displayed hash.
 VdisplayCommand parse_vdisplay_command(const std::vector<std::wstring>& args);
 
 // Runs a parsed command, logs one line per step and returns the documented

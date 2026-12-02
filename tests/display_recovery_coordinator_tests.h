@@ -274,6 +274,31 @@ void display_recovery_coordinator_store_tests() {
         ordinary_binding.operation_id.empty() && error.find("multi-transaction display recovery is pending") != std::string::npos,
         "ordinary CDB1 validation cannot use the coordinator reservation's pending-marker exception");
 
+    chast::DisplayRecoveryCoordinatorReview review;
+    require(chast::review_display_recovery_coordinator_plan(*reservation, store.value, review, &error) &&
+        review.plan.operation_id == operation && review.plan.decision_id == plan.decision_id &&
+        review.canonical_plan_sha256_hex.size() == 64,
+        "read-only review returns the exact persisted plan and its full canonical-byte SHA-256");
+    chast::DisplayRecoveryCoordinatorApproval approval;
+    require(!chast::append_display_recovery_coordinator_store(*reservation, store.value,
+            chast::DisplayRecoveryCoordinatorRecordKind::ActionIntent, 1, {0x11}, &error),
+        "action progress is blocked until an authenticated exact-plan approval exists");
+    auto wrong_confirmation = review.canonical_plan_sha256_hex;
+    wrong_confirmation[0] = wrong_confirmation[0] == '0' ? '1' : '0';
+    require(!chast::approve_display_recovery_coordinator_plan(*reservation, store.value,
+            wrong_confirmation, approval, &error) && approval.operation_id.empty() &&
+        GetFileAttributesW(chast::display_driver_recovery_coordinator_approval_path().c_str()) == INVALID_FILE_ATTRIBUTES,
+        "a confirmation for different bytes cannot publish CCOA1 approval evidence");
+    require(chast::approve_display_recovery_coordinator_plan(*reservation, store.value,
+            review.canonical_plan_sha256_hex, approval, &error) &&
+        approval.canonical_plan_sha256 == review.canonical_plan_sha256 &&
+        approval.administrator_sid == review.plan.sources[0].binding.recovery.identity.context.owner_sid &&
+        chast::validate_display_recovery_coordinator_approval(*reservation, store.value, approval, &error),
+        "CCOA1 records the actual elevated SID and exact source login context for the full reviewed plan bytes");
+    require(!chast::approve_display_recovery_coordinator_plan(*reservation, store.value,
+            review.canonical_plan_sha256_hex, approval, &error),
+        "a published administrator approval is immutable and cannot be overwritten");
+
     Handle competitor;
     competitor.value = chast::open_display_recovery_coordinator_store(*reservation, &error);
     require(competitor.value == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION,
@@ -283,7 +308,7 @@ void display_recovery_coordinator_store_tests() {
             chast::DisplayRecoveryCoordinatorRecordKind::ActionIntent, 1, {0x11}, &error) &&
         chast::load_display_recovery_coordinator_store(*reservation, store.value, loaded, &error) &&
         loaded.records.size() == 1 && loaded.records[0].kind == chast::DisplayRecoveryCoordinatorRecordKind::ActionIntent,
-        "append and flush a single intent, then validate it from the protected disk handle");
+        "after approval, append and flush a single intent, then validate it from the protected disk handle");
 
     CloseHandle(store.value); store.value = INVALID_HANDLE_VALUE;
     reservation.reset();
@@ -321,6 +346,83 @@ void display_recovery_coordinator_store_tests() {
         "reopen refuses the damaged fixed pending journal without deleting or truncating it");
     require(GetFileAttributesW(chast::display_driver_recovery_coordinator_pending_path().c_str()) != INVALID_FILE_ATTRIBUTES,
         "damaged coordinator evidence continues to occupy the machine recovery gate");
+    const auto coordinator_path = chast::display_driver_recovery_coordinator_pending_path();
+    const auto approval_path = chast::display_driver_recovery_coordinator_approval_path();
+    const auto displaced_path = coordinator_path + L".orphan-test";
+    require(MoveFileExW(coordinator_path.c_str(), displaced_path.c_str(), MOVEFILE_WRITE_THROUGH) &&
+        !chast::display_driver_recovery_coordinator_disk_idle(&error) &&
+        MoveFileExW(displaced_path.c_str(), coordinator_path.c_str(), MOVEFILE_WRITE_THROUGH) &&
+        GetFileAttributesW(approval_path.c_str()) != INVALID_FILE_ATTRIBUTES,
+        "an orphaned immutable approval remains a machine recovery blocker if its coordinator file is missing");
     std::printf("protected recovery coordinator store scenarios passed\n");
+}
+
+void display_recovery_coordinator_approval_tests() {
+    CompensationBindingFixture fixture(4393);
+    auto& source = fixture.prepared.source;
+    auto plan = coordinator_fixture_plan(fixture);
+    std::string error;
+    std::vector<uint8_t> plan_bytes;
+    require(chast::seal_display_recovery_coordinator_plan(plan, &error) &&
+        chast::encode_display_recovery_coordinator_plan(plan, plan_bytes, &error),
+        "prepare a canonical plan for approval damage and context checks");
+    const auto operation = source.operation;
+    const chast::DisplayDriverRecoverySelection selection{
+        fixture.topology_reference.identity.transaction_id,
+        fixture.mode_reference.identity.transaction_id};
+    release_binding_fixture_handles(fixture);
+    auto reservation = chast::DisplayDriverRecoveryReservation::prepare(operation, selection, &error);
+    require(reservation && reservation->active(), "hold the exact source reservation during approval tests");
+    if (!reservation) return;
+    Handle store;
+    store.value = chast::create_display_recovery_coordinator_store(*reservation, plan_bytes, &error);
+    require(store.value != INVALID_HANDLE_VALUE, "publish the exact plan before approval review");
+    if (store.value == INVALID_HANDLE_VALUE) return;
+
+    chast::DisplayRecoveryCoordinatorReview review;
+    chast::DisplayRecoveryCoordinatorApproval approval;
+    require(chast::review_display_recovery_coordinator_plan(*reservation, store.value, review, &error),
+        "prepare review data without writing approval state");
+    require(!chast::validate_display_recovery_coordinator_approval(*reservation, store.value, approval, &error) &&
+        approval.operation_id.empty(),
+        "missing approval is not synthesized from the plan's claimed administrator SID or timestamp");
+    require(chast::approve_display_recovery_coordinator_plan(*reservation, store.value,
+            review.canonical_plan_sha256_hex, approval, &error) &&
+        chast::validate_display_recovery_coordinator_approval(*reservation, store.value, approval, &error),
+        "publish and independently reopen one protected CCOA1 approval");
+
+    const auto path = chast::display_driver_recovery_coordinator_approval_path();
+    Handle damaged;
+    damaged.value = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    require(damaged.value != INVALID_HANDLE_VALUE, "open only the isolated approval fixture for checksum injection");
+    if (damaged.value != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER last{}; last.QuadPart = -1;
+        BYTE tail = 0;
+        DWORD count = 0;
+        require(SetFilePointerEx(damaged.value, last, nullptr, FILE_END) &&
+            ReadFile(damaged.value, &tail, 1, &count, nullptr) && count == 1,
+            "read the last byte of the isolated CCOA1 fixture");
+        tail ^= 0x80;
+        require(SetFilePointerEx(damaged.value, last, nullptr, FILE_END) &&
+            WriteFile(damaged.value, &tail, 1, &count, nullptr) && count == 1 && FlushFileBuffers(damaged.value),
+            "damage only the isolated CCOA1 checksum byte");
+        CloseHandle(damaged.value); damaged.value = INVALID_HANDLE_VALUE;
+    }
+    require(!chast::validate_display_recovery_coordinator_approval(*reservation, store.value, approval, &error) &&
+        approval.operation_id.empty(),
+        "a damaged CCOA1 approval is rejected without publishing partial decision data");
+    require(!chast::append_display_recovery_coordinator_store(*reservation, store.value,
+            chast::DisplayRecoveryCoordinatorRecordKind::ActionIntent, 1, {0x11}, &error) &&
+        GetFileAttributesW(chast::display_driver_recovery_coordinator_approval_path().c_str()) != INVALID_FILE_ATTRIBUTES,
+        "a damaged approval preserves its pending blocker and cannot authorize progress");
+    CloseHandle(store.value); store.value = INVALID_HANDLE_VALUE;
+    reservation.reset();
+    chast::DisplayRecoveryCoordinatorReview operator_review;
+    require(chast::review_pending_display_recovery_coordinator_plan(operator_review, &error) &&
+        operator_review.canonical_plan_sha256_hex == review.canonical_plan_sha256_hex &&
+        operator_review.plan.sources.size() == 2 && operator_review.plan.mode_targets.size() == 2,
+        "operator review bootstraps dependency IDs, reacquires their exact reservation and revalidates the same full plan");
+    std::printf("protected coordinator approval scenarios passed\n");
 }
 } // namespace

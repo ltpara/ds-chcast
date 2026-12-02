@@ -1035,6 +1035,14 @@ void test_vdisplay_cli() {
     command = chast::parse_vdisplay_command({L"finalize-compensation", L"--operation", operation});
     check(command.error.empty() && command.action == chast::VdisplayAction::FinalizeCompensation && !command.approve_rollback,
         "metadata completion has a distinct command without device-action approval");
+    const std::wstring full_hash(64, L'a');
+    command = chast::parse_vdisplay_command({L"review-recovery-plan"});
+    check(command.error.empty() && command.action == chast::VdisplayAction::ReviewRecoveryPlan,
+        "coordinator review command takes no caller-selected journal or dependency path");
+    command = chast::parse_vdisplay_command({L"approve-recovery-plan", L"--sha256", full_hash});
+    check(command.error.empty() && command.action == chast::VdisplayAction::ApproveRecoveryPlan &&
+        command.recovery_plan_sha256 == std::string(64, 'a'),
+        "coordinator approval requires the full explicitly reviewed plan hash");
     for (const auto& args : std::vector<std::vector<std::wstring>>{
         {L"compensate"}, {L"compensate", L"--operation", operation}, {L"compensate", L"--approve-rollback"},
         {L"compensate", L"--operation", operation, L"--approve-rollback", L"--approve-rollback"},
@@ -1046,6 +1054,11 @@ void test_vdisplay_cli() {
         {L"compensate", L"--operation", operation, L"--approve-rollback", L"--count", L"1"},
         {L"compensate", L"--operation", operation, L"--approve-rollback", L"--acknowledge-abandoned-uninstall"},
         {L"recover", L"--operation", operation}, {L"recover", L"--approve-rollback"},
+        {L"review-recovery-plan", L"--operation", operation},
+        {L"approve-recovery-plan"}, {L"approve-recovery-plan", L"--sha256", full_hash, L"--sha256", full_hash},
+        {L"approve-recovery-plan", L"--sha256", std::wstring(64, L'A')},
+        {L"approve-recovery-plan", L"--sha256", std::wstring(63, L'a')},
+        {L"review-recovery-plan", L"--sha256", full_hash},
         {L"finalize-compensation"}, {L"finalize-compensation", L"--operation", operation, L"--approve-rollback"}})
         check(!chast::parse_vdisplay_command(args).error.empty(), "rollback parsing rejects missing/duplicate approval, ambiguous identity and mixed action semantics");
 }

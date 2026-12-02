@@ -30,16 +30,23 @@ inline std::wstring display_driver_recovery_coordinator_pending_path() {
     const auto path = display_driver_compensation_pending_path();
     return path.empty() ? std::wstring() : path + L".coordinator";
 }
-inline bool display_driver_recovery_coordinator_disk_idle(std::string* error = nullptr) {
+inline std::wstring display_driver_recovery_coordinator_approval_path() {
     const auto path = display_driver_recovery_coordinator_pending_path();
-    if (path.empty()) {
+    return path.empty() ? std::wstring() : path + L".approval";
+}
+inline bool display_driver_recovery_coordinator_disk_idle(std::string* error = nullptr) {
+    const auto pending = display_driver_recovery_coordinator_pending_path();
+    const auto approval = display_driver_recovery_coordinator_approval_path();
+    if (pending.empty() || approval.empty()) {
         if (error) *error = "cannot resolve the trusted ProgramData directory; coordinated display recovery is blocked";
         return false;
     }
-    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    const auto absent = [](const std::wstring& path) {
+        if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
         const auto code = GetLastError();
-        if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) return true;
-    }
+        return code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND;
+    };
+    if (absent(pending) && absent(approval)) return true;
     if (error) *error = "multi-transaction display recovery is pending or unreadable; resume only its exact coordinator decision";
     return false;
 }

@@ -301,6 +301,9 @@ bool test_commit_virtual_display_install_transaction(bool previous_present,
 #define fail display_recovery_coordinator_store_fail
 #include "../src/win/display_recovery_coordinator_store.cc"
 #undef fail
+#define fail display_recovery_coordinator_approval_fail
+#include "../src/win/display_recovery_coordinator_approval.cc"
+#undef fail
 #undef GetFinalPathNameByHandleW
 #undef SetFileInformationByHandle
 #undef read_display_uninstall_context
@@ -4808,10 +4811,14 @@ int wmain(int argc, wchar_t** argv) {
         if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-store-tests") {
             display_recovery_coordinator_store_tests(); return 0;
         }
+        if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-approval-tests") {
+            display_recovery_coordinator_approval_tests(); return 0;
+        }
         if (argc == 2 && std::wstring(argv[1]) == L"--compensation-run-tests") {
             compensation_run_tests(); compensation_desktop_coordination_tests(); compensation_binding_tests();
             recovery_reservation_tests(); display_recovery_coordinator_plan_tests();
-            display_recovery_coordinator_journal_tests(); display_recovery_coordinator_store_tests(); return 0;
+            display_recovery_coordinator_journal_tests(); display_recovery_coordinator_store_tests();
+            display_recovery_coordinator_approval_tests(); return 0;
         }
         if (argc == 5 && std::wstring(argv[1]) == L"--recovery-reservation-owner")
             return recovery_reservation_owner(argc, argv);

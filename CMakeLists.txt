@@ -355,6 +355,7 @@ add_library(chast.host STATIC
     src/win/display_recovery_coordinator.cc
     src/win/display_recovery_coordinator_journal.cc
     src/win/display_recovery_coordinator_store.cc
+    src/win/display_recovery_coordinator_approval.cc
     src/win/display_growth.cc
     src/win/virtual_display_probe.cc
     src/win/privacy.cc
@@ -1057,6 +1058,8 @@ if(CHAST_BUILD_TESTS)
     set_tests_properties(display_recovery_coordinator_journal PROPERTIES TIMEOUT 30 RESOURCE_LOCK display_change_lease)
     add_test(NAME display_recovery_coordinator_store COMMAND chast-display-installer-test --recovery-coordinator-store-tests)
     set_tests_properties(display_recovery_coordinator_store PROPERTIES TIMEOUT 30 RESOURCE_LOCK display_change_lease)
+    add_test(NAME display_recovery_coordinator_approval COMMAND chast-display-installer-test --recovery-coordinator-approval-tests)
+    set_tests_properties(display_recovery_coordinator_approval PROPERTIES TIMEOUT 30 RESOURCE_LOCK display_change_lease)
     add_test(NAME virtual_display_probe COMMAND chast-virtual-display-probe-test)
     set_tests_properties(virtual_display_probe PROPERTIES TIMEOUT 15)
     add_test(NAME display_subscriptions COMMAND chast-display-subscription-test)
@@ -1405,6 +1408,7 @@ if(CHAST_BUILD_TESTS)
         display_recovery_coordinator_plan
         display_recovery_coordinator_journal
         display_recovery_coordinator_store
+        display_recovery_coordinator_approval
         virtual_display_probe
         display_subscriptions
         display_video
@@ -1454,9 +1458,9 @@ if(CHAST_BUILD_TESTS)
     )
     list(LENGTH CHAST_REVIEWED_NONDESTRUCTIVE_TESTS
          CHAST_REVIEWED_NONDESTRUCTIVE_TEST_COUNT)
-    if(NOT CHAST_REVIEWED_NONDESTRUCTIVE_TEST_COUNT EQUAL 95)
+    if(NOT CHAST_REVIEWED_NONDESTRUCTIVE_TEST_COUNT EQUAL 96)
         message(FATAL_ERROR
-            "The reviewed non-destructive CTest allowlist must contain 95 tests")
+            "The reviewed non-destructive CTest allowlist must contain 96 tests")
     endif()
     foreach(test_name IN LISTS CHAST_REVIEWED_NONDESTRUCTIVE_TESTS)
         if(NOT test_name IN_LIST CHAST_TESTS)

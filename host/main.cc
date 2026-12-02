@@ -5982,6 +5982,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                         L"--vdisplay <命令>   虚拟显示器：install --package <目录> [--count 1-4]、uninstall、set-count <0-4>、status、recover [--acknowledge-unchanged-install|--acknowledge-abandoned-uninstall]（修改/恢复记录需要管理员）\n"
                         L"--vdisplay compensate --operation <事务ID> --approve-rollback  明确批准恢复原设备和活动布局（需要管理员）\n"
                         L"--vdisplay finalize-compensation --operation <事务ID>  续接已验证恢复结果的归档（需要原管理员）\n"
+                        L"--vdisplay review-recovery-plan [--log <文件>]  只读查看待处理的多事务恢复计划（需要管理员，完整计划写入日志）\n"
+                        L"--vdisplay approve-recovery-plan --sha256 <完整哈希> [--log <文件>]  明确批准审阅过的计划，不会执行恢复动作（需要管理员）\n"
                         L"--firewall <端口> [隧道端口]  添加防火墙规则（含局域网发现 21129/UDP，需要管理员）"),
                         window_title(), MB_OK | MB_ICONINFORMATION);
             LocalFree(argv);
