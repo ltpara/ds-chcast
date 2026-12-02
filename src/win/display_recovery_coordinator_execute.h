@@ -39,6 +39,18 @@ struct DisplayRecoveryCoordinatorExecutionHooks {
         DisplayRecoveryCoordinatorWorkerReceipt&, std::string*)> launch_layout_worker;
 };
 
+// Starts the production display-guard helper with a single inherited request
+// mapping and a kill-on-close supervision job. On a rejected helper response,
+// the function returns false but leaves the child receipt populated for audit.
+bool launch_display_recovery_coordinator_layout_worker(
+    const std::vector<uint8_t>& target,
+    const std::array<uint8_t, 32>& plan_sha256,
+    const std::array<uint8_t, 32>& action_sha256,
+    uint32_t action_id,
+    const std::array<uint8_t, 32>& precondition_sha256,
+    DisplayRecoveryCoordinatorWorkerReceipt& receipt,
+    std::string* error);
+
 // Runs only RestoreLayout and VerifyLayout actions from an exactly approved
 // plan. A write is issued by a kill-on-owner-close helper job, conditioned on
 // the exact pre-action topology. Mode and PnP writes remain unsupported.

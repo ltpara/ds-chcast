@@ -340,9 +340,15 @@ bool parse_inherited_handle(const wchar_t* text, HANDLE& handle) {
 
 struct ProcAttributes {
     std::vector<BYTE> storage;
+    std::array<HANDLE, 1> inherited_handles{};
+    std::array<HANDLE, 1> job_handles{};
     LPPROC_THREAD_ATTRIBUTE_LIST list = nullptr;
     ~ProcAttributes() { if (list) DeleteProcThreadAttributeList(list); }
     bool init(HANDLE inherited, HANDLE job) {
+        // UpdateProcThreadAttribute retains these lpValue addresses until the
+        // attribute list is deleted, so keep both arrays in this owner.
+        inherited_handles[0] = inherited;
+        job_handles[0] = job;
         SIZE_T bytes = 0;
         InitializeProcThreadAttributeList(nullptr, 2, 0, &bytes);
         storage.resize(bytes);
@@ -350,13 +356,15 @@ struct ProcAttributes {
         if (!InitializeProcThreadAttributeList(candidate, 2, 0, &bytes)) return false;
         list = candidate;
         return UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                &inherited, sizeof(inherited), nullptr, nullptr) != FALSE &&
+                inherited_handles.data(), sizeof(inherited_handles), nullptr, nullptr) != FALSE &&
             UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-                &job, sizeof(job), nullptr, nullptr) != FALSE;
+                job_handles.data(), sizeof(job_handles), nullptr, nullptr) != FALSE;
     }
 };
 
-bool launch_isolated_layout_worker(const std::vector<uint8_t>& target,
+} // namespace
+
+bool launch_display_recovery_coordinator_layout_worker(const std::vector<uint8_t>& target,
     const std::array<uint8_t, 32>& plan_sha256,
     const std::array<uint8_t, 32>& action_sha256, uint32_t action_id,
     const std::array<uint8_t, 32>& precondition,
@@ -419,12 +427,22 @@ bool launch_isolated_layout_worker(const std::vector<uint8_t>& target,
         (IsProcessInJob(GetCurrentProcess(), nullptr, &in_job) && in_job ? CREATE_BREAKAWAY_FROM_JOB : 0);
     if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE, flags,
             nullptr, nullptr, &startup.StartupInfo, &process)) {
+        const DWORD create_error = GetLastError();
         UnmapViewOfFile(mapping);
-        return fail(error, "cannot create the suspended display recovery worker");
+        if (error) *error = "cannot create the suspended display recovery worker (Win32 " +
+            std::to_string(create_error) + ")";
+        return false;
     }
     OwnedHandle worker(process.hProcess), thread(process.hThread);
     CloseHandle(inherited.value);
     inherited.value = nullptr;
+    BOOL supervised = FALSE;
+    if (!IsProcessInJob(worker.value, job.value, &supervised) || !supervised) {
+        TerminateJobObject(job.value, 90);
+        WaitForSingleObject(worker.value, kWorkerDrainMs);
+        UnmapViewOfFile(mapping);
+        return fail(error, "display recovery worker was not assigned to its supervision job");
+    }
     FILETIME worker_created{};
     if (!filetime(worker.value, worker_created) || ResumeThread(thread.value) == DWORD(-1)) {
         TerminateJobObject(job.value, 91);
@@ -461,6 +479,8 @@ bool launch_isolated_layout_worker(const std::vector<uint8_t>& target,
     UnmapViewOfFile(mapping);
     return true;
 }
+
+namespace {
 
 bool exact_output_identity(const DisplayUninstallTopology& current,
     const DisplayUninstallTopology& target) {
@@ -736,7 +756,8 @@ bool execute_display_recovery_coordinator_plan(
             const auto launch = hooks.launch_layout_worker ? hooks.launch_layout_worker :
                 std::function<bool(const std::vector<uint8_t>&, const std::array<uint8_t, 32>&,
                     const std::array<uint8_t, 32>&, uint32_t, const std::array<uint8_t, 32>&,
-                    DisplayRecoveryCoordinatorWorkerReceipt&, std::string*)>(launch_isolated_layout_worker);
+                    DisplayRecoveryCoordinatorWorkerReceipt&, std::string*)>(
+                        launch_display_recovery_coordinator_layout_worker);
             const bool launched = launch(plan.target_layout, journal.plan_sha256,
                 action.target_sha256, action.id, precondition, worker_receipt, error);
             std::vector<uint8_t> after;

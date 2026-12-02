@@ -1,5 +1,7 @@
 #include "win/display_recovery_coordinator_execute.h"
 #include "win/display_recovery_coordinator_planner.h"
+#include "win/display_uninstall_topology.h"
+#include "chast/machine_state_security.h"
 #include <bcrypt.h>
 
 namespace {
@@ -357,4 +359,66 @@ void display_recovery_coordinator_execute_tests() {
         }
     }
     std::printf("approved layout recovery coordinator execution scenarios passed\n");
+}
+
+int display_recovery_coordinator_helper_handoff_tests() {
+    if (!chast::process_is_elevated_administrator()) {
+        std::printf("SKIP: helper handoff test requires an elevated administrator process\n");
+        return 77;
+    }
+
+    std::string error;
+    std::vector<uint8_t> before;
+    if (!chast::capture_display_uninstall_topology(before, &error)) {
+        std::printf("SKIP: cannot capture the active desktop topology: %s\n", error.c_str());
+        return 77;
+    }
+    chast::DisplayUninstallTopology target_topology;
+    if (!chast::decode_display_uninstall_topology(before, target_topology, &error) ||
+        target_topology.layout.paths.empty() || target_topology.layout.modes.empty()) {
+        std::printf("SKIP: active desktop has no complete CCD path/mode topology\n");
+        return 77;
+    }
+    const auto mode_index = target_topology.layout.paths.front().sourceInfo.modeInfoIdx;
+    if (mode_index >= target_topology.layout.modes.size()) {
+        std::printf("SKIP: active desktop path has no source mode\n");
+        return 77;
+    }
+    auto& x = target_topology.layout.modes[mode_index].sourceMode.position.x;
+    x = x == LONG_MAX ? x - 1 : x + 1;
+    std::vector<uint8_t> target;
+    if (!chast::encode_display_uninstall_topology(target_topology, target, &error) || target == before) {
+        std::printf("SKIP: cannot create a distinct, well-formed no-write helper target: %s\n", error.c_str());
+        return 77;
+    }
+    if (!chast::display_uninstall_desktop_ready(target_topology.desktop, &error)) {
+        std::printf("SKIP: the active desktop is not ready for a scoped helper check: %s\n", error.c_str());
+        return 77;
+    }
+
+    std::array<uint8_t, 32> plan_digest{};
+    std::array<uint8_t, 32> action_digest{};
+    std::array<uint8_t, 32> deliberately_wrong_precondition{};
+    plan_digest.fill(0x31);
+    action_digest.fill(0x62);
+    deliberately_wrong_precondition.fill(0xa5);
+    chast::DisplayRecoveryCoordinatorWorkerReceipt receipt;
+    const bool launched = chast::launch_display_recovery_coordinator_layout_worker(
+        target, plan_digest, action_digest, 1, deliberately_wrong_precondition, receipt, &error);
+    const std::string worker_error = error;
+
+    std::vector<uint8_t> after;
+    require(chast::capture_display_uninstall_topology(after, &error),
+        "recapture the real topology after the helper's precondition rejection");
+    std::printf("helper handoff diagnostic: launched=%d pid=%lu exit=%lu result=%u system=%lu stable=%d error=%s\n",
+        launched ? 1 : 0, receipt.process_id, receipt.exit_code, static_cast<unsigned>(receipt.result),
+        receipt.system_error, before == after ? 1 : 0, worker_error.c_str());
+    require(!launched && receipt.process_id != 0 &&
+        (receipt.process_created.dwLowDateTime != 0 || receipt.process_created.dwHighDateTime != 0) &&
+        receipt.exit_code == 8 && receipt.result == chast::DisplayRecoveryCoordinatorWorkerResult::Rejected &&
+        receipt.system_error == ERROR_REVISION_MISMATCH &&
+        receipt.precondition_sha256 == deliberately_wrong_precondition && before == after,
+        "launch the real helper in its assigned Job, read its shared-memory rejection receipt, and prove no display change occurred");
+    std::printf("real helper handoff rejected stale precondition without changing the desktop\n");
+    return 0;
 }
