@@ -358,7 +358,7 @@ void display_recovery_coordinator_execute_tests() {
     if (chast::process_is_elevated_administrator()) run_layout_case(4413, false, true);
 
     const auto run_mode_write_case = [&](unsigned fixture_id, bool lose_worker_receipt,
-        bool ambiguous_retry_case = false) {
+        bool ambiguous_retry_case = false, bool desktop_context_change = false) {
         CompensationBindingFixture fixture(fixture_id);
         bind_both_recovery_dependencies(fixture);
         auto& source = fixture.prepared.source;
@@ -377,6 +377,8 @@ void display_recovery_coordinator_execute_tests() {
         std::string error;
         require(chast::decode_display_uninstall_topology(target_layout, changed, &error) &&
             !changed.layout.paths.empty(), "decode the approved layout for mode-write ordering");
+        const auto expected_desktop = changed.desktop;
+        auto live_desktop = expected_desktop;
         const auto source_mode = changed.layout.paths.back().sourceInfo.modeInfoIdx;
         require(source_mode < changed.layout.modes.size(), "approved mode-write layout retains its source mode");
         changed.layout.modes[source_mode].sourceMode.position.x += 24;
@@ -401,6 +403,10 @@ void display_recovery_coordinator_execute_tests() {
         chast::DisplayRecoveryCoordinatorExecutionHooks hooks;
         hooks.current_topology = [&](std::vector<uint8_t>& bytes, std::string*) {
             bytes = current;
+            return true;
+        };
+        hooks.current_desktop_context = [&](chast::DisplayUninstallDesktopContext& context, std::string*) {
+            context = live_desktop;
             return true;
         };
         hooks.desktop_ready = [](const auto&, std::string*) { return true; };
@@ -453,6 +459,7 @@ void display_recovery_coordinator_execute_tests() {
                 precondition == recovery_executor_test_digest(before),
                 "layout worker receives the exact target and durable layout precondition");
             current = target_layout;
+            if (desktop_context_change) live_desktop.authentication_id ^= 1;
             receipt.process_id = 12401;
             receipt.process_created = {201, 456};
             receipt.exit_code = 0;
@@ -466,6 +473,7 @@ void display_recovery_coordinator_execute_tests() {
             ++mode_launches;
             const uint32_t expected_action_id = mode_request.plane == 0 ? 4u : 2u;
             require(mode_request.action_id == expected_action_id && mode_request.plane < 2 &&
+                mode_request.desktop_context == expected_desktop &&
                 mode_request.plan_sha256 == approved_journal.plan_sha256 &&
                 mode_request.action_sha256 == plan.actions[mode_request.action_id - 1].target_sha256 &&
                 mode_request.precondition_sha256 == recovery_executor_test_digest(
@@ -502,7 +510,18 @@ void display_recovery_coordinator_execute_tests() {
         };
 
         chast::DisplayRecoveryCoordinatorExecutionResult result;
-        if (ambiguous_retry_case) {
+        if (desktop_context_change) {
+            chast::DisplayRecoveryCoordinatorJournal journal;
+            require(!chast::execute_display_recovery_coordinator_plan(*reservation, store.value,
+                    result, &error, hooks) && mode_launches == 0 && backend_state->changes == 0 &&
+                chast::load_display_recovery_coordinator_store(*reservation, store.value, journal, &error) &&
+                journal.records.size() == 3,
+                "a changed login context stops mode restoration before writing its ActionIntent");
+            live_desktop = expected_desktop;
+            require(chast::execute_display_recovery_coordinator_plan(*reservation, store.value,
+                    result, &error, hooks),
+                "restoring the exact original desktop context safely resumes the approved mode action");
+        } else if (ambiguous_retry_case) {
             chast::DisplayRecoveryCoordinatorJournal journal;
             require(!chast::execute_display_recovery_coordinator_plan(*reservation, store.value,
                     result, &error, hooks) && mode_launches == 2 && backend_state->changes == 1 &&
@@ -551,6 +570,7 @@ void display_recovery_coordinator_execute_tests() {
     run_mode_write_case(4414, false);
     run_mode_write_case(4415, true);
     run_mode_write_case(4416, false, true);
+    run_mode_write_case(4417, false, false, true);
 
     {
         CompensationBindingFixture fixture(4412);
@@ -570,6 +590,7 @@ void display_recovery_coordinator_execute_tests() {
             std::string error;
             require(chast::decode_display_uninstall_topology(target, changed, &error) &&
                 !changed.layout.paths.empty(), "decode the mixed-plan topology fixture");
+            const auto expected_desktop = changed.desktop;
             const auto mode_index = changed.layout.paths.back().sourceInfo.modeInfoIdx;
             require(mode_index < changed.layout.modes.size(), "mixed-plan fixture retains a source mode");
             changed.layout.modes[mode_index].sourceMode.position.x += 24;
@@ -596,6 +617,10 @@ void display_recovery_coordinator_execute_tests() {
             chast::DisplayRecoveryCoordinatorExecutionHooks hooks;
             hooks.current_topology = [&](std::vector<uint8_t>& bytes, std::string*) {
                 bytes = current;
+                return true;
+            };
+            hooks.current_desktop_context = [&](chast::DisplayUninstallDesktopContext& context, std::string*) {
+                context = expected_desktop;
                 return true;
             };
             hooks.desktop_ready = [](const auto&, std::string*) { return true; };
@@ -949,10 +974,14 @@ int display_recovery_coordinator_mode_handoff_tests() {
     std::vector<uint8_t> before;
     require(chast::capture_display_uninstall_topology(before, &error),
         "capture the active desktop before testing a mode helper rejection");
+    chast::DisplayUninstallTopology before_snapshot;
+    require(chast::decode_display_uninstall_topology(before, before_snapshot, &error),
+        "decode the current desktop identity for the supervised mode helper request");
     chast::DisplayRecoveryCoordinatorModeWorkerRequest request;
     request.semantics.device = L"CHAST-NONEXISTENT-MODE-DEVICE";
     request.semantics.monitor = L"\\\\?\\display#chast-nonexistent";
     request.semantics.adapter = {0x435354, 1};
+    request.desktop_context = before_snapshot.desktop;
     request.plane = 0;
     request.precondition = planner_mode_value(1920, 1080, 0);
     request.target = planner_mode_value(2560, 1440, 0);
@@ -977,6 +1006,14 @@ int display_recovery_coordinator_mode_handoff_tests() {
         receipt.system_error == ERROR_REVISION_MISMATCH &&
         receipt.precondition_sha256 == request.precondition_sha256 && before == after,
         "launch the real supervised mode helper, read its identity-bound rejection receipt, and prove the desktop is unchanged");
+    request.desktop_context.authentication_id ^= 1;
+    chast::DisplayRecoveryCoordinatorWorkerReceipt context_receipt;
+    const bool context_launched = chast::launch_display_recovery_coordinator_mode_worker(
+        request, context_receipt, &error);
+    require(!context_launched && context_receipt.process_id != 0 && context_receipt.exit_code == 6 &&
+        context_receipt.result == chast::DisplayRecoveryCoordinatorWorkerResult::Rejected &&
+        context_receipt.system_error == ERROR_ACCESS_DENIED && before == after,
+        "real mode helper rejects a mismatched original login identity before attempting a display mode API");
     std::printf("real mode helper rejected an unavailable device without changing the desktop\n");
     return 0;
 }

@@ -23,6 +23,7 @@ struct DisplayRecoveryCoordinatorWorkerReceipt {
 
 struct DisplayRecoveryCoordinatorModeWorkerRequest {
     PersistentDisplayModeSemantics semantics;
+    DisplayUninstallDesktopContext desktop_context;
     uint32_t plane = UINT32_MAX;
     PersistentModeSemanticValue precondition;
     PersistentModeSemanticValue target;
@@ -41,6 +42,7 @@ struct DisplayRecoveryCoordinatorExecutionResult {
 
 struct DisplayRecoveryCoordinatorExecutionHooks {
     DisplayUninstallTopologyReader current_topology;
+    std::function<bool(DisplayUninstallDesktopContext&, std::string*)> current_desktop_context;
     std::function<bool(const DisplayUninstallDesktopContext&, std::string*)> desktop_ready;
     std::shared_ptr<PersistentDisplayModeBackend> mode_backend;
     // Tests may replace the isolated helper launch with a deterministic fake.

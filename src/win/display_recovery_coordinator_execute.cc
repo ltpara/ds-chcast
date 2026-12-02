@@ -169,9 +169,33 @@ std::vector<uint8_t> encode_mode_value(const PersistentModeSemanticValue& value)
     return bytes;
 }
 
+using TopologyReady = std::function<bool(const DisplayUninstallDesktopContext&, std::string*)>;
+
+bool validate_mode_desktop_context(const DisplayRecoveryCoordinatorPlan& plan,
+    const DisplayRecoveryCoordinatorExecutionHooks& hooks, std::string* error) {
+    DisplayUninstallTopology approved_layout;
+    if (!decode_display_uninstall_topology(plan.target_layout, approved_layout, error) ||
+        !approved_layout.desktop.has_boot_id || !approved_layout.desktop.session_id ||
+        approved_layout.desktop.owner_sid.empty())
+        return fail(error, "mode action has no complete boot-bound desktop identity");
+    const auto read_context = hooks.current_desktop_context ? hooks.current_desktop_context :
+        std::function<bool(DisplayUninstallDesktopContext&, std::string*)>(
+            [](DisplayUninstallDesktopContext& context, std::string* detail) {
+                return read_display_uninstall_context(context, detail);
+            });
+    const auto ready = hooks.desktop_ready ? hooks.desktop_ready :
+        TopologyReady(display_uninstall_desktop_ready);
+    DisplayUninstallDesktopContext first, second;
+    if (!read_context(first, error) || !read_context(second, error) || first != second ||
+        first != approved_layout.desktop || !ready(first, error) || !ready(second, error))
+        return fail(error, "mode action is not bound to the original active, unlocked desktop context");
+    return true;
+}
+
 bool observe_mode_state(DisplayDriverRecoveryReservation& reservation,
     const DisplayRecoveryCoordinatorPlan& plan, const DisplayRecoveryCoordinatorAction& action,
-    uint32_t expected_plane, std::shared_ptr<PersistentDisplayModeBackend> backend,
+    uint32_t expected_plane, const DisplayRecoveryCoordinatorExecutionHooks& hooks,
+    std::shared_ptr<PersistentDisplayModeBackend> backend,
     DisplayDriverRecoveryPersistentModeObservation& observed, std::string* error) {
     observed = {};
     if (action.source_index >= plan.sources.size() || action.mode_target_index >= plan.mode_targets.size())
@@ -181,7 +205,8 @@ bool observe_mode_state(DisplayDriverRecoveryReservation& reservation,
     if (source.binding.recovery.identity.kind != DisplayRecoveryKind::PersistentMode ||
         target.output_index != source.output_index || target.plane != expected_plane)
         return fail(error, "mode action does not match its CCO1 source or plane");
-    if (!reservation.observe_selected_persistent_mode(observed, error, std::move(backend)) ||
+    if (!validate_mode_desktop_context(plan, hooks, error) ||
+        !reservation.observe_selected_persistent_mode(observed, error, std::move(backend)) ||
         !same_binding(observed.binding, source.binding) ||
         observed.output_mapping.classification != DisplayRecoveryOutputMappingClass::UniqueBaselineMatch ||
         observed.output_mapping.monitor_instance.empty() ||
@@ -190,17 +215,19 @@ bool observe_mode_state(DisplayDriverRecoveryReservation& reservation,
         observed.output_mapping.target_id != source.target_id ||
         _wcsicmp(observed.semantics.monitor.c_str(), source.monitor_interface.c_str()) != 0)
         return fail(error, "mode action could not revalidate the exact reserved CPM1 identity");
-    return true;
+    return validate_mode_desktop_context(plan, hooks, error);
 }
 
 bool observe_mode(DisplayDriverRecoveryReservation& reservation,
     const DisplayRecoveryCoordinatorPlan& plan, const DisplayRecoveryCoordinatorAction& action,
+    const DisplayRecoveryCoordinatorExecutionHooks& hooks,
     std::shared_ptr<PersistentDisplayModeBackend> backend,
     std::vector<uint8_t>& evidence, std::string* error) {
     evidence.clear();
     const uint32_t plane = mode_action_plane(action.kind);
     DisplayDriverRecoveryPersistentModeObservation observed;
-    if (!observe_mode_state(reservation, plan, action, plane, std::move(backend), observed, error)) return false;
+    if (!observe_mode_state(reservation, plan, action, plane, hooks,
+            std::move(backend), observed, error)) return false;
     const auto& target = plan.mode_targets[action.mode_target_index];
     const auto& value = observed.observed.planes[plane];
     if (value != target.value)
@@ -210,8 +237,6 @@ bool observe_mode(DisplayDriverRecoveryReservation& reservation,
     evidence = make_evidence(action.kind, encode_mode_value(value));
     return !evidence.empty() || fail(error, "cannot hash the observed display mode plane");
 }
-
-using TopologyReady = std::function<bool(const DisplayUninstallDesktopContext&, std::string*)>;
 
 bool capture_pair(const DisplayRecoveryCoordinatorPlan& plan,
     const DisplayRecoveryCoordinatorExecutionHooks& hooks,
@@ -366,6 +391,12 @@ struct ModeWorkerMappingHeader {
     std::array<uint8_t, 32> plan_sha256{};
     std::array<uint8_t, 32> action_sha256{};
     std::array<uint8_t, 32> precondition_sha256{};
+    char owner_sid[256]{};
+    uint32_t session_id = 0;
+    uint32_t boot_id = 0;
+    uint32_t has_boot_id = 0;
+    uint64_t authentication_id = 0;
+    uint64_t paired_authentication_id = 0;
     wchar_t device[256]{};
     wchar_t monitor[512]{};
     LUID adapter{};
@@ -626,9 +657,12 @@ bool launch_display_recovery_coordinator_mode_worker(
         return std::any_of(digest.begin(), digest.end(), [](uint8_t byte) { return byte != 0; });
     };
     const auto& semantics = request.semantics;
+    const auto& desktop = request.desktop_context;
     if (request.plane > 1 || !request.action_id || semantics.device.empty() || semantics.device.size() >= 256 ||
         semantics.monitor.empty() || semantics.monitor.size() >= 512 ||
         semantics.device.find(L'\0') != std::wstring::npos || semantics.monitor.find(L'\0') != std::wstring::npos ||
+        desktop.owner_sid.empty() || desktop.owner_sid.size() >= 256 ||
+        desktop.owner_sid.find('\0') != std::string::npos || !desktop.session_id || !desktop.has_boot_id ||
         !has_digest(request.plan_sha256) || !has_digest(request.action_sha256) ||
         !has_digest(request.precondition_sha256))
         return fail(error, "approved mode helper request is incomplete or outside its bounds");
@@ -652,6 +686,12 @@ bool launch_display_recovery_coordinator_mode_worker(
     mapping->plan_sha256 = request.plan_sha256;
     mapping->action_sha256 = request.action_sha256;
     mapping->precondition_sha256 = request.precondition_sha256;
+    std::copy(desktop.owner_sid.begin(), desktop.owner_sid.end(), mapping->owner_sid);
+    mapping->session_id = desktop.session_id;
+    mapping->boot_id = desktop.boot_id;
+    mapping->has_boot_id = desktop.has_boot_id ? 1u : 0u;
+    mapping->authentication_id = desktop.authentication_id;
+    mapping->paired_authentication_id = desktop.paired_authentication_id;
     std::copy(semantics.device.begin(), semantics.device.end(), mapping->device);
     std::copy(semantics.monitor.begin(), semantics.monitor.end(), mapping->monitor);
     mapping->adapter = semantics.adapter;
@@ -917,8 +957,11 @@ int run_display_recovery_coordinator_mode_worker(int argc, wchar_t** argv) {
     };
     const auto device_end = std::find(std::begin(header->device), std::end(header->device), L'\0');
     const auto monitor_end = std::find(std::begin(header->monitor), std::end(header->monitor), L'\0');
+    const auto owner_sid_end = std::find(std::begin(header->owner_sid), std::end(header->owner_sid), '\0');
     if (device_end == std::begin(header->device) || device_end == std::end(header->device) ||
         monitor_end == std::begin(header->monitor) || monitor_end == std::end(header->monitor) ||
+        owner_sid_end == std::begin(header->owner_sid) || owner_sid_end == std::end(header->owner_sid) ||
+        !header->session_id || header->has_boot_id != 1 ||
         !has_digest(header->plan_sha256) || !has_digest(header->action_sha256) ||
         !has_digest(header->precondition_sha256)) {
         const int code = finish(DisplayRecoveryCoordinatorWorkerResult::Rejected, ERROR_INVALID_DATA, 5);
@@ -934,6 +977,14 @@ int run_display_recovery_coordinator_mode_worker(int argc, wchar_t** argv) {
         return code;
     }
 
+    DisplayUninstallDesktopContext expected_desktop;
+    expected_desktop.owner_sid.assign(std::begin(header->owner_sid), owner_sid_end);
+    expected_desktop.session_id = header->session_id;
+    expected_desktop.authentication_id = header->authentication_id;
+    expected_desktop.boot_id = header->boot_id;
+    expected_desktop.has_boot_id = header->has_boot_id != 0;
+    expected_desktop.paired_authentication_id = header->paired_authentication_id;
+
     OwnedHandle parent(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, header->parent_pid));
     FILETIME parent_created{};
     DWORD parent_session = 0, worker_session = 0;
@@ -941,7 +992,18 @@ int run_display_recovery_coordinator_mode_worker(int argc, wchar_t** argv) {
         CompareFileTime(&parent_created, &header->parent_created) != 0 ||
         WaitForSingleObject(parent.value, 0) != WAIT_TIMEOUT ||
         !ProcessIdToSessionId(header->parent_pid, &parent_session) ||
-        !ProcessIdToSessionId(GetCurrentProcessId(), &worker_session) || parent_session != worker_session) {
+        !ProcessIdToSessionId(GetCurrentProcessId(), &worker_session) || parent_session != worker_session ||
+        parent_session != expected_desktop.session_id || worker_session != expected_desktop.session_id) {
+        const int code = finish(DisplayRecoveryCoordinatorWorkerResult::Rejected, ERROR_ACCESS_DENIED, 6);
+        UnmapViewOfFile(mapping);
+        return code;
+    }
+    const auto desktop_context_ready = [&]() {
+        DisplayUninstallDesktopContext current;
+        return read_display_uninstall_context(current, nullptr) && current == expected_desktop &&
+            display_uninstall_desktop_ready(expected_desktop, nullptr);
+    };
+    if (!desktop_context_ready()) {
         const int code = finish(DisplayRecoveryCoordinatorWorkerResult::Rejected, ERROR_ACCESS_DENIED, 6);
         UnmapViewOfFile(mapping);
         return code;
@@ -956,6 +1018,11 @@ int run_display_recovery_coordinator_mode_worker(int argc, wchar_t** argv) {
     std::string error;
     const bool written = conditionally_write_persistent_display_mode_plane(semantics, header->plane,
         header->precondition, header->target, write_result, &change_status, &error);
+    if (!desktop_context_ready()) {
+        const int code = finish(DisplayRecoveryCoordinatorWorkerResult::Failed, ERROR_INVALID_STATE, 8);
+        UnmapViewOfFile(mapping);
+        return code;
+    }
     if (written && write_result == PersistentModePlaneWriteResult::Submitted) {
         const int code = finish(DisplayRecoveryCoordinatorWorkerResult::Submitted, ERROR_SUCCESS, 0);
         UnmapViewOfFile(mapping);
@@ -1045,8 +1112,8 @@ bool execute_display_recovery_coordinator_plan(
             }
             if (stage == 1) {
                 std::vector<uint8_t> first, second;
-                if (!observe_mode(reservation, plan, action, hooks.mode_backend, first, error) ||
-                    !observe_mode(reservation, plan, action, hooks.mode_backend, second, error) ||
+                if (!observe_mode(reservation, plan, action, hooks, hooks.mode_backend, first, error) ||
+                    !observe_mode(reservation, plan, action, hooks, hooks.mode_backend, second, error) ||
                     first != second)
                     return fail(error, "approved mode verification is not yet stable at its exact target");
                 if (!append_progress(reservation, store, journal,
@@ -1058,8 +1125,8 @@ bool execute_display_recovery_coordinator_plan(
                 return fail(error, "mode verification cannot resume without its durable observation receipt");
             const auto receipt = journal.records.back().payload;
             std::vector<uint8_t> first, second;
-            if (!observe_mode(reservation, plan, action, hooks.mode_backend, first, error) ||
-                !observe_mode(reservation, plan, action, hooks.mode_backend, second, error) ||
+            if (!observe_mode(reservation, plan, action, hooks, hooks.mode_backend, first, error) ||
+                !observe_mode(reservation, plan, action, hooks, hooks.mode_backend, second, error) ||
                 first != second || first != receipt)
                 return fail(error, "independent mode confirmation differs from its durable observation receipt");
             if (!append_progress(reservation, store, journal,
@@ -1078,7 +1145,7 @@ bool execute_display_recovery_coordinator_plan(
             std::array<uint8_t, 32> precondition{};
             if (stage == 0) {
                 DisplayDriverRecoveryPersistentModeObservation before;
-                if (!observe_mode_state(reservation, plan, action, plane,
+                if (!observe_mode_state(reservation, plan, action, plane, hooks,
                         hooks.mode_backend, before, error)) return false;
                 const auto before_bytes = encode_mode_value(before.observed.planes[plane]);
                 if (!sha256(before_bytes.data(), before_bytes.size(), precondition))
@@ -1093,7 +1160,7 @@ bool execute_display_recovery_coordinator_plan(
 
             if (journal.records.size() == action_index * 3 + 1) {
                 DisplayDriverRecoveryPersistentModeObservation current;
-                if (!observe_mode_state(reservation, plan, action, plane,
+                if (!observe_mode_state(reservation, plan, action, plane, hooks,
                         hooks.mode_backend, current, error)) return false;
                 const auto& current_value = current.observed.planes[plane];
                 const auto current_bytes = encode_mode_value(current_value);
@@ -1112,6 +1179,9 @@ bool execute_display_recovery_coordinator_plan(
 
                 DisplayRecoveryCoordinatorModeWorkerRequest request;
                 request.semantics = current.semantics;
+                DisplayUninstallTopology approved_layout;
+                if (!decode_display_uninstall_topology(plan.target_layout, approved_layout, error)) return false;
+                request.desktop_context = approved_layout.desktop;
                 request.plane = plane;
                 request.precondition = current_value;
                 request.target = target.value;
@@ -1127,7 +1197,7 @@ bool execute_display_recovery_coordinator_plan(
                 const bool launched = launch(request, worker_receipt, error);
 
                 DisplayDriverRecoveryPersistentModeObservation after;
-                if (!observe_mode_state(reservation, plan, action, plane,
+                if (!observe_mode_state(reservation, plan, action, plane, hooks,
                         hooks.mode_backend, after, error)) return false;
                 const auto& after_value = after.observed.planes[plane];
                 const auto after_bytes = encode_mode_value(after_value);
@@ -1170,8 +1240,8 @@ bool execute_display_recovery_coordinator_plan(
                 return fail(error, "pending mode write has no worker or observation-based recovery receipt");
             }
             std::vector<uint8_t> first, second;
-            if (!observe_mode(reservation, plan, action, hooks.mode_backend, first, error) ||
-                !observe_mode(reservation, plan, action, hooks.mode_backend, second, error) ||
+            if (!observe_mode(reservation, plan, action, hooks, hooks.mode_backend, first, error) ||
+                !observe_mode(reservation, plan, action, hooks, hooks.mode_backend, second, error) ||
                 first != expected || second != first)
                 return fail(error, "mode write is not independently observed at the exact approved plane");
             if (!append_progress(reservation, store, journal,
