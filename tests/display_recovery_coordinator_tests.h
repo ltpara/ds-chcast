@@ -235,6 +235,13 @@ void display_recovery_coordinator_journal_tests() {
         chast::append_display_recovery_coordinator_record(interrupted, Record::WorkerReceipt, 1, {0x22}, &error) &&
         !chast::append_display_recovery_coordinator_record(interrupted, Record::ActionIntent, 2, {0x11}, &error),
         "preserve incomplete action state and prevent later actions from bypassing it");
+    chast::DisplayRecoveryCoordinatorJournal adopted;
+    require(chast::create_display_recovery_coordinator_journal(plan_bytes, adopted, &error) &&
+        chast::append_display_recovery_coordinator_record(adopted, Record::ActionIntent, 1, {0x11}, &error) &&
+        chast::append_display_recovery_coordinator_record(adopted, Record::RecoveryReceipt, 1, {0x44}, &error) &&
+        chast::append_display_recovery_coordinator_record(adopted, Record::EffectConfirmed, 1, {0x55}, &error) &&
+        chast::validate_display_recovery_coordinator_journal(adopted, &error),
+        "accept an observation-based adoption receipt as a separate write-action transition");
     std::printf("unapproved recovery coordinator journal scenarios passed\n");
 }
 

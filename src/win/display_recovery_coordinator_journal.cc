@@ -28,6 +28,22 @@ DisplayRecoveryCoordinatorRecordKind receipt_kind(
     }
 }
 
+bool is_readonly_action(DisplayRecoveryCoordinatorActionKind action) {
+    return action == DisplayRecoveryCoordinatorActionKind::VerifyLayout ||
+        action == DisplayRecoveryCoordinatorActionKind::VerifyRuntimeMode ||
+        action == DisplayRecoveryCoordinatorActionKind::VerifySavedMode;
+}
+
+bool valid_stage_kind(DisplayRecoveryCoordinatorActionKind action, uint32_t stage,
+    DisplayRecoveryCoordinatorRecordKind kind) {
+    if (stage == 0) return kind == DisplayRecoveryCoordinatorRecordKind::ActionIntent;
+    if (stage == 1) {
+        return kind == receipt_kind(action) ||
+            (!is_readonly_action(action) && kind == DisplayRecoveryCoordinatorRecordKind::RecoveryReceipt);
+    }
+    return stage == 2 && kind == DisplayRecoveryCoordinatorRecordKind::EffectConfirmed;
+}
+
 bool sha256(const uint8_t* data, size_t size, std::array<uint8_t, kDigestBytes>& digest) {
     BCRYPT_ALG_HANDLE algorithm = nullptr;
     BCRYPT_HASH_HANDLE hash = nullptr;
@@ -197,10 +213,7 @@ bool validate_records(const DisplayRecoveryCoordinatorPlan& plan,
             record.action_target_sha256 != plan.actions[action_index].target_sha256 ||
             record.previous_record_sha256 != previous || record.payload.size() > kDisplayRecoveryCoordinatorMaxRecordPayloadBytes)
             return fail(error, "CCOJ1 record sequence, action binding, hash chain, or payload size is invalid");
-        const auto expected_kind = stage == 0 ? DisplayRecoveryCoordinatorRecordKind::ActionIntent :
-            stage == 1 ? receipt_kind(plan.actions[action_index].kind) :
-                DisplayRecoveryCoordinatorRecordKind::EffectConfirmed;
-        if (record.kind != expected_kind || record.payload.empty())
+        if (!valid_stage_kind(plan.actions[action_index].kind, stage, record.kind) || record.payload.empty())
             return fail(error, "CCOJ1 action must advance Intent, its action-kind-specific receipt, then effect confirmation");
         std::array<uint8_t, kDigestBytes> digest{};
         if (!record_hash(record, digest) || digest != record.record_sha256)
@@ -245,10 +258,8 @@ bool append_display_recovery_coordinator_record(DisplayRecoveryCoordinatorJourna
         return fail(error, "CCOJ1 selected action DAG is already complete");
     const size_t action_index = journal.records.size() / 3;
     const uint32_t stage = static_cast<uint32_t>(journal.records.size() % 3);
-    const auto expected_kind = stage == 0 ? DisplayRecoveryCoordinatorRecordKind::ActionIntent :
-        stage == 1 ? receipt_kind(plan.actions[action_index].kind) :
-            DisplayRecoveryCoordinatorRecordKind::EffectConfirmed;
-    if (kind != expected_kind || action_id != plan.actions[action_index].id || payload.empty())
+    if (!valid_stage_kind(plan.actions[action_index].kind, stage, kind) ||
+        action_id != plan.actions[action_index].id || payload.empty())
         return fail(error, "CCOJ1 append would skip or reorder an action state transition");
     DisplayRecoveryCoordinatorRecord record;
     record.sequence = journal.records.size() + 1;

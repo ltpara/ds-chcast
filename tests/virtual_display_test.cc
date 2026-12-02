@@ -1046,6 +1046,9 @@ void test_vdisplay_cli() {
     command = chast::parse_vdisplay_command({L"verify-recovery-plan"});
     check(command.error.empty() && command.action == chast::VdisplayAction::VerifyRecoveryPlan,
         "coordinator verification has a dedicated no-argument action");
+    command = chast::parse_vdisplay_command({L"execute-recovery-plan"});
+    check(command.error.empty() && command.action == chast::VdisplayAction::ExecuteRecoveryPlan,
+        "layout recovery execution has a dedicated no-argument action");
     command = chast::parse_vdisplay_command({L"create-recovery-plan", L"--operation", operation,
         L"--layout-target", L"baseline", L"--topology-disposition", L"restore",
         L"--mode-disposition", L"restore", L"--runtime-target", L"original",
@@ -1072,6 +1075,7 @@ void test_vdisplay_cli() {
         {L"approve-recovery-plan", L"--sha256", std::wstring(64, L'A')},
         {L"approve-recovery-plan", L"--sha256", std::wstring(63, L'a')},
         {L"verify-recovery-plan", L"--operation", operation},
+        {L"execute-recovery-plan", L"--operation", operation},
         {L"create-recovery-plan"},
         {L"create-recovery-plan", L"--operation", operation},
         {L"create-recovery-plan", L"--operation", operation, L"--layout-target", L"wanted"},

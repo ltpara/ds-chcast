@@ -4,12 +4,15 @@
 #include "win/display_installer.h"
 #include "win/display_driver_compensation_guard.h"
 #include "win/display_driver_compensation_execute.h"
+#include "win/display_recovery_coordinator_execute.h"
 
 int wmain(int argc, wchar_t** argv) {
     if (argc > 1 && (std::wstring(argv[1]) == L"--compensation-adapter-worker" || std::wstring(argv[1]) == L"--compensation-desktop-worker"))
         return chast::run_display_driver_compensation_worker(argc, argv);
     if (argc > 1 && std::wstring(argv[1]) == L"--compensation-custody")
         return chast::run_display_driver_compensation_guard(argc, argv);
+    if (argc > 1 && std::wstring(argv[1]) == L"--recovery-layout-worker")
+        return chast::run_display_recovery_coordinator_layout_worker(argc, argv);
     if (argc > 1 && (std::wstring(argv[1]) == L"--installer" || std::wstring(argv[1]) == L"--installer-growth" ||
                      std::wstring(argv[1]) == L"--installer-driver" || std::wstring(argv[1]) == L"--installer-driver-file"))
         return chast::run_display_installer_guard(argc, argv);

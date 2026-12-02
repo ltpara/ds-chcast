@@ -14,6 +14,9 @@ enum class DisplayRecoveryCoordinatorRecordKind : uint32_t {
     // Used only for Verify* actions; this is read-only observation evidence,
     // not proof of a separately supervised worker process.
     ObservationReceipt = 4,
+    // A crashed or interrupted write attempt may be adopted only after a fresh
+    // independent observation proves that the approved target is already live.
+    RecoveryReceipt = 5,
 };
 
 struct DisplayRecoveryCoordinatorRecord {
@@ -28,7 +31,9 @@ struct DisplayRecoveryCoordinatorRecord {
 
 // CCOJ1 is a canonical, prefix-appendable record-chain codec bound to the
 // exact canonical CCO1 plan bytes. Its hashes detect accidental corruption only.
-// WorkerReceipt records dispatched work; Verify* actions use ObservationReceipt.
+// WorkerReceipt records supervised work; Verify* actions use ObservationReceipt.
+// RecoveryReceipt records a read-only adoption after a prior write worker is
+// gone and the exact approved target is independently observed.
 // This codec neither authenticates approval claims nor persists data, grants
 // action capability, supervises workers, or verifies device effects.
 struct DisplayRecoveryCoordinatorJournal {

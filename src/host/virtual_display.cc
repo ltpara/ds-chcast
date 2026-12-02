@@ -21,6 +21,7 @@
 #include "win/display_recovery_coordinator.h"
 #include "win/display_recovery_coordinator_planner.h"
 #include "win/display_recovery_coordinator_verify.h"
+#include "win/display_recovery_coordinator_execute.h"
 #include "win/display_driver_recovery_reservation.h"
 #include <aclapi.h>
 #include <bcrypt.h>
@@ -2566,8 +2567,10 @@ VdisplayCommand parse_vdisplay_command(const std::vector<std::wstring>& args) {
         command.action = VdisplayAction::ApproveRecoveryPlan;
     } else if (action == L"verify-recovery-plan") {
         command.action = VdisplayAction::VerifyRecoveryPlan;
+    } else if (action == L"execute-recovery-plan") {
+        command.action = VdisplayAction::ExecuteRecoveryPlan;
     } else {
-        command.error = "unknown vdisplay action; use install, uninstall, set-count, status, recover, compensate, finalize-compensation, create-recovery-plan, review-recovery-plan, approve-recovery-plan or verify-recovery-plan";
+        command.error = "unknown vdisplay action; use install, uninstall, set-count, status, recover, compensate, finalize-compensation, create-recovery-plan, review-recovery-plan, approve-recovery-plan, verify-recovery-plan or execute-recovery-plan";
         return command;
     }
     bool count_seen = false;
@@ -2840,6 +2843,22 @@ int run_vdisplay_command(const std::vector<std::wstring>& args) {
         log("approved read-only recovery plan verified_actions=" + std::to_string(result.verified_actions) +
             "/" + std::to_string(result.total_actions) +
             "; all selected source journals remain pending; no device write was executed");
+        return kVdisplayExitOk;
+    }
+    if (command.action == VdisplayAction::ExecuteRecoveryPlan) {
+        if (!process_elevated()) {
+            log("administrator privileges are required to execute the approved coordinated recovery plan");
+            return kVdisplayExitUsage;
+        }
+        DisplayRecoveryCoordinatorExecutionResult result;
+        std::string error;
+        if (!execute_pending_display_recovery_coordinator_plan(result, &error)) {
+            log("coordinated recovery remains pending; only the approved layout restore/verification subset is executable: " + error);
+            return kVdisplayExitInstall;
+        }
+        log("approved coordinated recovery actions completed=" + std::to_string(result.completed_actions) +
+            "/" + std::to_string(result.total_actions) +
+            "; source journals and the coordinator pending gate remain active");
         return kVdisplayExitOk;
     }
     if (command.action == VdisplayAction::Compensate || command.action == VdisplayAction::FinalizeCompensation) {

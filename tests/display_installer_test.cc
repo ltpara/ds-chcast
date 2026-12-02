@@ -4802,6 +4802,7 @@ void effect_scenario(const std::wstring& requested, unsigned index) {
 #include "display_recovery_coordinator_tests.h"
 #include "display_recovery_coordinator_planner_tests.h"
 #include "display_recovery_coordinator_verify_tests.h"
+#include "display_recovery_coordinator_execute_tests.h"
 int wmain(int argc, wchar_t** argv) {
     try {
         if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-plan-tests") {
@@ -4812,6 +4813,9 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-verify-tests") {
             display_recovery_coordinator_verify_tests(); return 0;
+        }
+        if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-execute-tests") {
+            display_recovery_coordinator_execute_tests(); return 0;
         }
         if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-journal-tests") {
             display_recovery_coordinator_journal_tests(); return 0;

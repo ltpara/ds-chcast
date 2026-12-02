@@ -30,8 +30,12 @@ chast-host.exe --vdisplay create-recovery-plan --operation <32位小写ID> --lay
 
 2026-12-03 新增已批准计划的只读验证执行器：`chast-host.exe --vdisplay verify-recovery-plan` 重新发现固定 pending 计划、取得精确联合 reservation、重新打开计划并验证 CCOA1；仅接受全部由 `VerifyLayout`、`VerifyRuntimeMode`、`VerifySavedMode` 组成的 DAG。每个动作前复核 source binding，以两轮相同的布局/模式双样本观察分别追加 `ObservationReceipt` 与 `EffectConfirmed`，允许在 Intent 或 ObservationReceipt 后中断并从只读观察安全续接。出现任何写设备或 PnP 动作就先行拒绝；没有调用显示/模式写接口，源日志和 pending gate 仍保持活动。
 
-Windows Release `chast-host` 与 installer test 构建通过；新增 verifier 故障注入及 CLI 回归 **2/2 PASS**，受影响的完整关联 CTest **9/9 PASS，101.22 秒**。隔离测试覆盖 Intent 后续接、ObservationReceipt 持久后读取中断再续接、精确逐动作证据链、写动作计划零进度拒绝，以及 fake mode backend 写计数为零。此 `ObservationReceipt` 是只读观察证据，不是独立 worker 或写动作回执；获批计划的写动作执行者、真实 helper 能力交接、崩溃接班和设备效果确认仍未实现。
+Windows Release `chast-host` 与 installer test 构建通过；新增 verifier 故障注入及 CLI 回归 **2/2 PASS**，受影响的完整关联 CTest **9/9 PASS，101.22 秒**。隔离测试覆盖 Intent 后续接、ObservationReceipt 持久后读取中断再续接、精确逐动作证据链、写动作计划零进度拒绝，以及 fake mode backend 写计数为零。此 `ObservationReceipt` 是只读观察证据，不是独立 worker 或写动作回执；截至只读 verifier 阶段，获批写动作执行者、helper 能力交接、崩溃接班和设备效果确认尚未实现。
 
-下一步仍需实现获批写动作的独立执行者能力交接、helper 崩溃后的安全接班和每个设备动作的独立结果确认。当前 opaque worker receipt 不能单独证明动作或设备效果真实发生；计划 codec、journal 和 CCOA1 自身不执行设备操作。
+2026-12-03 后续新增获批布局恢复执行器及 CLI：`chast-host.exe --vdisplay execute-recovery-plan`。它只接受精确批准计划中的 `RestoreLayout`、`VerifyLayout`、`VerifyRuntimeMode` 和 `VerifySavedMode`。写动作意图先持久化执行前拓扑 SHA-256；每次接手时，只有当前拓扑仍匹配该前置状态才重试，精确目标状态可经独立双样本观察后记录为恢复接手回执，其他状态一律保留 pending。写动作经 `chast-display-guard.exe` 子进程提交；子进程在进程创建时加入关闭即终止的 Job，只继承单个共享内存请求句柄，并重新核验桌面、输出身份和前置拓扑。协调器随后持久化进程回执，并独立双样本确认精确目标后追加 `EffectConfirmed`。模式写入、适配器操作与 PnP 重建在任何进度记录前拒绝；源日志和 coordinator pending gate 不在本阶段清除。
+
+Windows Release `chast-host` 与 `chast-display-installer-test` 构建通过，关联 CTest **11/11 PASS，102.14 秒**。覆盖获批动作筛选、helper 失败后同前置状态安全重试、外部布局变化时拒绝重放、动作已生效但回执丢失后的只读接手、模式双平面验证写计数为零及 CLI 解析。该组执行测试使用 fake worker、合成布局和隔离状态；实际 helper 进程创建/Job 交接路径尚无端到端执行证据，所有测试均未写真实显示设备，因此真实硬件验收仍未完成。
+
+下一步先补实际 helper 进程创建、Job 监督、共享内存和超时/退出故障注入，并以不改变显示配置的方式验证回执交接；再实现获批模式写入、adapter LUID 变化映射、精确 PnP 输出重建、helper 崩溃后的安全接班及源事务最终归档。当前布局 worker 回执只证明受监督子进程返回，不单独证明设备效果；最终效果仍以协调器的独立观察为准。计划 codec、journal 和 CCOA1 自身不执行设备操作。
 
 适配器重启后的新 LUID 与旧身份映射、usbmmidd 对已删除 PnP 输出的精确重建能力、跨启动人工裁决、真实 Windows 显示/驱动/ACL/UAC/SCM/重启验收，以及 W1/W5 发布门禁仍待。H01 签名正向验收需要用户目前没有的真实发布证书和签名映像；该限制不阻碍隔离协调器开发。

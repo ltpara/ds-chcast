@@ -1,0 +1,360 @@
+#include "win/display_recovery_coordinator_execute.h"
+#include "win/display_recovery_coordinator_planner.h"
+#include <bcrypt.h>
+
+namespace {
+std::array<uint8_t, 32> recovery_executor_test_digest(const std::vector<uint8_t>& bytes) {
+    std::array<uint8_t, 32> digest{};
+    BCRYPT_ALG_HANDLE algorithm = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    DWORD object_bytes = 0, returned = 0;
+    std::vector<uint8_t> object;
+    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) >= 0 &&
+        BCryptGetProperty(algorithm, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&object_bytes),
+            sizeof(object_bytes), &returned, 0) >= 0 && returned == sizeof(object_bytes) && object_bytes) {
+        object.resize(object_bytes);
+        if (BCryptCreateHash(algorithm, &hash, object.data(), object_bytes, nullptr, 0, 0) >= 0 &&
+            BCryptHashData(hash, const_cast<PUCHAR>(bytes.data()), static_cast<ULONG>(bytes.size()), 0) >= 0)
+            BCryptFinishHash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0);
+    }
+    if (hash) BCryptDestroyHash(hash);
+    if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
+    return digest;
+}
+}
+
+void display_recovery_coordinator_execute_tests() {
+    using Disposition = chast::DisplayRecoveryCoordinatorDisposition;
+    using Kind = chast::DisplayRecoveryCoordinatorActionKind;
+
+    {
+        CompensationBindingFixture fixture(4409);
+        auto plan = coordinator_fixture_plan(fixture);
+        auto& source = fixture.prepared.source;
+        std::string error;
+        std::vector<uint8_t> plan_bytes;
+        require(chast::seal_display_recovery_coordinator_plan(plan, &error) &&
+            chast::encode_display_recovery_coordinator_plan(plan, plan_bytes, &error),
+            "prepare a valid approved plan containing unsupported mode writes");
+        chast::DisplayDriverRecoverySelection selection{
+            fixture.topology_reference.identity.transaction_id,
+            fixture.mode_reference.identity.transaction_id};
+        release_binding_fixture_handles(fixture);
+        auto reservation = chast::DisplayDriverRecoveryReservation::prepare(
+            source.operation, selection, &source.error);
+        require(reservation != nullptr, "reserve every dependency named by the mixed-action plan");
+        if (reservation) {
+            Handle store;
+            store.value = chast::create_display_recovery_coordinator_store(
+                *reservation, plan_bytes, &error);
+            require(store.value != INVALID_HANDLE_VALUE, "publish the unsupported-action plan in isolation");
+            if (store.value != INVALID_HANDLE_VALUE) {
+                chast::DisplayRecoveryCoordinatorReview review;
+                chast::DisplayRecoveryCoordinatorApproval approval;
+                require(chast::review_display_recovery_coordinator_plan(
+                        *reservation, store.value, review, &error) &&
+                    chast::approve_display_recovery_coordinator_plan(*reservation, store.value,
+                        review.canonical_plan_sha256_hex, approval, &error),
+                    "approve the exact unsupported-action plan before testing executor preflight");
+                unsigned topology_reads = 0;
+                chast::DisplayRecoveryCoordinatorExecutionHooks hooks;
+                hooks.current_topology = [&](std::vector<uint8_t>&, std::string*) {
+                    ++topology_reads;
+                    return false;
+                };
+                chast::DisplayRecoveryCoordinatorExecutionResult result;
+                chast::DisplayRecoveryCoordinatorJournal journal;
+                require(!chast::execute_display_recovery_coordinator_plan(
+                        *reservation, store.value, result, &error, hooks) &&
+                    topology_reads == 0 && result.completed_actions == 0 &&
+                    chast::load_display_recovery_coordinator_store(
+                        *reservation, store.value, journal, &error) && journal.records.empty(),
+                    "reject unsupported mode/PnP actions before observation, progress or device access");
+                CloseHandle(store.value);
+                store.value = INVALID_HANDLE_VALUE;
+                require(DeleteFileW(chast::display_driver_recovery_coordinator_pending_path().c_str()) != FALSE &&
+                    DeleteFileW(chast::display_driver_recovery_coordinator_approval_path().c_str()) != FALSE,
+                    "clean up only the isolated unsupported-action plan");
+            }
+        }
+    }
+
+    const auto run_layout_case = [&](unsigned fixture_id, bool lose_receipt_after_write) {
+        CompensationBindingFixture fixture(fixture_id);
+        bind_both_recovery_dependencies(fixture);
+        auto& source = fixture.prepared.source;
+        const auto target = source.baseline.topology;
+        release_binding_fixture_handles(fixture);
+        require(DeleteFileW(chast::display_persistent_mode_store_path().c_str()) != FALSE &&
+            DeleteFileW(fixture.mode_binding_path.c_str()) != FALSE,
+            "remove the unselected mode dependency so the topology-only plan has an exact reservation set");
+        chast::DisplayDriverRecoverySelection selection;
+        selection.topology_transaction_id = fixture.topology_reference.identity.transaction_id;
+        auto reservation = chast::DisplayDriverRecoveryReservation::prepare(
+            source.operation, selection, &source.error);
+        if (!reservation) std::printf("layout executor reservation failed: %s\n", source.error.c_str());
+        require(reservation != nullptr,
+            "reserve the exact topology transaction for isolated layout-action execution");
+        if (!reservation) return;
+
+        chast::DisplayUninstallTopology changed;
+        std::string error;
+        std::vector<uint8_t> before;
+        require(chast::decode_display_uninstall_topology(target, changed, &error) &&
+            !changed.layout.paths.empty(), "decode the recorded baseline for the write-action fixture");
+        auto& last_path = changed.layout.paths.back();
+        require(last_path.sourceInfo.modeInfoIdx < changed.layout.modes.size(),
+            "fixture topology has a complete source mode");
+        changed.layout.modes[last_path.sourceInfo.modeInfoIdx].sourceMode.position.x += 24;
+        require(chast::encode_display_uninstall_topology(changed, before, &error),
+            "construct a different but complete current topology without touching the desktop");
+        auto current = before;
+
+        chast::DisplayRecoveryCoordinatorPlanRequest request;
+        request.target_layout = target;
+        request.sources.push_back({chast::DisplayRecoveryKind::Topology,
+            fixture.topology_reference.identity.transaction_id,
+            Disposition::RestoreToSelectedTarget});
+        chast::DisplayRecoveryCoordinatorPlan plan;
+        chast::DisplayRecoveryCoordinatorExecutionHooks hooks;
+        hooks.current_topology = [&](std::vector<uint8_t>& bytes, std::string*) {
+            bytes = current;
+            return true;
+        };
+        hooks.desktop_ready = [](const auto&, std::string*) { return true; };
+        require(chast::build_display_recovery_coordinator_plan(*reservation, request,
+                plan, &error, {}, [&] {
+                    chast::DisplayDriverRecoveryObservationHooks observations;
+                    observations.current_topology = hooks.current_topology;
+                    observations.desktop_ready = hooks.desktop_ready;
+                    return observations;
+                }()) &&
+            plan.actions.size() == 2 && plan.actions.front().kind == Kind::RestoreLayout &&
+            plan.actions.back().kind == Kind::VerifyLayout,
+            "build a topology-only plan with one conditional write and a final exact-layout check");
+
+        std::vector<uint8_t> plan_bytes;
+        require(chast::encode_display_recovery_coordinator_plan(plan, plan_bytes, &error),
+            "encode the exact approved two-action layout plan");
+        Handle store;
+        store.value = chast::create_display_recovery_coordinator_store(*reservation, plan_bytes, &error);
+        require(store.value != INVALID_HANDLE_VALUE, "publish the isolated pending layout plan");
+        if (store.value == INVALID_HANDLE_VALUE) return;
+        chast::DisplayRecoveryCoordinatorReview review;
+        chast::DisplayRecoveryCoordinatorApproval approval;
+        require(chast::review_display_recovery_coordinator_plan(*reservation, store.value, review, &error) &&
+            chast::approve_display_recovery_coordinator_plan(*reservation, store.value,
+                review.canonical_plan_sha256_hex, approval, &error),
+            "approve only the exact plan bytes before the executor can append progress");
+
+        unsigned launches = 0;
+        hooks.launch_layout_worker = [&](const std::vector<uint8_t>& approved_target,
+            const std::array<uint8_t, 32>&, const std::array<uint8_t, 32>&, uint32_t action_id,
+            const std::array<uint8_t, 32>&,
+            chast::DisplayRecoveryCoordinatorWorkerReceipt& receipt, std::string* detail) {
+            ++launches;
+            require(action_id == 1 && approved_target == target,
+                "worker capability names the exact first action and approved target");
+            if (lose_receipt_after_write) {
+                current = target;
+                if (detail) *detail = "simulated coordinator loss after the device effect";
+                return false;
+            }
+            current = target;
+            receipt.process_id = 12345;
+            receipt.process_created = {123, 456};
+            receipt.exit_code = 0;
+            receipt.result = chast::DisplayRecoveryCoordinatorWorkerResult::Submitted;
+            receipt.precondition_sha256 = recovery_executor_test_digest(before);
+            return true;
+        };
+
+        chast::DisplayRecoveryCoordinatorExecutionResult result;
+        if (lose_receipt_after_write) {
+            require(chast::execute_display_recovery_coordinator_plan(*reservation, store.value,
+                    result, &error, hooks) && result.complete && result.completed_actions == 2,
+                "adopt an exact target observed after helper exit even when its process receipt was lost");
+        } else {
+            hooks.launch_layout_worker = [&](const std::vector<uint8_t>&,
+                const std::array<uint8_t, 32>&, const std::array<uint8_t, 32>&, uint32_t,
+                const std::array<uint8_t, 32>&,
+                chast::DisplayRecoveryCoordinatorWorkerReceipt&, std::string* detail) {
+                ++launches;
+                if (detail) *detail = "simulated helper never started";
+                return false;
+            };
+            require(!chast::execute_display_recovery_coordinator_plan(*reservation, store.value,
+                    result, &error, hooks),
+                "leave an intent retryable when helper preparation fails without changing the desktop");
+            chast::DisplayRecoveryCoordinatorJournal journal;
+            require(chast::load_display_recovery_coordinator_store(*reservation, store.value, journal, &error) &&
+                journal.records.size() == 1 && journal.records[0].kind ==
+                    chast::DisplayRecoveryCoordinatorRecordKind::ActionIntent,
+                "persist only the precondition-bound intent when the helper never starts");
+
+            // A third state is ambiguous and must never trigger a blind replay.
+            auto external = changed;
+            external.layout.modes[external.layout.paths.back().sourceInfo.modeInfoIdx].sourceMode.position.x += 24;
+            require(chast::encode_display_uninstall_topology(external, current, &error),
+                "create an unrelated intervening layout for the recovery refusal case");
+            const unsigned before_refusal = launches;
+            require(!chast::execute_display_recovery_coordinator_plan(*reservation, store.value,
+                    result, &error, hooks) && launches == before_refusal &&
+                chast::load_display_recovery_coordinator_store(*reservation, store.value, journal, &error) &&
+                journal.records.size() == 1,
+                "refuse to relaunch while the desktop matches neither the durable precondition nor target");
+
+            current = before;
+            hooks.launch_layout_worker = [&](const std::vector<uint8_t>& approved_target,
+                const std::array<uint8_t, 32>&, const std::array<uint8_t, 32>&, uint32_t action_id,
+                const std::array<uint8_t, 32>&,
+                chast::DisplayRecoveryCoordinatorWorkerReceipt& receipt, std::string*) {
+                ++launches;
+                require(action_id == 1 && approved_target == target,
+                    "resumed worker remains bound to the original action and target");
+                current = target;
+                receipt.process_id = 12346;
+                receipt.process_created = {124, 456};
+                receipt.exit_code = 0;
+                receipt.result = chast::DisplayRecoveryCoordinatorWorkerResult::Submitted;
+                receipt.precondition_sha256 = recovery_executor_test_digest(before);
+                return true;
+            };
+            require(chast::execute_display_recovery_coordinator_plan(*reservation, store.value,
+                    result, &error, hooks) && result.complete && result.completed_actions == 2,
+                "resume the same intent and complete only after independent target confirmation");
+            require(chast::load_display_recovery_coordinator_store(*reservation, store.value, journal, &error) &&
+                journal.records.size() == plan.actions.size() * 3 &&
+                journal.records[1].kind == chast::DisplayRecoveryCoordinatorRecordKind::WorkerReceipt &&
+                journal.records[2].kind == chast::DisplayRecoveryCoordinatorRecordKind::EffectConfirmed,
+                "persist worker process identity before separate effect confirmation");
+        }
+
+        if (lose_receipt_after_write) {
+            chast::DisplayRecoveryCoordinatorJournal journal;
+            require(chast::load_display_recovery_coordinator_store(*reservation, store.value, journal, &error) &&
+                journal.records[1].kind == chast::DisplayRecoveryCoordinatorRecordKind::RecoveryReceipt &&
+                journal.records[2].kind == chast::DisplayRecoveryCoordinatorRecordKind::EffectConfirmed,
+                "record crash adoption separately from a supervised worker receipt");
+        }
+        require(result.sources_remain_pending,
+            "coordinator execution never retires source journals or clears the pending gate");
+        CloseHandle(store.value);
+        store.value = INVALID_HANDLE_VALUE;
+        require(DeleteFileW(chast::display_driver_recovery_coordinator_pending_path().c_str()) != FALSE &&
+            DeleteFileW(chast::display_driver_recovery_coordinator_approval_path().c_str()) != FALSE,
+            "clean up only the isolated coordinator fixture files");
+    };
+
+    run_layout_case(4410, false);
+    run_layout_case(4411, true);
+
+    {
+        CompensationBindingFixture fixture(4412);
+        bind_both_recovery_dependencies(fixture);
+        auto& source = fixture.prepared.source;
+        const auto target = source.baseline.topology;
+        release_binding_fixture_handles(fixture);
+        chast::DisplayDriverRecoverySelection selection{
+            fixture.topology_reference.identity.transaction_id,
+            fixture.mode_reference.identity.transaction_id};
+        auto reservation = chast::DisplayDriverRecoveryReservation::prepare(
+            source.operation, selection, &source.error);
+        require(reservation != nullptr, "reserve topology and mode sources for the mixed read/write plan");
+        if (reservation) {
+            chast::DisplayUninstallTopology changed;
+            std::vector<uint8_t> before;
+            std::string error;
+            require(chast::decode_display_uninstall_topology(target, changed, &error) &&
+                !changed.layout.paths.empty(), "decode the mixed-plan topology fixture");
+            const auto mode_index = changed.layout.paths.back().sourceInfo.modeInfoIdx;
+            require(mode_index < changed.layout.modes.size(), "mixed-plan fixture retains a source mode");
+            changed.layout.modes[mode_index].sourceMode.position.x += 24;
+            require(chast::encode_display_uninstall_topology(changed, before, &error),
+                "construct the stable mixed-plan pre-action layout");
+            auto current = before;
+
+            auto backend_state = std::make_shared<ReservationModeBackendState>();
+            backend_state->runtime = reservation_mode_fixture_mode(1920, 1080, 0);
+            backend_state->saved = reservation_mode_fixture_mode(1600, 900, -1600);
+            auto backend = std::make_shared<ReservationModeBackend>(backend_state);
+            chast::DisplayRecoveryCoordinatorPlanRequest request;
+            request.target_layout = target;
+            request.sources.push_back({chast::DisplayRecoveryKind::Topology,
+                fixture.topology_reference.identity.transaction_id,
+                Disposition::RestoreToSelectedTarget});
+            request.sources.push_back({chast::DisplayRecoveryKind::PersistentMode,
+                fixture.mode_reference.identity.transaction_id,
+                Disposition::PreserveObservedValue});
+            request.mode_targets.push_back({fixture.mode_reference.identity.transaction_id, 0,
+                planner_mode_value(1920, 1080, 0)});
+            request.mode_targets.push_back({fixture.mode_reference.identity.transaction_id, 1,
+                planner_mode_value(1600, 900, -1600)});
+            chast::DisplayRecoveryCoordinatorExecutionHooks hooks;
+            hooks.current_topology = [&](std::vector<uint8_t>& bytes, std::string*) {
+                bytes = current;
+                return true;
+            };
+            hooks.desktop_ready = [](const auto&, std::string*) { return true; };
+            hooks.mode_backend = backend;
+            chast::DisplayDriverRecoveryObservationHooks observation_hooks;
+            observation_hooks.current_topology = hooks.current_topology;
+            observation_hooks.desktop_ready = hooks.desktop_ready;
+            chast::DisplayRecoveryCoordinatorPlan plan;
+            const bool built = chast::build_display_recovery_coordinator_plan(
+                *reservation, request, plan, &error, backend, observation_hooks);
+            if (!built) std::printf("mixed layout/mode plan failed: %s\n", error.c_str());
+            require(built && plan.actions.size() == 4 && plan.actions.front().kind == Kind::RestoreLayout &&
+                plan.actions[1].kind == Kind::VerifyRuntimeMode &&
+                plan.actions[2].kind == Kind::VerifySavedMode &&
+                plan.actions.back().kind == Kind::VerifyLayout,
+                "build a layout restore followed by independent runtime/saved mode and layout checks");
+            std::vector<uint8_t> plan_bytes;
+            require(chast::encode_display_recovery_coordinator_plan(plan, plan_bytes, &error),
+                "encode the exact mixed plan before approval");
+            Handle store;
+            store.value = chast::create_display_recovery_coordinator_store(*reservation, plan_bytes, &error);
+            require(store.value != INVALID_HANDLE_VALUE, "publish the isolated mixed plan");
+            if (store.value != INVALID_HANDLE_VALUE) {
+                chast::DisplayRecoveryCoordinatorReview review;
+                chast::DisplayRecoveryCoordinatorApproval approval;
+                require(chast::review_display_recovery_coordinator_plan(*reservation, store.value, review, &error) &&
+                    chast::approve_display_recovery_coordinator_plan(*reservation, store.value,
+                        review.canonical_plan_sha256_hex, approval, &error),
+                    "approve the exact mixed plan with preserved mode planes");
+                hooks.launch_layout_worker = [&](const std::vector<uint8_t>& approved_target,
+                    const std::array<uint8_t, 32>&, const std::array<uint8_t, 32>&, uint32_t action_id,
+                    const std::array<uint8_t, 32>& precondition,
+                    chast::DisplayRecoveryCoordinatorWorkerReceipt& receipt, std::string*) {
+                    require(action_id == 1 && approved_target == target,
+                        "mixed-plan worker receives only the approved layout target");
+                    current = target;
+                    receipt.process_id = 12347;
+                    receipt.process_created = {125, 456};
+                    receipt.exit_code = 0;
+                    receipt.result = chast::DisplayRecoveryCoordinatorWorkerResult::Submitted;
+                    receipt.precondition_sha256 = precondition;
+                    return true;
+                };
+                chast::DisplayRecoveryCoordinatorExecutionResult result;
+                chast::DisplayRecoveryCoordinatorJournal journal;
+                require(chast::execute_display_recovery_coordinator_plan(
+                        *reservation, store.value, result, &error, hooks) &&
+                    result.complete && result.completed_actions == 4 &&
+                    backend_state->changes == 0 &&
+                    chast::load_display_recovery_coordinator_store(
+                        *reservation, store.value, journal, &error) &&
+                    journal.records.size() == plan.actions.size() * 3 &&
+                    journal.records[4].kind == chast::DisplayRecoveryCoordinatorRecordKind::ObservationReceipt &&
+                    journal.records[7].kind == chast::DisplayRecoveryCoordinatorRecordKind::ObservationReceipt,
+                    "restore layout, independently verify both preserved mode planes, and leave mode writes at zero");
+                CloseHandle(store.value);
+                store.value = INVALID_HANDLE_VALUE;
+                require(DeleteFileW(chast::display_driver_recovery_coordinator_pending_path().c_str()) != FALSE &&
+                    DeleteFileW(chast::display_driver_recovery_coordinator_approval_path().c_str()) != FALSE,
+                    "clean up only the isolated mixed coordinator plan");
+            }
+        }
+    }
+    std::printf("approved layout recovery coordinator execution scenarios passed\n");
+}
