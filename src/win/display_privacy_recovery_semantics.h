@@ -28,10 +28,15 @@ struct DisplayPrivacyRecoverySemantics {
     int32_t outcome = 0;
     bool retained = false;
 };
+enum class DisplayPrivacyRecoveryPayloadClass { Invalid, LegacyCvd5, Cvd6 };
 
 // Pure decoder for a complete CVD6 RecoveryData payload. It does not read or
 // write a journal, query Windows, authenticate CRI1/CRR1/CDB1, or authorize
 // recovery. CVD5 and other legacy payloads deliberately remain insufficient.
 bool decode_display_privacy_recovery_semantics(const std::vector<uint8_t>& payload,
     DisplayPrivacyRecoverySemantics& semantics, std::string* error);
+// Identifies only exact known-size RecoveryData frames. CVD5 is classified as
+// legacy evidence without decoding it into a recovery target.
+DisplayPrivacyRecoveryPayloadClass classify_display_privacy_recovery_payload(
+    const std::vector<uint8_t>& payload);
 } // namespace chast

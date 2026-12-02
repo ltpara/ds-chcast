@@ -34,8 +34,9 @@ bool absent(const wchar_t* name, const char* conflict, std::string* error) {
     return fail(error, "cannot verify display change ownership");
 }
 enum class InstallerState { Idle, Busy, Unknown };
-InstallerState installer_state(bool lifecycle_owner = false, bool compensation_owner = false) {
-    if (!(compensation_owner ? display_driver_command_disk_idle() && display_driver_finalization_disk_idle() : lifecycle_owner ?
+InstallerState installer_state(bool lifecycle_owner = false, bool compensation_owner = false, bool coordinator_owner = false) {
+    if (!(coordinator_owner ? display_driver_command_disk_idle() && display_driver_finalization_record_disk_idle() :
+        compensation_owner ? display_driver_command_disk_idle() && display_driver_finalization_disk_idle() : lifecycle_owner ?
         display_driver_command_disk_idle() && display_driver_compensation_disk_idle() : display_driver_disk_idle()))
         return InstallerState::Busy;
     HANDLE pending = OpenEventW(SYNCHRONIZE, FALSE, display_driver_pending_name);
@@ -166,7 +167,7 @@ std::unique_ptr<DisplayChangeLease> DisplayChangeLease::topology_for_driver_reco
     // journals. Recheck all unrelated machine work while serialized with new
     // display owners; never treat a command/finalization marker as one of the
     // selected dependencies.
-    const auto installer = installer_state(false, true);
+    const auto installer = installer_state(false, false, true);
     if (installer != InstallerState::Idle) {
         fail(error, "installer descendants, driver commands or finalization prevent recovery coordination");
         return {};

@@ -1,8 +1,10 @@
 #include "win/display_driver_lifecycle_store.h"
 #include "win/display_driver_compensation_store.h"
+#include "win/display_driver_recovery_reservation.h"
 #include "chast/machine_state_security.h"
 #include "chast/virtual_display.h"
 #include "win/display_topology_store.h"
+#include "win/machine_state_file_store.h"
 #include <bcrypt.h>
 #include <cfgmgr32.h>
 #include <algorithm>
@@ -367,94 +369,7 @@ bool read_all(HANDLE file, Frame& last, uint64_t& count, std::string* error) {
     return true;
 }
 bool identity_matches(HANDLE file, const std::wstring& path, std::string* error) {
-    auto actual = path_of(file);
-    const DWORD required = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
-    if (actual.empty() || !required)
-        return fail(error, "cannot verify the uninstall lifecycle journal path identity");
-    std::vector<wchar_t> full(static_cast<size_t>(required) + 1);
-    const DWORD size = GetFullPathNameW(path.c_str(), static_cast<DWORD>(full.size()), full.data(), nullptr);
-    if (!size || size >= full.size())
-        return fail(error, "cannot verify the uninstall lifecycle journal path identity");
-    std::wstring expected(full.data(), size);
-    const auto strip_extended = [](std::wstring& value) {
-        if (value.starts_with(L"\\\\?\\UNC\\")) value = L"\\\\" + value.substr(8);
-        else if (value.starts_with(L"\\\\?\\")) value.erase(0, 4);
-    };
-    strip_extended(actual); strip_extended(expected);
-    if (CompareStringOrdinal(actual.c_str(), -1, expected.c_str(), -1, TRUE) != CSTR_EQUAL)
-        return fail(error, "uninstall lifecycle path changed while opening its journal");
-    return file_and_parent_trusted(file, error);
-}
-bool staged_path(const std::wstring& destination, std::wstring& staged, std::string* error) {
-    std::array<BYTE, 16> random{};
-    if (BCryptGenRandom(nullptr, random.data(), static_cast<ULONG>(random.size()),
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
-        return fail(error, "cannot generate a unique temporary journal name");
-    static constexpr wchar_t hex[] = L"0123456789abcdef";
-    staged = (std::filesystem::path(destination).parent_path() / L".chast-stage-").wstring();
-    for (const BYTE byte : random) {
-        staged.push_back(hex[byte >> 4]);
-        staged.push_back(hex[byte & 15]);
-    }
-    return true;
-}
-HANDLE create_staged_machine_state_file(const std::wstring& destination, std::wstring& staged,
-    std::string* error) {
-    const auto directory = std::filesystem::path(destination).parent_path().wstring();
-    if (!machine_state_directory_trusted(directory, error)) return INVALID_HANDLE_VALUE;
-    for (unsigned attempt = 0; attempt != 8; ++attempt) {
-        if (!staged_path(destination, staged, error)) return INVALID_HANDLE_VALUE;
-        HANDLE file = CreateFileW(staged.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE | READ_CONTROL |
-            WRITE_DAC | WRITE_OWNER, FILE_SHARE_READ, nullptr, CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
-        if (file == INVALID_HANDLE_VALUE) {
-            const DWORD code = GetLastError();
-            if (code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS) continue;
-            const std::string detail = "cannot create a unique staged journal in the protected state directory (Windows error " +
-                std::to_string(code) + ")";
-            fail(error, detail.c_str());
-            return INVALID_HANDLE_VALUE;
-        }
-        if (!identity_matches(file, staged, error) || !harden_machine_state_file_handle(file, staged, error)) {
-            CloseHandle(file);
-            DeleteFileW(staged.c_str());
-            return INVALID_HANDLE_VALUE;
-        }
-        return file;
-    }
-    fail(error, "cannot allocate a unique staged journal name");
-    return INVALID_HANDLE_VALUE;
-}
-void discard_staged_machine_state_file(HANDLE file, const std::wstring& staged) {
-    if (file && file != INVALID_HANDLE_VALUE) {
-        // The handle follows a successful rename. Only mark it for deletion
-        // while it still names the temporary stage; otherwise it may now be
-        // the sole authoritative recovery journal at its published path.
-        if (!identity_matches(file, staged, nullptr)) return;
-        FILE_DISPOSITION_INFO disposition{TRUE};
-        SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition));
-    } else if (!staged.empty()) {
-        DeleteFileW(staged.c_str());
-    }
-}
-bool publish_staged_machine_state_file(HANDLE file, const std::wstring& staged,
-    const std::wstring& destination, std::string* error) {
-    if (!identity_matches(file, staged, error) || !FlushFileBuffers(file))
-        return fail(error, "cannot verify and flush the staged journal before publication");
-    std::vector<BYTE> storage(sizeof(FILE_RENAME_INFO) + (destination.size() + 1) * sizeof(wchar_t));
-    auto* rename = reinterpret_cast<FILE_RENAME_INFO*>(storage.data());
-    rename->ReplaceIfExists = FALSE;
-    rename->RootDirectory = nullptr;
-    rename->FileNameLength = static_cast<DWORD>(destination.size() * sizeof(wchar_t));
-    std::copy(destination.c_str(), destination.c_str() + destination.size() + 1, rename->FileName);
-    if (!SetFileInformationByHandle(file, FileRenameInfo, rename, static_cast<DWORD>(storage.size())))
-        return fail(error, "cannot atomically publish the staged journal without replacing existing recovery state");
-    // From this point the handle names the authoritative destination. A failed
-    // post-rename identity check must never route callers through staged-file
-    // cleanup, which would mark the newly published recovery journal for delete.
-    if (!identity_matches(file, destination, error))
-        return fail(error, "the recovery journal was renamed into place but its published identity could not be verified; preserve it");
-    return true;
+    return machine_state_store_identity_matches(file, path, error);
 }
 bool make_ack(DisplayDriverLifecycleAcknowledgment& ack, std::string* error) {
     unsigned char raw[16]{};
@@ -1552,14 +1467,19 @@ HANDLE authorize_display_driver_compensation_store(HANDLE lifecycle, const std::
     }
     return file;
 }
-HANDLE open_display_driver_compensation_store(HANDLE lifecycle, const std::string& operation_id, std::string* error) {
+static HANDLE open_display_driver_compensation_store_impl(HANDLE lifecycle, const std::string& operation_id,
+    std::string* error, bool coordinator_owner) {
     using namespace compensation_detail;
     if (error) error->clear();
-    if (!administrator(error) || !hex_id(operation_id) || !display_driver_finalization_disk_idle(error)) return INVALID_HANDLE_VALUE;
+    const auto coordinator_gate_idle = [&] {
+        return coordinator_owner ? display_driver_finalization_record_disk_idle(error)
+            : display_driver_finalization_disk_idle(error);
+    };
+    if (!administrator(error) || !hex_id(operation_id) || !coordinator_gate_idle()) return INVALID_HANDLE_VALUE;
     const auto path = display_driver_compensation_pending_path();
     LifecycleTransactionGate gate;
     if (!gate.acquire(std::filesystem::path(path).parent_path().wstring(), error, true) ||
-        !display_driver_finalization_disk_idle(error) || !display_driver_command_disk_idle(error)) return INVALID_HANDLE_VALUE;
+        !coordinator_gate_idle() || !display_driver_command_disk_idle(error)) return INVALID_HANDLE_VALUE;
     DisplayUninstallDesktopContext before;
     if (!read_display_uninstall_context(before, error)) return INVALID_HANDLE_VALUE;
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE | READ_CONTROL, FILE_SHARE_READ,
@@ -1584,6 +1504,19 @@ HANDLE open_display_driver_compensation_store(HANDLE lifecycle, const std::strin
         CloseHandle(file); return INVALID_HANDLE_VALUE;
     }
     return file;
+}
+HANDLE open_display_driver_compensation_store(HANDLE lifecycle, const std::string& operation_id,
+    std::string* error) {
+    return open_display_driver_compensation_store_impl(lifecycle, operation_id, error, false);
+}
+HANDLE open_display_driver_compensation_store(const DisplayDriverRecoveryReservation& reservation,
+    HANDLE lifecycle, const std::string& operation_id, std::string* error) {
+    if (error) error->clear();
+    if (!reservation.owns_lifecycle(lifecycle, operation_id)) {
+        fail(error, "coordinator compensation access requires its exact retained lifecycle handle");
+        return INVALID_HANDLE_VALUE;
+    }
+    return open_display_driver_compensation_store_impl(lifecycle, operation_id, error, true);
 }
 bool load_display_driver_compensation_store(HANDLE file, HANDLE lifecycle,
     DisplayDriverCompensationState& out, std::string* error) {
@@ -1907,14 +1840,24 @@ std::wstring recovery_path(DisplayRecoveryKind kind) {
         kind == DisplayRecoveryKind::PersistentMode ? display_persistent_mode_store_path() : std::wstring();
 }
 bool source(HANDLE lifecycle, HANDLE compensation, const std::string& operation, const std::string& decision,
-    compensation_detail::CompensationFrame& frame, Frame& original_frame, DisplayDriverLifecycleState& original, std::string* error) {
+    compensation_detail::CompensationFrame& frame, Frame& original_frame, DisplayDriverLifecycleState& original,
+    std::string* error, bool coordinator_owner = false) {
     uint32_t confirmed = 0;
-    return (hex_id(operation) && hex_id(decision) && compensation_detail::administrator(error) &&
-        display_driver_command_disk_idle(error) && display_driver_finalization_disk_idle(error) &&
-        compensation_detail::read_compensation(compensation, lifecycle, frame, confirmed, original_frame, original, error) &&
-        frame.magic == compensation_detail::kCompensationMagic && original.operation_id == operation && frame.authorization.decision_id == decision &&
-        compensation_detail::original_actor(frame, error) && compensation_detail::current_context_matches(original, error)) ||
-        fail(error, "desktop dependency binding requires the exact original CDC3 decision and current owner context");
+    const auto finalization_idle = [&] {
+        return coordinator_owner ? display_driver_finalization_record_disk_idle(error)
+            : display_driver_finalization_disk_idle(error);
+    };
+    if (!hex_id(operation) || !hex_id(decision))
+        return fail(error, "desktop dependency binding requires canonical operation and decision IDs");
+    if (!compensation_detail::administrator(error) || !display_driver_command_disk_idle(error) || !finalization_idle())
+        return false;
+    if (!compensation_detail::read_compensation(compensation, lifecycle, frame, confirmed, original_frame, original, error))
+        return false;
+    if (frame.magic != compensation_detail::kCompensationMagic || original.operation_id != operation ||
+        frame.authorization.decision_id != decision)
+        return fail(error, "desktop dependency binding requires the exact original CDC3 decision");
+    return compensation_detail::original_actor(frame, error) &&
+        compensation_detail::current_context_matches(original, error);
 }
 bool decode(const Record& record, DisplayDriverRecoveryBinding& binding, std::string* error) {
     binding = {};
@@ -1948,19 +1891,24 @@ bool read(HANDLE file, const std::wstring& path, Record& record, std::string* er
 }
 bool verify(const Record& record, HANDLE lifecycle, HANDLE compensation, HANDLE recovery, DisplayRecoveryKind kind,
     const std::string& operation, const std::string& decision, const std::string& transaction, bool allow_progress,
-    DisplayDriverRecoveryBinding& binding, std::string* error) {
+    DisplayDriverRecoveryBinding& binding, std::string* error, bool coordinator_owner = false) {
     DisplayDriverRecoveryBinding candidate;
     auto frame_storage = std::make_unique<compensation_detail::CompensationFrame>();
     auto& frame = *frame_storage;
     auto original_frame_storage = std::make_unique<Frame>();
     auto& original_frame = *original_frame_storage;
     DisplayDriverLifecycleState original;
-    if (!decode(record, candidate, error) || candidate.operation_id != operation || candidate.authorization.decision_id != decision ||
-        candidate.recovery.identity.transaction_id != transaction || candidate.recovery.identity.kind != kind ||
-        !source(lifecycle, compensation, operation, decision, frame, original_frame, original, error) || frame.sequence < record.sequence ||
-        candidate.authorization.actor_sid != frame.authorization.actor_sid || candidate.authorization.acknowledged_at != frame.authorization.acknowledged_at ||
-        !compensation_detail::context_matches(original, candidate.recovery.identity.context, error))
-        return fail(error, "desktop binding no longer matches the original operation, decision and context");
+    if (!decode(record, candidate, error)) return false;
+    if (candidate.operation_id != operation || candidate.authorization.decision_id != decision ||
+        candidate.recovery.identity.transaction_id != transaction || candidate.recovery.identity.kind != kind)
+        return fail(error, "desktop binding identity differs from the requested operation, decision or transaction");
+    if (!source(lifecycle, compensation, operation, decision, frame, original_frame, original, error, coordinator_owner)) return false;
+    if (frame.sequence < record.sequence)
+        return fail(error, "desktop binding points beyond the current compensation decision");
+    if (candidate.authorization.actor_sid != frame.authorization.actor_sid ||
+        candidate.authorization.acknowledged_at != frame.authorization.acknowledged_at)
+        return fail(error, "desktop binding administrator decision differs from the current compensation record");
+    if (!compensation_detail::context_matches(original, candidate.recovery.identity.context, error)) return false;
     FileEvidence lifecycle_now, compensation_now;
     if (!compensation_finalization_detail::file_evidence(lifecycle, original_frame.checksum, lifecycle_now, error) ||
         !compensation_finalization_detail::file_evidence(compensation, frame.checksum, compensation_now, error) ||
@@ -1982,9 +1930,9 @@ bool verify(const Record& record, HANDLE lifecycle, HANDLE compensation, HANDLE 
 }
 } // namespace compensation_binding_detail
 
-bool validate_display_driver_recovery_binding(HANDLE lifecycle, HANDLE compensation, HANDLE recovery,
+static bool validate_display_driver_recovery_binding_impl(HANDLE lifecycle, HANDLE compensation, HANDLE recovery,
     DisplayRecoveryKind kind, const std::string& operation, const std::string& decision, const std::string& transaction,
-    bool allow_progress, DisplayDriverRecoveryBinding& binding, std::string* error) {
+    bool allow_progress, DisplayDriverRecoveryBinding& binding, std::string* error, bool coordinator_owner) {
     binding = {}; if (error) error->clear();
     using namespace compensation_binding_detail;
     const auto path = path_for(operation, transaction);
@@ -1995,7 +1943,25 @@ bool validate_display_driver_recovery_binding(HANDLE lifecycle, HANDLE compensat
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     Record record;
     return file.value != INVALID_HANDLE_VALUE && read(file.value, path, record, error) &&
-        verify(record, lifecycle, compensation, recovery, kind, operation, decision, transaction, allow_progress, binding, error);
+        verify(record, lifecycle, compensation, recovery, kind, operation, decision, transaction, allow_progress,
+            binding, error, coordinator_owner);
+}
+bool validate_display_driver_recovery_binding(HANDLE lifecycle, HANDLE compensation, HANDLE recovery,
+    DisplayRecoveryKind kind, const std::string& operation, const std::string& decision, const std::string& transaction,
+    bool allow_progress, DisplayDriverRecoveryBinding& binding, std::string* error) {
+    return validate_display_driver_recovery_binding_impl(lifecycle, compensation, recovery, kind, operation,
+        decision, transaction, allow_progress, binding, error, false);
+}
+bool validate_display_driver_recovery_binding(const DisplayDriverRecoveryReservation& reservation,
+    HANDLE lifecycle, HANDLE compensation, HANDLE recovery, DisplayRecoveryKind kind,
+    const std::string& operation, const std::string& decision, const std::string& transaction,
+    bool allow_progress, DisplayDriverRecoveryBinding& binding, std::string* error) {
+    binding = {};
+    if (error) error->clear();
+    if (!reservation.owns_dependency(lifecycle, compensation, recovery, kind, operation, transaction))
+        return fail(error, "coordinator validation requires the exact source and dependency handles retained by its reservation");
+    return validate_display_driver_recovery_binding_impl(lifecycle, compensation, recovery, kind, operation,
+        decision, transaction, allow_progress, binding, error, true);
 }
 bool bind_display_driver_recovery_reference(HANDLE lifecycle, HANDLE compensation, HANDLE recovery,
     DisplayRecoveryKind kind, const std::string& operation, const std::string& decision,

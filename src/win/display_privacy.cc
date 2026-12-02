@@ -1071,6 +1071,16 @@ bool decode_display_privacy_recovery_semantics(const std::vector<uint8_t>& paylo
     return true;
 }
 
+DisplayPrivacyRecoveryPayloadClass classify_display_privacy_recovery_payload(
+    const std::vector<uint8_t>& payload) {
+    if (payload.size() != sizeof(RecoveryData)) return DisplayPrivacyRecoveryPayloadClass::Invalid;
+    uint32_t magic = 0;
+    std::memcpy(&magic, payload.data(), sizeof(magic));
+    if (magic == 0x43564435) return DisplayPrivacyRecoveryPayloadClass::LegacyCvd5;
+    if (magic == 0x43564436) return DisplayPrivacyRecoveryPayloadClass::Cvd6;
+    return DisplayPrivacyRecoveryPayloadClass::Invalid;
+}
+
 std::unique_ptr<DisplayPrivacyBackend> make_display_privacy_backend(
     const std::string& resolution, const std::wstring& package_dir) {
     return std::make_unique<WindowsDisplayPrivacy>(resolution, package_dir);

@@ -415,6 +415,30 @@ Release `display_compensation_run` 首轮 **1/1 PASS（8.70 秒）**，随后重
 
 下一步仍按语义先行：为联合 CPM1 只读观察定义已选择 CVD6 时的交叉映射结果（包括未选择、旧格式/缺失、输出未出现、身份冲突与映射无效等明确状态）；随后确定 saved registry mode 的目标以及每个活动事务的 disposition。上述输入和冲突政策稳定后再实现 CCO1 的持久决定/进度及 helper 接续。精确输出重建能力和可回滚专用 Windows 实验条件未具备前，保持 pending，不做真实驱动恢复。
 
+### 2026-12-02 CPM1/CVD6 联合只读观察
+
+`DisplayDriverRecoveryReservation::observe_selected_persistent_mode` 在同时选择 topology 和 CPM1 时，现在读取由各自 CDB1 精确绑定的最新 CVD6 Recovery 与 CPM1 持久模式记录。先完成 CPM1→CUT2 唯一映射，再要求 CVD6 original/expected/pending（若有）的每个输出都唯一映射到 CUT2；成功时原子返回两份依赖绑定、完整拓扑身份映射和 CPM1 runtime 对 CUT2/CVD6 候选状态的兼容矩阵。CVD6 输出未包含该 CPM1 输出时保留明确的无交集分类；旧 CVD5 仅标记为 Legacy，不推断交叉关系；未知格式、CVD6 身份冲突、无效/不完整映射均拒绝整份观察，不暴露局部结果。
+
+观察前后分别复核 CPM1/CVD6 的完整 journal record chain 与 CDB1 binding。该路径继续只读：不查询最终意图、不将 expected/pending 解释为用户目标、不选择 transaction disposition、不写 runtime/saved mode 或日志，也不授权恢复。Release `chast-display-installer-test`、`chast-display-topology-recovery-test` 构建通过；`host_display_topology_recovery`、`display_compensation_run`、`display_topology_recovery` **3/3 PASS（101.58 秒）**。验证使用合成拓扑、隔离日志与 fake mode backend，未操作真实显示、驱动、注册表或 SCM。
+
+后续仍需先明确 saved registry mode 的最终处置、完整目标状态与每个活动事务的 disposition；之后才可固定 CCO1 持久授权/进度格式、动作 DAG 和 helper 接班协议。稳定虚拟输出身份/精确重建、跨启动人工裁决、LUID 变化时的身份验证及专用 Windows 实机验收仍未完成。在这些前提满足前，不开放活动联合恢复。
+
+### 2026-12-02 CCO1 目标与 disposition 实施规则
+
+按“继续执行建议”的授权，恢复协调器采用**完整目标显式选择**作为实现规则，不采用日志顺序或固定优先级猜测最终状态。每个 CCO1 决定必须同时绑定：一份完整 CCD 布局目标、每个唯一显示输出的 runtime mode 目标、每个 CPM1 输出的 saved per-user registry mode 目标，以及 reservation 中每一份活动 CVD6/CPM1 源 journal 的 disposition。目标可以来自受验证的原始快照，也可以来自管理员在观察结果后明确选择的当前状态；目标编码与规范化哈希必须覆盖所有字段。目标选择界面/命令应展示完整差异，默认不替管理员选目标。
+
+`CVD6 expected/pending` 与 `CPM1 wanted` 仅用于说明事务阶段及验证效果，不能隐式成为目标；saved registry plane 必须独立列项，不能从 CCD 布局推导。每笔活动事务均须显式纳入决定，并归类为恢复到已选目标或保留该平面已观察到的精确值；后者也必须写入目标哈希。观察值与已记录的 original/wanted 都不相符、目标与其它已选平面不兼容、输出映射不唯一、源日志未被 disposition，或恢复所需输出不能精确重建时，整份计划为 Conflict/InsufficientEvidence：不生成可执行 DAG、不启动动作、保留所有 pending。部分成功只能按同一决定续接，不能改目标或重放未知动作。
+
+这规定的是 CCO1 的显式授权边界，不选定某个机器的具体显示状态，也不宣称计划/CLI 已实现。它将 saved plane 与多事务 disposition 从“待定产品默认值”转为每次管理员批准时必须填写并审阅的字段；之后可以实现通用的持久计划格式，而不预设哪份历史日志天然优先。当前 CMake build cache 与进程环境均未配置 `CHAST_PORTABLE_HELPER_PUBLISHER_CERT_SHA256`；H01 的真实签名正向链仍需项目实际发布证书和签名映像，不能用测试证书或虚构 thumbprint 替代。
+
+### 2026-12-02 CCO1 未批准计划编解码器
+
+新增 `display_recovery_coordinator` 计划模型与 CCO1 v1 规范编码/解码，并纳入 `chast.host`。载荷要求完整且 boot-bound 的 CCD 目标；每个 CDB1-bound CPM1 source 必须分别列出 runtime 与 saved registry mode；每份 topology/mode source 必须有 disposition；每个动作均绑定同一目标哈希，并校验动作 ID、DAG 边、mode 恢复/验证配对及 whole-layout preserve/restore 约束。当前版本没有证明跨输出副作用独立的证据格式，因此 DAG 必须串行排序。拓扑 source 选择 `PreserveObservedValue` 时只接受来源绑定的布局验证，不要求或允许因此写入 layout。编解码输入/输出均有总长、字符串、source、mode target、action 和边数限制；source 中声明的 recovery kind 必须与解码 CRR1 一致。
+
+此切片仅是**未批准计划的结构编解码器**。`claimed_administrator_sid` 与 `claimed_approved_at_utc` 只是调用方声明；目标 SHA-256 绑定布局和 mode 目标，载荷尾部 SHA-256 只防意外损坏。任何人都能改写计划并重新计算这些哈希/校验和，所以成功 seal、validate、encode 或 decode 均不代表管理员身份、批准、持久决定或设备执行授权。今后只有独立的受保护管理员决定存储在验证真实 actor/ACL 后，绑定**完整规范化 CCO1 字节**且确认显式批准，才可授权后续动作；当前没有该存储、CLI/UI 或批准 API，也没有动作执行接口。
+
+Release `chast-display-installer-test` 构建通过；新增 `display_recovery_coordinator_plan` 与现有联合预约/补偿 `display_compensation_run` **2/2 PASS（12.95 秒）**。隔离回归覆盖双 mode plane、保存 plane 缺失、source disposition、动作依赖、目标变更、可被伪造的 SID/时间声明、错误校验和与截断载荷。测试只证明结构和完整性处理，不证明授权。未触碰真实显示、驱动、注册表、SCM 或 ProgramData。后续仍须实现 exact-byte-bound 受保护决定/进度日志及崩溃安全事务、helper 精确能力交接与父进程死亡后的安全续接、receipt/独立效果确认；未知执行不能重放。虚拟输出精确重建、LUID 变化映射、跨启动人工裁决和实机验收仍为前置门槛。`build/root` 的 publisher thumbprint cache 项与当前进程环境变量均为空，H01 签名正向验收仍等待真实发布证书和签名构建。
+
 ### 2026-11-30 CCO1 最终状态与依赖语义草案
 
 进入 CCO1 写入格式前，需把“目标状态”表达为用户/管理员明确选择，而不是由日志时间、默认顺序或“最接近当前状态”推断。当前最少有三种不可互换的恢复依据：
@@ -532,3 +556,21 @@ CDC3 记录补偿决定、每个动作的意图、进程树结束、独立效果
 2. **跨启动人工裁决：**BootId/login 不同的活动 CVD6/CPM1 事务仍不能恢复或归档，也没有覆盖这些日志的管理员 abandon 命令；pending 继续阻止新的显示事务。应另行设计按精确事务 ID 选择、逐日志保存不可变证据与审计决定、可中断续接且不隐式写显示设置的裁决流程。生命周期卸载的 `--acknowledge-abandoned-uninstall` 不构成此授权。
 
 补偿 Intent 刷盘后、worker 开始前若协调者被终止，磁盘记录无法证明设备调用未发生；这是有意保留的 fail-closed 边界。worker 对设备 API 的无限等待也仍可能长期持有独立监督资源；在没有可证明安全的中止/接管协议前，不将超时等同于动作未发生。
+
+### 2026-12-02 CCOJ1 append-only 进度记录 codec
+
+新增 `display_recovery_coordinator_journal` 纯 codec，使用 CCJ1 有界编码并嵌入完整 canonical CCO1 字节；计划摘要绑定这些精确字节。每条记录带严格递增序号、动作 ID、计划中的目标哈希、非空 opaque payload、前一条记录哈希和自身哈希。整份编码再带意外损坏校验和。动作必须遵循 CCO1 的串行顺序，每一项依序追加 `ActionIntent → WorkerReceipt → EffectConfirmed`；拒绝乱序、重复/跳过、错误动作/目标、错误前链、过大记录、损坏及截断。有效的 Intent 或 Receipt 尾部可表示中断进度，但在该动作完成前不能开始后续动作。
+
+该切片只实现内存结构、状态机校验和字节编解码，**没有实现磁盘持久化**。哈希不提供来源认证；任何调用方都能构造 payload，因此 codec 无法证明 worker 确实运行、进程树已退出或设备效果已独立观察。它也不验证真实审批者，不把 CCO1 中声明的 SID/时间升级成批准，不授予设备操作能力，不解决未知动作续接。`display_recovery_coordinator_plan`、`display_recovery_coordinator_journal` 与既有 `display_compensation_run` Release CTest **3/3 PASS（11.98 秒）**，构建目标为 `chast-display-installer-test`。只使用隔离日志和合成布局，未写 ProgramData、未操作真实桌面/驱动/注册表/SCM。
+
+下一步为独立的受保护存储层：固定 ProgramData machine-state 路径、真实 elevated-admin actor 核验、精确 CCO1 字节的不可覆盖决定绑定、原子首帧发布、串行 append+flush、损坏尾帧永久保留并拒绝续写，以及跨进程竞争/owner death 测试。之后才实现用户审阅与批准入口、helper 精确 lease/句柄交接和死亡接管。存储/批准/接管未完成之前，CCOJ1 记录不作为执行证据，也不开放活动多事务恢复。真实发布证书仍缺失；H01 签名正向验收继续独立等待证书与签名映像。
+
+### 2026-12-02 CCOJ1 受保护磁盘存储与联合接管
+
+CCOJ1 已接入固定 ProgramData coordinator pending 路径，并复用通用受保护机器状态文件工具：首帧在受保护目录的随机暂存文件中写入、刷盘并以不覆盖方式发布；追加记录只允许严格延伸现有有效字节，追加后刷盘并读回重验。文件读取、写入和 append 均校验固定路径及文件身份；超界、损坏或截断尾部拒绝加载与续写，并保留 pending 证据。计划必须完整匹配当前 reservation 持有的 operation、原 CDC3 decision 及精确 CDB1 依赖集合，store 只接受 canonical CCO1 字节。
+
+协调器 pending 会继续阻止普通显示变更、补偿和最终归档。进程退出后，新的联合 reservation 可以通过持有精确源文件与依赖句柄，对自身 CDB1 进行只读复核并重新打开同一 store；CDB1 复核和 CDC3 重开例外都要求 reservation 实际持有对应句柄，普通 API 没有布尔旁路。若 store 损坏，reservation 虽可为诊断/读取阶段取得精确锁，但 store 解码仍失败，不能续写或执行。
+
+Release `chast-display-installer-test` 构建通过；`display_installer`、`display_compensation_run`、`display_recovery_coordinator_plan`、`display_recovery_coordinator_journal`、`display_recovery_coordinator_store` **5/5 PASS（98.57 秒）**。隔离测试覆盖首帧创建、普通 admission 被 pending 阻断、竞争 writer 拒绝、同一 reservation 释放后重取、有效前缀恢复、截断追加保留及后续重开/追加拒绝。未操作真实显示、驱动、注册表、SCM 或真实 ProgramData。
+
+此存储层只持久化计划和状态字节：opaque progress payload 不能证明真实 worker receipt、进程树结束或设备效果；计划中的 SID/时间也没有与实际批准者认证绑定。尚无只读审阅/显式审批入口、exact-byte-bound 管理员决定记录、helper lease/句柄接班、死亡接管协议、真实设备执行器或共同终结。下一阶段先实现真实提升管理员身份绑定精确 canonical CCO1 字节的决定记录和审阅/批准入口；之后再评估 worker 能力交接与安全接管。H01 发布证书缺失是独立验收阻塞项，不使用测试证书或虚构 thumbprint。

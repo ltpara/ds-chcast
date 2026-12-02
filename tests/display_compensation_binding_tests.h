@@ -46,6 +46,66 @@ struct ReservationModeBackendState {
     bool fail_saved_query = false;
     LONG changes = 0;
 };
+enum class ReservationTopologyFixtureKind { Cvd6, Cvd6NoModeOutput, Cvd6BadIdentity, Cvd6Pending, Cvd5 };
+struct ReservationTopologyFixturePacked {
+    UINT paths = 0, modes = 0;
+    DISPLAYCONFIG_PATH_INFO path[64]{};
+    DISPLAYCONFIG_MODE_INFO mode[256]{};
+    wchar_t monitor[64][128]{};
+};
+struct ReservationTopologyFixtureVersion {
+    ReservationTopologyFixturePacked expected{}, pending{};
+    UINT has_pending = 0;
+    LONG output_delta = 0;
+    UINT changed = 0, allow_changes = 0;
+};
+struct ReservationTopologyFixtureRecovery {
+    uint32_t magic = 0x43564436;
+    UINT attachment = 0;
+    ReservationTopologyFixturePacked original{};
+    ReservationTopologyFixtureVersion versions[2]{};
+    volatile LONG selected = 0, outcome = 0, retained = 0;
+};
+std::vector<uint8_t> reservation_topology_fixture_payload(
+    const std::vector<uint8_t>& baseline_bytes, ReservationTopologyFixtureKind kind) {
+    chast::DisplayUninstallTopology baseline;
+    require(chast::decode_display_uninstall_topology(baseline_bytes, baseline, nullptr),
+        "decode the fixture CUT2 before constructing its paired CVD journal");
+    ReservationTopologyFixtureRecovery recovery;
+    if (kind == ReservationTopologyFixtureKind::Cvd5) recovery.magic = 0x43564435;
+    const auto pack = [&](ReservationTopologyFixturePacked& packed, const std::vector<size_t>& outputs) {
+        packed.paths = static_cast<UINT>(outputs.size());
+        packed.modes = static_cast<UINT>(baseline.layout.modes.size());
+        std::copy(baseline.layout.modes.begin(), baseline.layout.modes.end(), packed.mode);
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            const size_t source = outputs[i];
+            packed.path[i] = baseline.layout.paths[source];
+            const auto& monitor_interface = baseline.interfaces[source];
+            require(!monitor_interface.empty() && monitor_interface.size() < std::size(packed.monitor[i]),
+                "fixture monitor interface fits the CVD6 wire field");
+            std::copy(monitor_interface.begin(), monitor_interface.end(), packed.monitor[i]);
+        }
+    };
+    std::vector<size_t> outputs(baseline.layout.paths.size());
+    for (size_t i = 0; i < outputs.size(); ++i) outputs[i] = i;
+    if (kind == ReservationTopologyFixtureKind::Cvd6NoModeOutput) outputs = {0};
+    pack(recovery.original, outputs);
+    pack(recovery.versions[0].expected, outputs);
+    if (kind == ReservationTopologyFixtureKind::Cvd6BadIdentity) {
+        auto& path = recovery.versions[0].expected.path[0];
+        ++path.targetInfo.id;
+        if (path.targetInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID)
+            recovery.versions[0].expected.mode[path.targetInfo.modeInfoIdx].id = path.targetInfo.id;
+    }
+    if (kind == ReservationTopologyFixtureKind::Cvd6Pending) {
+        recovery.versions[0].has_pending = 1;
+        recovery.versions[0].pending = recovery.versions[0].expected;
+        recovery.versions[0].output_delta = -1;
+    }
+    std::vector<uint8_t> bytes(sizeof(recovery));
+    std::memcpy(bytes.data(), &recovery, sizeof(recovery));
+    return bytes;
+}
 class ReservationModeBackend final : public chast::PersistentDisplayModeBackend {
 public:
     explicit ReservationModeBackend(std::shared_ptr<ReservationModeBackendState> backend_state) : state_(backend_state) {}
@@ -75,16 +135,18 @@ struct CompensationBindingFixture {
     Handle topology, persistent_mode;
     chast::DisplayRecoveryReference topology_reference, mode_reference;
     std::wstring topology_binding_path, mode_binding_path;
-    explicit CompensationBindingFixture(unsigned index) : prepared(index, "layout") {
+    explicit CompensationBindingFixture(unsigned index,
+        ReservationTopologyFixtureKind topology_kind = ReservationTopologyFixtureKind::Cvd6)
+        : prepared(index, "layout") {
         auto& source = prepared.source;
         require(source.authorize(source.operation), "create the original administrator decision for CDB1");
         const auto topology_path = chast::display_topology_store_path();
         topology.value = chast::create_identified_display_recovery_store(topology_path,
             chast::DisplayRecoveryKind::Topology, &source.error);
-        const uint32_t topology_payload = 0x544f5031;
+        const auto topology_payload = reservation_topology_fixture_payload(source.baseline.topology, topology_kind);
         require(topology.value != INVALID_HANDLE_VALUE &&
             chast::append_display_topology_record(topology.value, chast::DisplayTopologyRecordKind::Recovery,
-                &topology_payload, sizeof(topology_payload), &source.error) &&
+                topology_payload.data(), topology_payload.size(), &source.error) &&
             chast::capture_display_recovery_reference(topology.value, topology_path,
                 chast::DisplayRecoveryKind::Topology, topology_reference, &source.error),
             "create and capture an identified topology dependency in the fixture user directory");
@@ -294,6 +356,80 @@ void release_binding_fixture_handles(CompensationBindingFixture& fixture) {
     }
 }
 
+void recovery_reservation_cross_mapping_tests() {
+    unsigned count = 0;
+    for (const auto scenario : {ReservationTopologyFixtureKind::Cvd6,
+             ReservationTopologyFixtureKind::Cvd6NoModeOutput,
+             ReservationTopologyFixtureKind::Cvd6Pending,
+             ReservationTopologyFixtureKind::Cvd5,
+             ReservationTopologyFixtureKind::Cvd6BadIdentity}) {
+        CompensationBindingFixture fixture(4250 + ++count, scenario);
+        auto& source = fixture.prepared.source;
+        bind_both_recovery_dependencies(fixture);
+        const std::vector<BYTE> topology_before = journal_bytes(fixture.topology.value);
+        const std::vector<BYTE> mode_before = journal_bytes(fixture.persistent_mode.value);
+        release_binding_fixture_handles(fixture);
+
+        const chast::DisplayDriverRecoverySelection selection{
+            fixture.topology_reference.identity.transaction_id,
+            fixture.mode_reference.identity.transaction_id};
+        auto reservation = chast::DisplayDriverRecoveryReservation::prepare(source.operation, selection, &source.error);
+        require(reservation && reservation->dependencies().size() == 2,
+            "reserve the exact selected CVD and CPM journals before cross-mapping");
+        auto mode_state = std::make_shared<ReservationModeBackendState>();
+        auto backend = std::make_shared<ReservationModeBackend>(mode_state);
+        chast::DisplayDriverRecoveryPersistentModeObservation observation;
+        observation.semantics.device = L"stale-result";
+        const bool mapped = reservation->observe_selected_persistent_mode(observation, &source.error, backend);
+        if (scenario == ReservationTopologyFixtureKind::Cvd6BadIdentity) {
+            require(!mapped && observation.semantics.device.empty() && observation.topology_binding.operation_id.empty() &&
+                observation.runtime_candidates.candidates.empty() && mode_state->changes == 0,
+                "a CVD6 identity conflict rejects the whole joint observation without publishing partial mappings");
+        } else if (scenario == ReservationTopologyFixtureKind::Cvd5) {
+            require(mapped && observation.selected_topology == chast::DisplayDriverRecoverySelectedTopologyClass::LegacyCvd5 &&
+                observation.topology_binding.recovery == fixture.topology_reference &&
+                observation.output_mapping.classification == chast::DisplayRecoveryOutputMappingClass::UniqueBaselineMatch &&
+                observation.runtime_candidates.candidates.empty() &&
+                observation.topology_mapping.classification == chast::DisplayRecoveryTopologyMappingClass::EvidenceMissing &&
+                mode_state->changes == 0,
+                "legacy CVD5 remains explicitly unmapped while the independent CUT2/CPM1 observation stays read-only");
+        } else if (scenario == ReservationTopologyFixtureKind::Cvd6NoModeOutput) {
+            require(mapped && observation.selected_topology == chast::DisplayDriverRecoverySelectedTopologyClass::Cvd6 &&
+                observation.runtime_candidates.mapping_complete &&
+                observation.runtime_candidates.output_mapping.classification ==
+                    chast::DisplayRecoveryOutputMappingClass::NotPresentInTopologyTransaction &&
+                observation.runtime_candidates.candidates.size() == 3 &&
+                std::all_of(observation.runtime_candidates.candidates.begin() + 1,
+                    observation.runtime_candidates.candidates.end(), [](const auto& candidate) { return !candidate.output_present; }) &&
+                mode_state->changes == 0,
+                "a complete CVD6 map can explicitly report no overlap without guessing by output count or order");
+        } else {
+            const bool pending = scenario == ReservationTopologyFixtureKind::Cvd6Pending;
+            const auto pending_candidate = std::find_if(observation.runtime_candidates.candidates.begin(),
+                observation.runtime_candidates.candidates.end(), [](const auto& candidate) {
+                    return candidate.kind == chast::DisplayRecoveryModeCandidateKind::TopologyPending;
+                });
+            require(mapped && observation.selected_topology == chast::DisplayDriverRecoverySelectedTopologyClass::Cvd6 &&
+                observation.topology_binding.recovery == fixture.topology_reference &&
+                observation.topology_mapping.classification == chast::DisplayRecoveryTopologyMappingClass::Complete &&
+                observation.topology_mapping.has_pending == pending &&
+                observation.runtime_candidates.mapping_complete &&
+                observation.runtime_candidates.output_mapping.classification == chast::DisplayRecoveryOutputMappingClass::UniqueOutputMatch &&
+                (pending ? pending_candidate != observation.runtime_candidates.candidates.end() :
+                    pending_candidate == observation.runtime_candidates.candidates.end()) &&
+                mode_state->changes == 0,
+                "a selected CVD6 publishes exact CUT2 cross-mapping and mode candidates, including optional pending state");
+        }
+        reservation.reset();
+        Handle topology_file, mode_file;
+        topology_file.value = chast::open_display_topology_store(chast::display_topology_store_path(), &source.error);
+        mode_file.value = chast::open_display_topology_store(chast::display_persistent_mode_store_path(), &source.error);
+        require(topology_file.value != INVALID_HANDLE_VALUE && mode_file.value != INVALID_HANDLE_VALUE &&
+            journal_bytes(topology_file.value) == topology_before && journal_bytes(mode_file.value) == mode_before,
+            "joint observation never changes either selected journal");
+    }
+}
+
 int recovery_reservation_owner(int argc, wchar_t** argv) {
     require(argc == 5, "coordinator reservation child receives exact operation and selected dependency IDs");
     Mapping mapping(map_name(), false);
@@ -325,6 +461,7 @@ int recovery_installer_blocker() {
 
 void recovery_reservation_tests() {
     unsigned count = 0;
+    recovery_reservation_cross_mapping_tests();
     {
         std::printf("\ncoordinator reservation exact dependencies and process death\n");
         CompensationBindingFixture fixture(4200 + ++count);

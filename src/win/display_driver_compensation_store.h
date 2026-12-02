@@ -3,6 +3,7 @@
 #include "win/display_recovery_identity.h"
 
 namespace chast {
+class DisplayDriverRecoveryReservation;
 constexpr uint64_t kMaxDisplayDriverCompensationFrames = 92;
 enum class DisplayAdapterRestoreSubmission : UINT {
     NotSubmitted, Submitted, SubmissionFailed, RestartRequired, ResultUnknown, WorkerNeverStarted,
@@ -85,6 +86,10 @@ HANDLE authorize_display_driver_compensation_store(HANDLE lifecycle,
     const DisplayDriverCompensationObservation& observed, std::string* error);
 HANDLE open_display_driver_compensation_store(HANDLE lifecycle,
     const std::string& operation_id, std::string* error);
+// Coordinator recovery may reopen the source journal while its own pending
+// marker exists only through the exact reservation that retains lifecycle.
+HANDLE open_display_driver_compensation_store(const DisplayDriverRecoveryReservation& reservation,
+    HANDLE lifecycle, const std::string& operation_id, std::string* error);
 bool load_display_driver_compensation_store(HANDLE file, HANDLE lifecycle,
     DisplayDriverCompensationState& state, std::string* error);
 // CDC3 also records separate output/layout results. Confirmed inherits its
@@ -139,6 +144,14 @@ bool bind_display_driver_recovery_reference(HANDLE lifecycle, HANDLE compensatio
 // the saved prefix and complete subsequent journal without authorizing actions.
 bool validate_display_driver_recovery_binding(HANDLE lifecycle, HANDLE compensation, HANDLE recovery,
     DisplayRecoveryKind kind, const std::string& operation_id, const std::string& decision_id,
+    const std::string& recovery_transaction_id, bool allow_progress,
+    DisplayDriverRecoveryBinding& binding, std::string* error);
+// Coordinator-only read path. The reservation must retain these exact source
+// and selected dependency handles; ordinary callers cannot bypass the pending
+// coordinator exclusion by setting a flag.
+bool validate_display_driver_recovery_binding(const DisplayDriverRecoveryReservation& reservation,
+    HANDLE lifecycle, HANDLE compensation, HANDLE recovery, DisplayRecoveryKind kind,
+    const std::string& operation_id, const std::string& decision_id,
     const std::string& recovery_transaction_id, bool allow_progress,
     DisplayDriverRecoveryBinding& binding, std::string* error);
 } // namespace chast

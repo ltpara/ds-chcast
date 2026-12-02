@@ -292,7 +292,15 @@ bool test_commit_virtual_display_install_transaction(bool previous_present,
 #include "../src/win/display_recovery_identity.cc"
 #define SetFileInformationByHandle ::store_rename
 #define GetFinalPathNameByHandleW ::store_final_path
+#define fail machine_state_file_store_fail
+#define path_of machine_state_file_store_path_of
+#include "../src/win/machine_state_file_store.cc"
+#undef path_of
+#undef fail
 #include "../src/win/display_driver_lifecycle_store.cc"
+#define fail display_recovery_coordinator_store_fail
+#include "../src/win/display_recovery_coordinator_store.cc"
+#undef fail
 #undef GetFinalPathNameByHandleW
 #undef SetFileInformationByHandle
 #undef read_display_uninstall_context
@@ -882,6 +890,7 @@ struct StoreDirectory {
         DeleteFileW((root + L"\\chast\\display-driver.pending").c_str());
         DeleteFileW((root + L"\\chast\\display-driver.pending.last").c_str());
         DeleteFileW((root + L"\\chast\\display-driver.pending.compensation").c_str());
+        DeleteFileW((root + L"\\chast\\display-driver.pending.compensation.coordinator").c_str());
         DeleteFileW((root + L"\\chast\\compensation-package").c_str());
         DeleteFileW((root + L"\\chast\\display-driver-lifecycle.pending").c_str());
         DeleteFileW((root + L"\\chast\\display-driver-lifecycle.pending.last").c_str());
@@ -4787,11 +4796,22 @@ void effect_scenario(const std::wstring& requested, unsigned index) {
 #undef process_is_elevated_administrator
 #include "display_compensation_run_tests.h"
 #include "display_compensation_binding_tests.h"
+#include "display_recovery_coordinator_tests.h"
 int wmain(int argc, wchar_t** argv) {
     try {
+        if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-plan-tests") {
+            display_recovery_coordinator_plan_tests(); return 0;
+        }
+        if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-journal-tests") {
+            display_recovery_coordinator_journal_tests(); return 0;
+        }
+        if (argc == 2 && std::wstring(argv[1]) == L"--recovery-coordinator-store-tests") {
+            display_recovery_coordinator_store_tests(); return 0;
+        }
         if (argc == 2 && std::wstring(argv[1]) == L"--compensation-run-tests") {
             compensation_run_tests(); compensation_desktop_coordination_tests(); compensation_binding_tests();
-            recovery_reservation_tests(); return 0;
+            recovery_reservation_tests(); display_recovery_coordinator_plan_tests();
+            display_recovery_coordinator_journal_tests(); display_recovery_coordinator_store_tests(); return 0;
         }
         if (argc == 5 && std::wstring(argv[1]) == L"--recovery-reservation-owner")
             return recovery_reservation_owner(argc, argv);

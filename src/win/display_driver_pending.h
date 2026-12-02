@@ -26,7 +26,24 @@ inline std::wstring display_driver_finalization_pending_path() {
     const auto path = display_driver_compensation_pending_path();
     return path.empty() ? std::wstring() : path + L".finalization";
 }
-inline bool display_driver_finalization_disk_idle(std::string* error = nullptr) {
+inline std::wstring display_driver_recovery_coordinator_pending_path() {
+    const auto path = display_driver_compensation_pending_path();
+    return path.empty() ? std::wstring() : path + L".coordinator";
+}
+inline bool display_driver_recovery_coordinator_disk_idle(std::string* error = nullptr) {
+    const auto path = display_driver_recovery_coordinator_pending_path();
+    if (path.empty()) {
+        if (error) *error = "cannot resolve the trusted ProgramData directory; coordinated display recovery is blocked";
+        return false;
+    }
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        const auto code = GetLastError();
+        if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) return true;
+    }
+    if (error) *error = "multi-transaction display recovery is pending or unreadable; resume only its exact coordinator decision";
+    return false;
+}
+inline bool display_driver_finalization_record_disk_idle(std::string* error = nullptr) {
     const auto path = display_driver_finalization_pending_path();
     if (path.empty()) {
         if (error) *error = "cannot resolve the trusted ProgramData directory; display recovery is blocked";
@@ -38,6 +55,10 @@ inline bool display_driver_finalization_disk_idle(std::string* error = nullptr) 
     }
     if (error) *error = "rollback finalization is pending or unreadable; preserve its journals and resume only their archival";
     return false;
+}
+inline bool display_driver_finalization_disk_idle(std::string* error = nullptr) {
+    return display_driver_recovery_coordinator_disk_idle(error) &&
+        display_driver_finalization_record_disk_idle(error);
 }
 inline bool display_driver_compensation_disk_idle(std::string* error = nullptr) {
     if (!display_driver_finalization_disk_idle(error)) return false;
