@@ -4805,6 +4805,9 @@ void effect_scenario(const std::wstring& requested, unsigned index) {
 #include "display_recovery_coordinator_execute_tests.h"
 int wmain(int argc, wchar_t** argv) {
     try {
+        if (argc > 1 && std::wstring(argv[1]) == L"--recovery-coordinator-mode-crash-worker") {
+            return display_recovery_coordinator_mode_crash_worker(argc, argv);
+        }
         if (argc > 1 && std::wstring(argv[1]) == L"--recovery-coordinator-job-close-wait-worker") {
             return display_recovery_coordinator_job_close_wait_worker(argc, argv);
         }

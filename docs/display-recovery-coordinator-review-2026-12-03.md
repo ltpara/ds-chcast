@@ -44,7 +44,7 @@ Windows Release `chast-host` 与 `chast-display-installer-test` 构建通过，�
 
 2026-12-03 跨进程协调器崩溃接班验证：测试使用真实独立协调器子进程、受保护 CCOJ1/CCOA1 文件及生产 recovery reservation；两个边界分别在 ActionIntent 刷盘后、模拟布局效果写入后立即强杀协调器。新进程重新取得源日志与拓扑 lease，确认磁盘上仅有完整 ActionIntent：若合成当前状态仍等于持久前置状态则按原批准动作重试，若已等于精确目标则不重放写动作而写入 RecoveryReceipt，之后均独立确认效果并完成布局验证。测试覆盖 2/2 崩溃边界；Release installer test 构建通过，关联 CTest 15/15 PASS，103.33 秒。桌面状态通过隔离文件和 fake worker 表示，未调用真实 SetDisplayConfig，也没有改动物理显示器；该验证证明协调器日志/租约的进程级接手，不证明真实 worker 在设备写入窗口内崩溃时的驱动与 CCD 行为。
 
-当前下一步：补 mode helper 写入后的进程异常退出、coordinator/helper 回执丢失以及执行期间桌面/登录上下文变化的隔离故障注入；实现 adapter LUID 变化映射、精确 PnP 输出重建及源事务最终归档。随后在专门可回滚环境验收真实布局和 runtime/saved mode 正向写入及 Windows 显示/驱动/ACL/UAC/SCM/重启路径，并完成 W1/W5 发布门禁。H01 签名正向验收因缺少真实发布证书和签名映像暂不可做，但不阻碍隔离开发。
+当前下一步：把 adapter LUID 变化映射与精确 PnP 输出重建作为一个身份恢复链实现：必须通过当前 monitor interface、PnP instance 和完整 CCD 输出映射唯一重绑定，不能只因 LUID 变化就放宽匹配；同时完成源事务最终归档。随后在专门可回滚环境验收真实布局和 runtime/saved mode 正向写入及 Windows 显示/驱动/ACL/UAC/SCM/重启路径，并完成 W1/W5 发布门禁。H01 签名正向验收因缺少真实发布证书和签名映像暂不可做，但不阻碍隔离开发。
 
 2026-12-03 helper 超时清理回退：生产等待函数在专属 Job 的 `TerminateJobObject` 失败时，改为直接 `TerminateProcess`，并记录 Job、进程终止及排空阶段的 Win32 错误；等待失败仍保留可重试 pending。超时专项保留 Job 终止成功场景，另用非 Job 事件句柄触发 Job 终止失败，确认直接进程终止后子进程排空且退出码为 92。Release `chast-host` 与 installer test 构建通过；关联 CTest **16/16 PASS，148.84 秒**。测试只运行隔离等待子进程，没有执行显示或驱动写入；真实 helper 提交结果不确定与跨进程崩溃接班仍待后续故障注入。
 
@@ -56,3 +56,4 @@ Windows Release `chast-host` 与 `chast-display-installer-test` 构建通过，�
 2026-12-03 恢复顺序约束：CCO1 planner 现在先恢复并双样本确认 saved registry plane，再恢复 runtime plane，避免待放弃的 saved profile 在中断或重启后重新应用；计划验证器也强制 runtime restore 依赖 saved restore 与 saved verification。新增回归确保 runtime-first 的序列化计划会被拒绝，并更新接手日志断言。Windows Release `chast-host`、installer test、persistent mode test 构建通过；persistent mode、compensation 和 coordinator 关联 CTest **15/15 PASS，46.71 秒**。测试使用合成布局与内存 mode backend，没有在真实显示器上执行写入。
 
 2026-12-03 mode 写入上下文复核：协调器在每次 mode 观察前后双样本读取当前用户/登录/启动身份，并要求与获批计划一致；同时验证会话仍活动、未锁定，线程和输入桌面均为 `WinSta0\Default`。CWM1 helper 将获批桌面上下文作为单句柄 capability 的一部分，在调用条件 mode 写入前复核当前身份和桌面，写入返回后再次检查；上下文变化则不回报成功，协调器保持 pending。新增隔离测试在布局恢复后模拟登录身份变化，确认 mode 写入前没有新 Intent 或 helper 调用，身份恢复后可接手完成；真实 helper 的错误身份测试确认在任何模式 API 前拒绝，当前桌面保持不变。Release `chast-host`、installer test、persistent mode test 构建成功；15 项关联 CTest **15/15 PASS，47.49 秒**。没有操作真实显示模式。
+2026-12-03 mode helper 写入后强杀接手：新增独立测试子进程，经生产条件 mode-plane 写入原语和隔离文件后端将 runtime plane 写到获批目标，再于 helper 回执前强杀。协调器读取到精确目标后写入 RecoveryReceipt，不重放写入；随后双样本独立确认并追加 EffectConfirmed，saved/runtime 两个 plane 各只写入一次。Release `chast-host`、`chast-display-installer-test`、`chast-persistent-display-mode-test` 构建通过；17 项关联 CTest **17/17 PASS，157.92 秒**。测试没有调用真实显示 API 或改动物理显示器。真实设备正向写入、adapter LUID 与 PnP/CCD 身份重绑定、源事务归档及 W1/W5 门禁仍待。

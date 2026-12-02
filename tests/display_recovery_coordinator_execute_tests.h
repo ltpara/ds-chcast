@@ -4,6 +4,7 @@
 #include "chast/machine_state_security.h"
 #include <bcrypt.h>
 #include <limits>
+#include <type_traits>
 
 namespace {
 std::array<uint8_t, 32> recovery_executor_test_digest(const std::vector<uint8_t>& bytes) {
@@ -38,11 +39,188 @@ std::vector<uint8_t> recovery_executor_test_mode_bytes(
     return bytes;
 }
 
+struct RecoveryModeCrashState {
+    uint32_t magic = 0x314d4352; // RCM1 test-only file backend state.
+    DEVMODEW runtime{};
+    DEVMODEW saved{};
+    uint32_t runtime_writes = 0;
+    uint32_t saved_writes = 0;
+};
+static_assert(std::is_trivially_copyable_v<RecoveryModeCrashState>);
+
+struct RecoveryModeCrashRequest {
+    uint32_t magic = 0x31514352; // RCQ1 test-only worker request.
+    uint32_t plane = UINT32_MAX;
+    chast::PersistentModeSemanticValue precondition;
+    chast::PersistentModeSemanticValue target;
+};
+static_assert(std::is_trivially_copyable_v<RecoveryModeCrashRequest>);
+
+std::wstring recovery_mode_crash_state_path() {
+    wchar_t path[32768]{};
+    const DWORD size = GetEnvironmentVariableW(L"CHAST_RECOVERY_COORDINATOR_MODE_STATE", path,
+        static_cast<DWORD>(std::size(path)));
+    return size && size < std::size(path) ? std::wstring(path, size) : std::wstring();
+}
+
+bool recovery_mode_crash_read(const std::wstring& path, RecoveryModeCrashState& state) {
+    state = {};
+    Handle file;
+    file.value = path.empty() ? INVALID_HANDLE_VALUE : CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    LARGE_INTEGER size{};
+    DWORD read = 0;
+    return file.value != INVALID_HANDLE_VALUE && GetFileSizeEx(file.value, &size) &&
+        size.QuadPart == sizeof(state) && ReadFile(file.value, &state, sizeof(state), &read, nullptr) &&
+        read == sizeof(state) && state.magic == 0x314d4352;
+}
+
+bool recovery_mode_crash_write(const std::wstring& path, const RecoveryModeCrashState& state) {
+    Handle file;
+    file.value = path.empty() ? INVALID_HANDLE_VALUE : CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+        0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT |
+            FILE_FLAG_WRITE_THROUGH, nullptr);
+    DWORD written = 0;
+    return file.value != INVALID_HANDLE_VALUE && WriteFile(file.value, &state, sizeof(state), &written, nullptr) &&
+        written == sizeof(state) && SetEndOfFile(file.value) && FlushFileBuffers(file.value);
+}
+
+class RecoveryModeCrashBackend final : public chast::PersistentDisplayModeBackend {
+public:
+    bool identity(const std::wstring&, chast::PersistentModeIdentity& identity, std::string*) override {
+        identity.monitor = L"\\\\?\\display#virtual";
+        identity.adapter = {10, 0};
+        return true;
+    }
+    bool query(const std::wstring&, DWORD index, DEVMODEW& mode, std::string* error) override {
+        RecoveryModeCrashState state;
+        if (!recovery_mode_crash_read(recovery_mode_crash_state_path(), state)) {
+            if (error) *error = "cannot read the isolated mode crash state";
+            return false;
+        }
+        if (index == ENUM_CURRENT_SETTINGS) mode = state.runtime;
+        else if (index == ENUM_REGISTRY_SETTINGS) mode = state.saved;
+        else {
+            if (error) *error = "unexpected mode index in the isolated crash worker";
+            return false;
+        }
+        return true;
+    }
+    LONG change(const std::wstring&, const DEVMODEW& request, DWORD flags) override {
+        RecoveryModeCrashState state;
+        if (!recovery_mode_crash_read(recovery_mode_crash_state_path(), state) ||
+            request.dmFields != (DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL))
+            return DISP_CHANGE_FAILED;
+        const bool saved = (flags & CDS_UPDATEREGISTRY) != 0;
+        if (flags != (saved ? DWORD(CDS_UPDATEREGISTRY | CDS_NORESET) : DWORD(0)))
+            return DISP_CHANGE_BADFLAGS;
+        auto& mode = saved ? state.saved : state.runtime;
+        mode.dmPelsWidth = request.dmPelsWidth;
+        mode.dmPelsHeight = request.dmPelsHeight;
+        mode.dmDisplayFrequency = request.dmDisplayFrequency;
+        mode.dmBitsPerPel = request.dmBitsPerPel;
+        if (saved) ++state.saved_writes;
+        else ++state.runtime_writes;
+        return recovery_mode_crash_write(recovery_mode_crash_state_path(), state)
+            ? DISP_CHANGE_SUCCESSFUL : DISP_CHANGE_FAILED;
+    }
+};
+
+struct ScopedRecoveryEnvironment {
+    std::wstring name;
+    std::wstring previous;
+    bool existed = false;
+    bool updated = false;
+    ScopedRecoveryEnvironment(const wchar_t* variable, const std::wstring& value) : name(variable) {
+        wchar_t buffer[32768]{};
+        const DWORD size = GetEnvironmentVariableW(variable, buffer, static_cast<DWORD>(std::size(buffer)));
+        if (size && size < std::size(buffer)) {
+            previous.assign(buffer, size);
+            existed = true;
+        }
+        updated = SetEnvironmentVariableW(variable, value.c_str()) != FALSE;
+    }
+    ~ScopedRecoveryEnvironment() {
+        SetEnvironmentVariableW(name.c_str(), existed ? previous.c_str() : nullptr);
+    }
+};
+
+struct ScopedRecoveryModeCrashFiles {
+    std::wstring state_path;
+    std::wstring request_path;
+    bool create(RecoveryModeCrashState initial, std::string* error) {
+        wchar_t directory[MAX_PATH + 1]{};
+        const DWORD directory_size = GetTempPathW(static_cast<DWORD>(std::size(directory)), directory);
+        wchar_t path[MAX_PATH + 1]{};
+        if (!directory_size || directory_size >= std::size(directory) ||
+            !GetTempFileNameW(directory, L"rcm", 0, path)) {
+            if (error) *error = "cannot allocate an isolated mode crash state file";
+            return false;
+        }
+        state_path = path;
+        request_path = state_path + L".request";
+        if (!recovery_mode_crash_write(state_path, initial)) {
+            if (error) *error = "cannot initialize the isolated mode crash state file";
+            return false;
+        }
+        return true;
+    }
+    ~ScopedRecoveryModeCrashFiles() {
+        if (!request_path.empty()) DeleteFileW(request_path.c_str());
+        if (!state_path.empty()) DeleteFileW(state_path.c_str());
+    }
+};
+
+bool recovery_mode_crash_write_request(const std::wstring& path,
+    const RecoveryModeCrashRequest& request, std::string* error) {
+    Handle file;
+    file.value = path.empty() ? INVALID_HANDLE_VALUE : CreateFileW(path.c_str(), GENERIC_WRITE,
+        0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT |
+            FILE_FLAG_WRITE_THROUGH, nullptr);
+    DWORD written = 0;
+    if (file.value == INVALID_HANDLE_VALUE ||
+        !WriteFile(file.value, &request, sizeof(request), &written, nullptr) ||
+        written != sizeof(request) || !FlushFileBuffers(file.value)) {
+        if (error) *error = "cannot persist the isolated mode crash worker request";
+        return false;
+    }
+    return true;
+}
+
 std::wstring recovery_coordinator_crash_layout_path() {
     wchar_t path[32768]{};
     const DWORD size = GetEnvironmentVariableW(L"CHAST_RECOVERY_COORDINATOR_CRASH_LAYOUT", path,
         static_cast<DWORD>(std::size(path)));
     return size && size < std::size(path) ? std::wstring(path, size) : std::wstring();
+}
+
+int display_recovery_coordinator_mode_crash_worker(int argc, wchar_t** argv) {
+    if (argc != 3 || std::wstring(argv[1]) != L"--recovery-coordinator-mode-crash-worker") return 2;
+    Mapping mapping(map_name(), false);
+    Handle request_file;
+    request_file.value = CreateFileW(argv[2], GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    RecoveryModeCrashRequest request{};
+    DWORD read = 0;
+    if (request_file.value == INVALID_HANDLE_VALUE ||
+        !ReadFile(request_file.value, &request, sizeof(request), &read, nullptr) ||
+        read != sizeof(request) || request.magic != 0x31514352 || request.plane > 1) return 3;
+    chast::PersistentDisplayModeSemantics semantics;
+    semantics.device = L"memory-display";
+    semantics.monitor = L"\\\\?\\display#virtual";
+    semantics.adapter = {10, 0};
+    chast::PersistentModePlaneWriteResult result = chast::PersistentModePlaneWriteResult::Failed;
+    LONG status = DISP_CHANGE_FAILED;
+    std::string error;
+    if (!chast::conditionally_write_persistent_display_mode_plane(semantics, request.plane,
+            request.precondition, request.target, result, &status, &error,
+            std::make_shared<RecoveryModeCrashBackend>()) ||
+        result != chast::PersistentModePlaneWriteResult::Submitted || status != DISP_CHANGE_SUCCESSFUL)
+        return 4;
+    InterlockedExchange(&state->checkpoint, 73);
+    Sleep(INFINITE); // Parent kills this child after observing the applied state, before any receipt exists.
+    return 92;
 }
 
 bool recovery_coordinator_crash_read_layout(std::vector<uint8_t>& bytes, std::string* error) {
@@ -99,6 +277,234 @@ bool recovery_coordinator_crash_write_layout(const std::vector<uint8_t>& bytes, 
     }
     return true;
 }
+}
+
+void display_recovery_coordinator_mode_helper_crash_test() {
+    using Disposition = chast::DisplayRecoveryCoordinatorDisposition;
+    using Kind = chast::DisplayRecoveryCoordinatorActionKind;
+    using RecordKind = chast::DisplayRecoveryCoordinatorRecordKind;
+
+    const auto map = L"chast-recovery-mode-helper-crash-" + std::to_wstring(GetCurrentProcessId());
+    ScopedRecoveryEnvironment map_environment(L"CHAST_INSTALLER_TEST_MAP", map);
+    require(map_environment.updated, "publish a private checkpoint mapping name for the mode helper child");
+    Mapping shared(map, true);
+    InterlockedExchange(&state->checkpoint, 0);
+
+    RecoveryModeCrashState initial{};
+    initial.runtime = reservation_mode_fixture_mode(2560, 1440, 0);
+    initial.saved = reservation_mode_fixture_mode(1280, 720, -1600);
+    ScopedRecoveryModeCrashFiles crash_files;
+    std::string error;
+    require(crash_files.create(initial, &error), "create the isolated persistent-mode state for helper crash injection");
+    ScopedRecoveryEnvironment state_environment(L"CHAST_RECOVERY_COORDINATOR_MODE_STATE", crash_files.state_path);
+    require(state_environment.updated, "publish the isolated file-backend state path to the helper process");
+
+    CompensationBindingFixture fixture(4418);
+    bind_both_recovery_dependencies(fixture);
+    auto& source = fixture.prepared.source;
+    const auto target_layout = source.baseline.topology;
+    release_binding_fixture_handles(fixture);
+    chast::DisplayDriverRecoverySelection selection{
+        fixture.topology_reference.identity.transaction_id,
+        fixture.mode_reference.identity.transaction_id};
+    auto reservation = chast::DisplayDriverRecoveryReservation::prepare(
+        source.operation, selection, &source.error);
+    require(reservation != nullptr, "reserve the exact topology and mode sources for helper-crash adoption");
+    if (!reservation) return;
+
+    chast::DisplayUninstallTopology changed;
+    std::vector<uint8_t> before;
+    require(chast::decode_display_uninstall_topology(target_layout, changed, &error) &&
+        !changed.layout.paths.empty(), "decode the approved topology for helper-crash execution");
+    const auto expected_desktop = changed.desktop;
+    const auto mode_index = changed.layout.paths.back().sourceInfo.modeInfoIdx;
+    require(mode_index < changed.layout.modes.size(), "helper-crash topology retains a complete source mode");
+    changed.layout.modes[mode_index].sourceMode.position.x += 24;
+    require(chast::encode_display_uninstall_topology(changed, before, &error),
+        "construct a distinct synthetic layout precondition without changing the desktop");
+    auto current = before;
+
+    auto backend = std::make_shared<RecoveryModeCrashBackend>();
+    chast::DisplayRecoveryCoordinatorPlanRequest request;
+    request.target_layout = target_layout;
+    request.sources.push_back({chast::DisplayRecoveryKind::Topology,
+        fixture.topology_reference.identity.transaction_id, Disposition::RestoreToSelectedTarget});
+    request.sources.push_back({chast::DisplayRecoveryKind::PersistentMode,
+        fixture.mode_reference.identity.transaction_id, Disposition::RestoreToSelectedTarget});
+    request.mode_targets.push_back({fixture.mode_reference.identity.transaction_id, 0,
+        planner_mode_value(1920, 1080, 0)});
+    request.mode_targets.push_back({fixture.mode_reference.identity.transaction_id, 1,
+        planner_mode_value(1600, 900, -1600)});
+
+    chast::DisplayRecoveryCoordinatorExecutionHooks hooks;
+    hooks.current_topology = [&](std::vector<uint8_t>& bytes, std::string*) {
+        bytes = current;
+        return true;
+    };
+    hooks.current_desktop_context = [&](chast::DisplayUninstallDesktopContext& context, std::string*) {
+        context = expected_desktop;
+        return true;
+    };
+    hooks.desktop_ready = [](const auto&, std::string*) { return true; };
+    hooks.mode_backend = backend;
+    chast::DisplayDriverRecoveryObservationHooks observation_hooks;
+    observation_hooks.current_topology = hooks.current_topology;
+    observation_hooks.desktop_ready = hooks.desktop_ready;
+    chast::DisplayRecoveryCoordinatorPlan plan;
+    require(chast::build_display_recovery_coordinator_plan(*reservation, request, plan, &error,
+            backend, observation_hooks) && plan.actions.size() == 6 &&
+        plan.actions[0].kind == Kind::RestoreLayout &&
+        plan.actions[1].kind == Kind::RestoreSavedMode &&
+        plan.actions[2].kind == Kind::VerifySavedMode &&
+        plan.actions[3].kind == Kind::RestoreRuntimeMode &&
+        plan.actions[4].kind == Kind::VerifyRuntimeMode &&
+        plan.actions[5].kind == Kind::VerifyLayout,
+        "build the approved layout, saved-mode, runtime-mode recovery order");
+
+    std::vector<uint8_t> plan_bytes;
+    require(chast::encode_display_recovery_coordinator_plan(plan, plan_bytes, &error),
+        "encode the exact approved mode helper crash plan");
+    Handle store;
+    store.value = chast::create_display_recovery_coordinator_store(*reservation, plan_bytes, &error);
+    require(store.value != INVALID_HANDLE_VALUE, "publish the isolated mode helper crash plan");
+    if (store.value == INVALID_HANDLE_VALUE) return;
+    chast::DisplayRecoveryCoordinatorReview review;
+    chast::DisplayRecoveryCoordinatorApproval approval;
+    require(chast::review_display_recovery_coordinator_plan(*reservation, store.value, review, &error) &&
+        chast::approve_display_recovery_coordinator_plan(*reservation, store.value,
+            review.canonical_plan_sha256_hex, approval, &error),
+        "approve only the exact mode helper crash plan before writing either mode plane");
+
+    hooks.launch_layout_worker = [&](const std::vector<uint8_t>& approved_target,
+        const std::array<uint8_t, 32>&, const std::array<uint8_t, 32>&, uint32_t action_id,
+        const std::array<uint8_t, 32>& precondition,
+        chast::DisplayRecoveryCoordinatorWorkerReceipt& receipt, std::string*) {
+        require(action_id == 1 && approved_target == target_layout &&
+            precondition == recovery_executor_test_digest(before),
+            "layout action receives the exact approved target and durable precondition");
+        current = target_layout;
+        receipt.process_id = 12418;
+        receipt.process_created = {218, 456};
+        receipt.exit_code = 0;
+        receipt.result = chast::DisplayRecoveryCoordinatorWorkerResult::Submitted;
+        receipt.precondition_sha256 = precondition;
+        return true;
+    };
+    unsigned mode_launches = 0;
+    hooks.launch_mode_worker = [&](const chast::DisplayRecoveryCoordinatorModeWorkerRequest& mode_request,
+        chast::DisplayRecoveryCoordinatorWorkerReceipt& receipt, std::string* detail) {
+        ++mode_launches;
+        const bool saved = mode_request.plane == 1;
+        const uint32_t expected_action = saved ? 2u : 4u;
+        const auto expected_before = saved ? planner_mode_value(1280, 720, -1600)
+                                           : planner_mode_value(2560, 1440, 0);
+        const auto expected_target = saved ? planner_mode_value(1600, 900, -1600)
+                                           : planner_mode_value(1920, 1080, 0);
+        require(mode_request.action_id == expected_action && mode_request.plane < 2 &&
+            mode_request.desktop_context == expected_desktop &&
+            mode_request.precondition == expected_before && mode_request.target == expected_target,
+            "mode helper request is bound to the ordered plane and exact approved precondition/target");
+
+        if (saved) {
+            chast::PersistentModePlaneWriteResult result = chast::PersistentModePlaneWriteResult::Failed;
+            LONG status = DISP_CHANGE_FAILED;
+            if (!chast::conditionally_write_persistent_display_mode_plane(mode_request.semantics,
+                    mode_request.plane, mode_request.precondition, mode_request.target,
+                    result, &status, detail, backend) ||
+                result != chast::PersistentModePlaneWriteResult::Submitted || status != DISP_CHANGE_SUCCESSFUL)
+                return false;
+            receipt.process_id = 12419;
+            receipt.process_created = {219, 456};
+            receipt.exit_code = 0;
+            receipt.result = chast::DisplayRecoveryCoordinatorWorkerResult::Submitted;
+            receipt.precondition_sha256 = mode_request.precondition_sha256;
+            return true;
+        }
+
+        RecoveryModeCrashRequest worker_request{};
+        worker_request.plane = mode_request.plane;
+        worker_request.precondition = mode_request.precondition;
+        worker_request.target = mode_request.target;
+        if (!recovery_mode_crash_write_request(crash_files.request_path, worker_request, detail)) return false;
+
+        InterlockedExchange(&state->checkpoint, 0);
+        const std::wstring image = executable();
+        std::wstring command = L"\"" + image + L"\" --recovery-coordinator-mode-crash-worker \"" +
+            crash_files.request_path + L"\"";
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION child{};
+        if (!CreateProcessW(image.c_str(), command.data(), nullptr, nullptr, FALSE,
+                CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child)) {
+            if (detail) *detail = "cannot launch the isolated persistent-mode crash worker";
+            return false;
+        }
+        struct ChildGuard {
+            HANDLE process = nullptr;
+            HANDLE thread = nullptr;
+            ~ChildGuard() {
+                if (thread) CloseHandle(thread);
+                if (process) {
+                    if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT) {
+                        TerminateProcess(process, 99);
+                        WaitForSingleObject(process, 5000);
+                    }
+                    CloseHandle(process);
+                }
+            }
+        } guard{child.hProcess, child.hThread};
+
+        const bool reached_checkpoint = until([&] {
+            return InterlockedCompareExchange(&state->checkpoint, 0, 0) == 73;
+        }, 10000);
+        RecoveryModeCrashState applied{};
+        if (!reached_checkpoint || !recovery_mode_crash_read(crash_files.state_path, applied) ||
+            applied.runtime.dmPelsWidth != expected_target.width ||
+            applied.runtime.dmPelsHeight != expected_target.height ||
+            applied.runtime.dmDisplayFrequency != expected_target.refresh_hz ||
+            applied.runtime.dmBitsPerPel != expected_target.bits_per_pixel ||
+            applied.runtime.dmPosition.x != expected_target.position_x ||
+            applied.runtime.dmPosition.y != expected_target.position_y || applied.runtime_writes != 1 ||
+            applied.saved_writes != 1) {
+            if (detail) *detail = "mode crash worker did not durably apply the exact runtime target";
+            return false;
+        }
+        require(TerminateProcess(child.hProcess, 99) != FALSE &&
+            WaitForSingleObject(child.hProcess, 5000) == WAIT_OBJECT_0,
+            "terminate and drain the helper after its mode write but before it can return a receipt");
+        guard.process = nullptr;
+        CloseHandle(child.hProcess);
+        if (detail) *detail = "mode helper was terminated after the exact target write and before its receipt";
+        return false;
+    };
+
+    chast::DisplayRecoveryCoordinatorExecutionResult result;
+    chast::DisplayRecoveryCoordinatorJournal journal;
+    require(chast::execute_display_recovery_coordinator_plan(*reservation, store.value,
+            result, &error, hooks) && result.complete && result.completed_actions == 6 &&
+        result.sources_remain_pending && mode_launches == 2,
+        "adopt the exact runtime target after the helper dies and finish all independent confirmations");
+    RecoveryModeCrashState final_state{};
+    require(recovery_mode_crash_read(crash_files.state_path, final_state) &&
+        final_state.runtime.dmPelsWidth == 1920 && final_state.runtime.dmPelsHeight == 1080 &&
+        final_state.runtime.dmDisplayFrequency == 60 && final_state.runtime.dmBitsPerPel == 32 &&
+        final_state.saved.dmPelsWidth == 1600 && final_state.saved.dmPelsHeight == 900 &&
+        final_state.saved.dmDisplayFrequency == 60 && final_state.saved.dmBitsPerPel == 32 &&
+        final_state.saved.dmPosition.x == -1600 && final_state.runtime_writes == 1 &&
+        final_state.saved_writes == 1,
+        "verify both exact mode targets and prove the killed helper did not cause a duplicate write");
+    require(chast::load_display_recovery_coordinator_store(*reservation, store.value, journal, &error) &&
+        journal.records.size() == plan.actions.size() * 3 &&
+        journal.records[4].kind == RecordKind::WorkerReceipt &&
+        journal.records[10].kind == RecordKind::RecoveryReceipt &&
+        journal.records[11].kind == RecordKind::EffectConfirmed,
+        "persist observation-based adoption separately from the killed helper receipt and effect confirmation");
+    CloseHandle(store.value);
+    store.value = INVALID_HANDLE_VALUE;
+    require(DeleteFileW(chast::display_driver_recovery_coordinator_pending_path().c_str()) != FALSE &&
+        DeleteFileW(chast::display_driver_recovery_coordinator_approval_path().c_str()) != FALSE,
+        "remove only the isolated pending plan and approval created by the crash test");
+    std::printf("persistent-mode helper crash was adopted from the exact durable target without replay\n");
 }
 
 void display_recovery_coordinator_execute_tests() {
@@ -684,7 +1090,8 @@ void display_recovery_coordinator_execute_tests() {
             }
         }
     }
-    std::printf("approved layout recovery coordinator execution scenarios passed\n");
+    display_recovery_coordinator_mode_helper_crash_test();
+    std::printf("approved layout and mode recovery coordinator execution scenarios passed\n");
 }
 
 int display_recovery_coordinator_crash_owner(int argc, wchar_t** argv) {
