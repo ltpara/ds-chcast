@@ -283,7 +283,8 @@ void desktop_execution_tests() {
         STARTUPINFOW startup{}; startup.cb = sizeof(startup); PROCESS_INFORMATION child{};
         require(CreateProcessW(executable().c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child),
             "launch only the isolated desktop parent"); parent.value = child.hProcess; CloseHandle(child.hThread);
-        require(until([&] { return state->ready || WaitForSingleObject(parent.value, 0) == WAIT_OBJECT_0; }) && state->ready, "desktop parent acknowledges handoff");
+        require(until([&] { return state->ready || WaitForSingleObject(parent.value, 0) == WAIT_OBJECT_0; }, 20000) && state->ready,
+            "desktop parent acknowledges handoff within the bounded helper-start interval");
         helper.value = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, state->guardian);
         const bool apply = scenario != 108 && scenario != 109 && scenario != 115 && scenario != 116 && scenario != 126 && !outputs &&
             scenario != 131 && scenario != 135 && scenario != 136;

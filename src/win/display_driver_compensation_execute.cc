@@ -13,6 +13,7 @@ namespace chast {
 namespace compensation_execution_detail {
 constexpr UINT kMagic = 0x43415732; // CAW2: one bound adapter, output or layout request.
 constexpr size_t kControls = 6, kMaxPackages = 96;
+constexpr DWORD kJobDrainTimeoutMs = 5000, kJobPollIntervalMs = 50;
 enum Slot : size_t { Parent, Job, Result, Lifecycle, Compensation, Topology };
 struct ActionRecord {
     UINT magic = kMagic, bytes = sizeof(ActionRecord);
@@ -56,9 +57,18 @@ bool creation(HANDLE process, FILETIME& created) {
     FILETIME exited{}, kernel{}, user{};
     return GetProcessTimes(process, &created, &exited, &kernel, &user) != FALSE;
 }
-bool drained(HANDLE job) {
+bool wait_job_empty(HANDLE job, DWORD timeout_ms) {
+    const ULONGLONG until = GetTickCount64() + timeout_ms;
+    do {
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info{};
+        if (QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &info, sizeof(info), nullptr) &&
+            !info.ActiveProcesses) return true;
+        if (GetTickCount64() >= until) break;
+        Sleep(kJobPollIntervalMs);
+    } while (true);
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info{};
-    return QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &info, sizeof(info), nullptr) && !info.ActiveProcesses;
+    return QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &info, sizeof(info), nullptr) &&
+        !info.ActiveProcesses;
 }
 bool disk_handle(HANDLE handle) {
     BY_HANDLE_FILE_INFORMATION info{};
@@ -138,6 +148,12 @@ bool next_display_driver_compensation_adapter(const DisplayDriverCompensationSta
     index = UINT32_MAX;
     if (record.journal_version != 2 && record.journal_version != 3)
         return execution_fail(error, "legacy compensation lacks durable request evidence and cannot launch further actions");
+    if (record.phase == Phase::AdapterDrained && record.execution.recorded && record.execution.receipt_valid &&
+        record.execution.request.submission == DisplayAdapterRestoreSubmission::WorkerNeverStarted &&
+        display_adapter_execution_result_valid(record.execution) && record.adapter_mask && !(record.adapter_mask & 0xffff0000u)) {
+        index = record.adapter_index;
+        return true;
+    }
     if ((record.phase != Phase::Authorized && record.phase != Phase::AdapterConfirmed) ||
         (record.phase == Phase::AdapterConfirmed && record.adapter_index >= 16) || !record.adapter_mask || (record.adapter_mask & 0xffff0000u))
         return execution_fail(error, "only an authorized or confirmed compensation can begin its next adapter; unresolved actions never replay");
@@ -153,11 +169,19 @@ bool next_display_driver_compensation_desktop(const DisplayDriverCompensationSta
     if (record.journal_version != 3)
         return compensation_execution_detail::execution_fail(error, "desktop execution requires CDC3 request evidence; do not upgrade historical actions");
     if (record.phase == Phase::OutputsDrained && record.desktop_execution.recorded &&
-        record.desktop_execution.receipt_valid && record.desktop_execution.request.submission ==
-            DisplayLayoutRestoreSubmission::NotSubmitted && !record.desktop_execution.request.system_error) {
+        record.desktop_execution.receipt_valid &&
+        (record.desktop_execution.request.submission == DisplayLayoutRestoreSubmission::NotSubmitted ||
+         record.desktop_execution.request.submission == DisplayLayoutRestoreSubmission::WorkerNeverStarted) &&
+        !record.desktop_execution.request.system_error) {
         // OutputsIntent performs an observation only. A clean NotSubmitted
         // receipt proves that retrying this probe cannot replay a device write.
         intent = Phase::OutputsIntent; return true;
+    }
+    if (record.phase == Phase::LayoutDrained && record.desktop_execution.recorded &&
+        record.desktop_execution.receipt_valid && record.desktop_execution.request.submission ==
+            DisplayLayoutRestoreSubmission::WorkerNeverStarted && !record.desktop_execution.request.system_error &&
+        display_desktop_execution_result_valid(record.desktop_execution)) {
+        intent = Phase::LayoutIntent; return true;
     }
     if (record.phase == Phase::OutputsConfirmed) { intent = Phase::LayoutIntent; return true; }
     const bool no_adapters = record.phase == Phase::Authorized && record.adapter_mask == 0;
@@ -175,7 +199,8 @@ int execute_display_driver_compensation_action(HANDLE parent, HANDLE job, HANDLE
     HANDLE waits[] = {arm, parent, release};
     const auto armed = WaitForMultipleObjects(3, waits, FALSE, INFINITE);
     if (armed == WAIT_OBJECT_0 + 1 || armed == WAIT_OBJECT_0 + 2) return 0; // No launch permission ever arrived.
-    if (armed != WAIT_OBJECT_0 || !drained(job) || packages.empty() || packages.size() > kMaxPackages) return 5;
+    if (armed != WAIT_OBJECT_0 || !wait_job_empty(job, kJobDrainTimeoutMs) ||
+        packages.empty() || packages.size() > kMaxPackages) return 5;
     DisplayDriverCompensationState record;
     DisplayDriverLifecycleState original;
     uint32_t next = UINT32_MAX;
@@ -189,8 +214,8 @@ int execute_display_driver_compensation_action(HANDLE parent, HANDLE job, HANDLE
     std::string digest;
     if (!package_verified(original, package, digest)) return 5;
     // Prepare every resource that can fail before publishing the durable
-    // intent. Once the intent is flushed, process creation is the only
-    // remaining setup step before the supervised worker can run.
+    // intent. The worker is created suspended first; after the intent flush,
+    // ResumeThread is the final launch step and has an explicit no-start receipt.
     ExecutionHandle self, section;
     self.value = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
     section.value = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(ActionRecord), nullptr);
@@ -234,25 +259,31 @@ int execute_display_driver_compensation_action(HANDLE parent, HANDLE job, HANDLE
     ExecutionHandle worker; worker.value = process.hProcess;
     ExecutionHandle worker_thread; worker_thread.value = process.hThread;
     copies.clear();
-    const auto terminate_suspended_worker = [&] {
-        if (worker.value && WaitForSingleObject(worker.value, 0) == WAIT_TIMEOUT) {
-            TerminateProcess(worker.value, 5);
-            WaitForSingleObject(worker.value, INFINITE);
+    const auto terminate_suspended_worker = [&](DWORD requested_exit, DWORD* actual_exit = nullptr) {
+        if (!worker.value) return false;
+        DWORD wait = WaitForSingleObject(worker.value, 0);
+        if (wait == WAIT_TIMEOUT) {
+            if (!TerminateProcess(worker.value, requested_exit)) return false;
+            wait = WaitForSingleObject(worker.value, 5000);
         }
+        DWORD code = 0;
+        if (wait != WAIT_OBJECT_0 || !GetExitCodeProcess(worker.value, &code)) return false;
+        if (actual_exit) *actual_exit = code;
+        return true;
     };
 
     DisplayDriverCompensationObservation observed;
     DisplayDriverCompensationAssessment assessment;
     if (!collect_display_driver_compensation_observation(original, &record, digest, observed, assessment, nullptr)) {
-        terminate_suspended_worker();
+        terminate_suspended_worker(5);
         return 5;
     }
     if (WaitForSingleObject(parent, 0) != WAIT_TIMEOUT) {
-        terminate_suspended_worker();
+        terminate_suspended_worker(5);
         return 0; // The original coordinator disappeared before any intent or worker action.
     }
     if (!append_display_driver_compensation_store(compensation, lifecycle, action_phase, index, observed, nullptr)) {
-        terminate_suspended_worker();
+        terminate_suspended_worker(5);
         return 5;
     }
     // The append routine validates and flushes this exact transition before
@@ -268,18 +299,32 @@ int execute_display_driver_compensation_action(HANDLE parent, HANDLE job, HANDLE
 
     // The journal now contains the exact intent the suspended worker will
     // validate. No worker code can run before this point.
-    if (ResumeThread(worker_thread.value) == static_cast<DWORD>(-1)) {
-        terminate_suspended_worker();
-        return 6;
+    const bool worker_started = ResumeThread(worker_thread.value) != static_cast<DWORD>(-1);
+    DWORD terminated_code = 0;
+    if (!worker_started && !terminate_suspended_worker(kDisplayCompensationWorkerNeverStartedExitCode, &terminated_code))
+        return 6; // Keep the durable intent unresolved unless termination is proven.
+    if (worker_started && CloseHandle(worker_thread.value)) worker_thread.value = nullptr;
+    if (WaitForSingleObject(worker.value, INFINITE) != WAIT_OBJECT_0) return 6;
+    if (!wait_job_empty(job, kJobDrainTimeoutMs)) {
+        // A finished worker must not leave an unbounded descendant tree. The
+        // parent custodian independently verifies this termination and keeps
+        // all leases if Windows cannot confirm an empty job.
+        if (!TerminateJobObject(job, 6) || !wait_job_empty(job, kJobDrainTimeoutMs)) return 7;
+        return 7; // The action receipt remains unresolved after forced drain.
     }
-    worker_thread.value = nullptr;
-    while (WaitForSingleObject(worker.value, INFINITE) != WAIT_OBJECT_0) Sleep(50);
-    while (!drained(job)) Sleep(50);
     DWORD exit_code = 99;
-    const bool exit_known = GetExitCodeProcess(worker.value, &exit_code) != FALSE;
+    const bool exit_known = worker_started && GetExitCodeProcess(worker.value, &exit_code) != FALSE;
     InterlockedCompareExchange(&action.done, 0, 0);
-    const auto outcome = execution_result(exit_known, exit_code, action, binding, record);
-    const auto desktop_outcome = desktop_execution_result(exit_known, exit_code, action, binding, record);
+    DisplayAdapterExecutionResult no_start_adapter;
+    DisplayDesktopExecutionResult no_start_desktop;
+    if (!worker_started) {
+        no_start_adapter = {true, true, terminated_code, true,
+            {DisplayAdapterRestoreSubmission::WorkerNeverStarted, ERROR_SUCCESS, false, false}};
+        no_start_desktop = {true, true, terminated_code, true,
+            {DisplayLayoutRestoreSubmission::WorkerNeverStarted, ERROR_SUCCESS}};
+    }
+    const auto outcome = worker_started ? execution_result(exit_known, exit_code, action, binding, record) : no_start_adapter;
+    const auto desktop_outcome = worker_started ? desktop_execution_result(exit_known, exit_code, action, binding, record) : no_start_desktop;
     const auto drained_phase = adapter ? Phase::AdapterDrained : action_phase == Phase::OutputsIntent ? Phase::OutputsDrained : Phase::LayoutDrained;
     const auto confirmed_phase = adapter ? Phase::AdapterConfirmed : action_phase == Phase::OutputsIntent ? Phase::OutputsConfirmed : Phase::LayoutConfirmed;
 
@@ -300,10 +345,14 @@ int execute_display_driver_compensation_action(HANDLE parent, HANDLE job, HANDLE
         record.desktop_execution.recorded && record.desktop_execution.receipt_valid &&
         record.desktop_execution.request.submission == DisplayLayoutRestoreSubmission::NotSubmitted &&
         !record.desktop_execution.request.system_error;
-    if (adapter ? !display_adapter_execution_allows_confirmation(record.execution, nullptr) :
-        (!retryable_output_probe && !display_desktop_execution_allows_confirmation(
+    const bool worker_never_started = (adapter && record.execution.recorded && record.execution.receipt_valid &&
+        record.execution.request.submission == DisplayAdapterRestoreSubmission::WorkerNeverStarted) ||
+        (!adapter && record.desktop_execution.recorded && record.desktop_execution.receipt_valid &&
+         record.desktop_execution.request.submission == DisplayLayoutRestoreSubmission::WorkerNeverStarted);
+    if (adapter ? (!worker_never_started && !display_adapter_execution_allows_confirmation(record.execution, nullptr)) :
+        (!retryable_output_probe && !worker_never_started && !display_desktop_execution_allows_confirmation(
             record.desktop_execution, action_phase == Phase::LayoutIntent, nullptr))) return 7;
-    if (retryable_output_probe) return 0;
+    if (retryable_output_probe || worker_never_started) return 0;
     const auto effect_until = GetTickCount64() + 5000;
     do {
         const auto read = [&](DisplayDriverCompensationObservation& current, std::string* error) {

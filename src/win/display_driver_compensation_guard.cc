@@ -11,11 +11,14 @@
 #include <limits>
 #include <thread>
 #include <system_error>
+#include <mutex>
 
 namespace chast {
 namespace compensation_guard_detail {
 constexpr UINT kMagic = 0x43434733; // CCG3: custody or explicitly armed single-action execution.
 constexpr size_t kControls = 9, kMaxPackages = 96;
+constexpr DWORD kJobDrainTimeoutMs = 5000, kJobPollIntervalMs = 50;
+constexpr unsigned kJobPollAttempts = kJobDrainTimeoutMs / kJobPollIntervalMs;
 enum Slot : size_t { Parent, Job, Ready, Release, Binding, Lifecycle, Compensation, Topology, Arm };
 struct BindingRecord {
     UINT magic = kMagic, bytes = sizeof(BindingRecord);
@@ -49,7 +52,7 @@ bool valid_binding(const BindingRecord& binding) {
     return binding.magic == kMagic && binding.bytes == sizeof(binding) && binding.parent_pid &&
         binding.packages && binding.packages <= kMaxPackages && binding.operation[32] == 0 && binding.decision[32] == 0 &&
         guard_hex_id(std::string(binding.operation, 32)) && guard_hex_id(std::string(binding.decision, 32)) && binding.sequence &&
-        binding.sequence <= 56 && binding.phase >= DisplayDriverCompensationPhase::Authorized &&
+        binding.sequence <= kMaxDisplayDriverCompensationFrames && binding.phase >= DisplayDriverCompensationPhase::Authorized &&
         binding.phase < DisplayDriverCompensationPhase::RollbackVerified &&
         ((binding.restore_desktop == DisplayDriverCompensationPhase::Authorized &&
             (binding.restore_adapter == UINT32_MAX || binding.restore_adapter < 16)) ||
@@ -65,6 +68,15 @@ bool active_count(HANDLE job, DWORD& active) {
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info{};
     if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &info, sizeof(info), nullptr)) return false;
     active = info.ActiveProcesses; return true;
+}
+bool wait_job_empty(HANDLE job) {
+    for (unsigned attempt = 0; attempt < kJobPollAttempts; ++attempt) {
+        DWORD active = 0;
+        if (active_count(job, active) && !active) return true;
+        Sleep(kJobPollIntervalMs);
+    }
+    DWORD active = 0;
+    return active_count(job, active) && !active;
 }
 bool creation_time(HANDLE process, FILETIME& created) {
     FILETIME exited{}, kernel{}, user{};
@@ -144,7 +156,7 @@ DisplayCompensationGuardWait DisplayDriverCompensationGuard::release_and_wait(DW
     impl_->released = true;
     const auto wait = WaitForSingleObject(impl_->drained.value, timeout_ms);
     if (wait == WAIT_TIMEOUT) return DisplayCompensationGuardWait::Pending;
-    if (wait == WAIT_OBJECT_0 && impl_->job.value) {
+    if (wait == WAIT_OBJECT_0 && impl_->clean_release && impl_->job.value) {
         // The monitor has finished using the drained job before publishing
         // this event. Release its last parent handle on the calling thread so
         // an immediate next action cannot collide with our empty named job.
@@ -213,7 +225,7 @@ std::unique_ptr<DisplayDriverCompensationGuard> DisplayDriverCompensationGuard::
     std::vector<HANDLE> sources = {held.parent.value, held.job.value, held.ready_event.value, held.release.value,
         held.binding.value, lifecycle, compensation, topology, held.arm.value};
     const DWORD rights[kControls] = {SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-        DWORD(JOB_OBJECT_QUERY | (held.executing ? JOB_OBJECT_ASSIGN_PROCESS | JOB_OBJECT_TERMINATE : 0)),
+        DWORD(JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE | (held.executing ? JOB_OBJECT_ASSIGN_PROCESS : 0)),
         EVENT_MODIFY_STATE | SYNCHRONIZE, SYNCHRONIZE, FILE_MAP_READ, GENERIC_READ | READ_CONTROL,
         GENERIC_READ | READ_CONTROL | (held.executing ? GENERIC_WRITE : 0), SYNCHRONIZE, SYNCHRONIZE};
     for (auto value : packages) {
@@ -250,8 +262,16 @@ std::unique_ptr<DisplayDriverCompensationGuard> DisplayDriverCompensationGuard::
     }
     held.process.value = child.hProcess; CloseHandle(child.hThread);
     HANDLE waits[] = {held.ready_event.value, held.process.value};
-    if (WaitForMultipleObjects(2, waits, FALSE, 5000) != WAIT_OBJECT_0 || !owner->ready()) {
-        guard_fail(error, "compensation helper did not acknowledge the bound recovery resources"); return {};
+    // This helper validates inherited handles, token context and journal
+    // bindings before acknowledging. Allow loaded Windows hosts enough time to
+    // finish that read-only handshake; the caller still retains a bounded wait.
+    const DWORD ready_wait = WaitForMultipleObjects(2, waits, FALSE, 15000);
+    if (ready_wait != WAIT_OBJECT_0 || !owner->ready()) {
+        DWORD helper_code = STILL_ACTIVE;
+        GetExitCodeProcess(held.process.value, &helper_code);
+        if (error) *error = "compensation helper did not acknowledge the bound recovery resources (wait=" +
+            std::to_string(ready_wait) + ", exit=" + std::to_string(helper_code) + ")";
+        return {};
     }
     // Both custodians retain the resources. The parent's monitor outlives the
     // public owner, so a lost helper cannot unlock a still-running worker.
@@ -264,23 +284,42 @@ std::unique_ptr<DisplayDriverCompensationGuard> DisplayDriverCompensationGuard::
     held.resources = std::move(copies);
     try {
         std::thread([retained = owner->impl_] {
-            while (WaitForSingleObject(retained->process.value, INFINITE) != WAIT_OBJECT_0) Sleep(50);
-            DWORD code = 99, active = 0;
+            if (WaitForSingleObject(retained->process.value, INFINITE) != WAIT_OBJECT_0) {
+                static std::mutex quarantine_mutex;
+                static std::vector<std::shared_ptr<Impl>> quarantine;
+                { std::lock_guard lock(quarantine_mutex); quarantine.push_back(retained); }
+                SetEvent(retained->drained.value);
+                return;
+            }
+            DWORD code = 99;
             bool clean = GetExitCodeProcess(retained->process.value, &code) && code == 0;
-            for (;;) {
+            bool drained = false;
+            for (unsigned attempt = 0; attempt < kJobPollAttempts; ++attempt) {
+                DWORD active = 0;
                 if (!active_count(retained->job.value, active)) {
-                    // A transient query failure does not prove that a worker
-                    // survived. Keep custody and retry without poisoning a
-                    // clean release; an unreadable job can never be released.
-                    Sleep(50);
-                    continue;
+                    clean = false;
+                    TerminateJobObject(retained->job.value, 1);
+                } else if (!active) {
+                    drained = true;
+                    break;
+                } else {
+                    clean = false;
+                    // The helper is gone. Any process left in this private
+                    // job has lost its coordinator and must not outlive the
+                    // recovery leases retained by this monitor.
+                    TerminateJobObject(retained->job.value, 1);
                 }
-                if (!active) break;
-                clean = false;
-                // Helper loss is not successful release. Stop its workers and
-                // retain the locks until termination is independently observed.
-                TerminateJobObject(retained->job.value, 1);
-                Sleep(50);
+                Sleep(kJobPollIntervalMs);
+            }
+            if (!drained) {
+                // release_and_wait must return a bounded failure, while a
+                // process-level quarantine keeps every lease and file lock.
+                // Never claim the job drained when Windows cannot verify it.
+                static std::mutex quarantine_mutex;
+                static std::vector<std::shared_ptr<Impl>> quarantine;
+                { std::lock_guard lock(quarantine_mutex); quarantine.push_back(retained); }
+                SetEvent(retained->drained.value);
+                return;
             }
             retained->resources.clear();
             retained->clean_release = clean;
@@ -320,21 +359,26 @@ int run_display_driver_compensation_guard(int argc, wchar_t** argv) {
     expected_job.value = OpenJobObjectW(JOB_OBJECT_QUERY, FALSE, display_installer_job_name);
     if (!creation_time(get(Parent), created) || CompareFileTime(&created, &binding.parent_created) != 0 ||
         !ProcessIdToSessionId(binding.parent_pid, &parent_session) ||
-        !ProcessIdToSessionId(GetCurrentProcessId(), &own_session) || parent_session != own_session ||
-        !active_count(get(Job), active) || active || !expected_job.value || !CompareObjectHandles(expected_job.value, get(Job)) ||
+        !ProcessIdToSessionId(GetCurrentProcessId(), &own_session) || parent_session != own_session) return 3;
+    if (!active_count(get(Job), active) || active) return 3;
+    if (!expected_job.value || !CompareObjectHandles(expected_job.value, get(Job)) ||
         !QueryInformationJobObject(get(Job), JobObjectExtendedLimitInformation, &limits, sizeof(limits), nullptr) ||
-        !(limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) || !expected_topology(get(Topology)) ||
-        WaitForSingleObject(get(Ready), 0) != WAIT_TIMEOUT || WaitForSingleObject(get(Release), 0) == WAIT_FAILED ||
+        !(limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)) return 3;
+    if (!expected_topology(get(Topology))) return 3;
+    if (WaitForSingleObject(get(Ready), 0) != WAIT_TIMEOUT || WaitForSingleObject(get(Release), 0) == WAIT_FAILED ||
         WaitForSingleObject(get(Arm), 0) != WAIT_TIMEOUT) return 3;
     DisplayDriverCompensationState record;
     DisplayDriverLifecycleState original;
     DisplayUninstallTopology desktop;
     DisplayUninstallDesktopContext current;
     if (!load_display_driver_compensation_store(get(Compensation), get(Lifecycle), record, nullptr) ||
-        !same_binding(binding, record) || !load_display_driver_lifecycle_store(get(Lifecycle), original, nullptr) ||
-        !decode_display_uninstall_topology(original.restore_baseline.topology, desktop, nullptr) ||
-        !desktop.desktop.has_boot_id || !read_display_uninstall_context(current, nullptr) || current != desktop.desktop ||
-        !display_uninstall_desktop_ready(current, nullptr)) return 3;
+        !same_binding(binding, record)) return 3;
+    if (!load_display_driver_lifecycle_store(get(Lifecycle), original, nullptr)) return 3;
+    if (!decode_display_uninstall_topology(original.restore_baseline.topology, desktop, nullptr) ||
+        !desktop.desktop.has_boot_id) return 3;
+    if (!read_display_uninstall_context(current, nullptr)) return 3;
+    if (current != desktop.desktop) return 3;
+    if (!display_uninstall_desktop_ready(current, nullptr)) return 3;
     for (size_t i = kControls; i < handles.size(); ++i) if (!package_file(handles[i].value)) return 3;
     uint32_t next = UINT32_MAX;
     auto next_desktop = DisplayDriverCompensationPhase::Authorized;
@@ -355,9 +399,11 @@ int run_display_driver_compensation_guard(int argc, wchar_t** argv) {
     HANDLE release[] = {get(Parent), get(Release)};
     const auto result = WaitForMultipleObjects(2, release, FALSE, INFINITE);
     if (result != WAIT_OBJECT_0 && result != WAIT_OBJECT_0 + 1) return 4;
-    // A failed query is not proof of an empty job. Retain all resources until
-    // every descendant has exited. Durable pending survives this process too.
-    while (!active_count(get(Job), active) || active) Sleep(50);
-    return 0;
+    // A persistent accounting-query failure must not pin this helper forever.
+    // Give normal exits a bounded grace period; then terminate the private
+    // job and require a fresh positive empty-state observation.
+    if (wait_job_empty(get(Job))) return 0;
+    TerminateJobObject(get(Job), 1);
+    return wait_job_empty(get(Job)) ? 4 : 5;
 }
 } // namespace chast

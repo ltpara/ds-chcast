@@ -118,7 +118,7 @@ DisplayAdapterRestoreResult submit_display_driver_adapter_restore(const DisplayD
     const auto index = intent.adapter_index;
     if (!revalidate || !adapter_hex_id(original.operation_id) || original.operation_id != intent.operation_id ||
         !adapter_hex_id(intent.authorization.decision_id) || intent.phase != DisplayDriverCompensationPhase::AdapterIntent ||
-        intent.sequence < 2 || intent.sequence > 56 || index >= original.restore_baseline.adapters.size() || index >= 16 ||
+        intent.sequence < 2 || intent.sequence > kMaxDisplayDriverCompensationFrames || index >= original.restore_baseline.adapters.size() || index >= 16 ||
         index >= intent.observation.runtime.size() || !(intent.adapter_mask & (uint32_t(1) << index))) {
         adapter_fail(error, "adapter restoration requires a newly published exact compensation intent"); return result;
     }
@@ -203,7 +203,7 @@ bool observe_display_driver_adapter_restored(const DisplayDriverLifecycleState& 
     const auto index = drained.adapter_index;
     if (!read || !adapter_hex_id(original.operation_id) || original.operation_id != drained.operation_id ||
         !adapter_hex_id(drained.authorization.decision_id) || drained.phase != DisplayDriverCompensationPhase::AdapterDrained ||
-        drained.sequence < 3 || drained.sequence > 56 || index >= original.restore_baseline.adapters.size() || index >= 16 ||
+        drained.sequence < 3 || drained.sequence > kMaxDisplayDriverCompensationFrames || index >= original.restore_baseline.adapters.size() || index >= 16 ||
         index >= drained.observation.runtime.size() || !(drained.adapter_mask & (uint32_t(1) << index)))
         return adapter_fail(error, "adapter effect verification requires the exact independently drained action");
     const auto& before = original.restore_baseline.adapters[index];

@@ -3,8 +3,9 @@
 #include "win/display_recovery_identity.h"
 
 namespace chast {
+constexpr uint64_t kMaxDisplayDriverCompensationFrames = 92;
 enum class DisplayAdapterRestoreSubmission : UINT {
-    NotSubmitted, Submitted, SubmissionFailed, RestartRequired, ResultUnknown,
+    NotSubmitted, Submitted, SubmissionFailed, RestartRequired, ResultUnknown, WorkerNeverStarted,
 };
 struct DisplayAdapterRestoreResult {
     DisplayAdapterRestoreSubmission submission = DisplayAdapterRestoreSubmission::NotSubmitted;
@@ -24,8 +25,11 @@ struct DisplayAdapterExecutionResult {
 bool display_adapter_execution_result_valid(const DisplayAdapterExecutionResult& result);
 bool display_adapter_execution_allows_confirmation(const DisplayAdapterExecutionResult& result, std::string* error);
 enum class DisplayLayoutRestoreSubmission : UINT {
-    NotSubmitted, AlreadyRestored, Submitted, SubmissionFailed,
+    NotSubmitted, AlreadyRestored, Submitted, SubmissionFailed, WorkerNeverStarted,
 };
+// Reserved coordinator receipt for a CREATE_SUSPENDED worker that could not
+// be resumed and was confirmed terminated before entering its entry point.
+constexpr DWORD kDisplayCompensationWorkerNeverStartedExitCode = 0xE0000001u;
 struct DisplayLayoutRestoreResult {
     DisplayLayoutRestoreSubmission submission = DisplayLayoutRestoreSubmission::NotSubmitted;
     DWORD system_error = ERROR_SUCCESS;

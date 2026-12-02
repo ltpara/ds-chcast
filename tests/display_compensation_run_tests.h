@@ -79,12 +79,12 @@ void compensation_run_tests() {
         if (success) require(!f.messages.empty() && f.messages.back().find("historical_result=true") != std::string::npos,
             "public success reports the archived historical decision and verification time");
     }
-    for (const std::string kind : {"authorize", "existing-decision", "adapters", "outputs-drained", "already-restored", "timeout", "worker-failure", "archive-failure"}) {
+    for (const std::string kind : {"authorize", "existing-decision", "adapters", "outputs-drained", "already-restored", "timeout", "worker-failure", "archive-failure", "resume-once"}) {
         std::printf("\nexplicit rollback supervised sequence %s\n", kind.c_str());
         CompensationRunFixture f(2800 + ++count); auto& original = f.prepared.source;
         const auto source_before = journal_bytes(original.lifecycle.value);
         original.observed.inventory = original.inventory;
-        if (kind != "adapters") original.observed.runtime = original.baseline.adapters;
+        if (kind != "adapters" && kind != "resume-once") original.observed.runtime = original.baseline.adapters;
         std::string decision;
         if (kind == "existing-decision") {
             require(original.authorize(original.operation), "keep a previously approved compensation decision");
@@ -97,7 +97,7 @@ void compensation_run_tests() {
             require(original.step(DesktopPhase::OutputsDrained), "prepare a trusted drained output request for effect-only continuation");
         }
         if (kind == "already-restored") original.observed.topology = original.baseline.topology;
-        f.ready(kind == "adapters");
+        f.ready(kind == "adapters" || kind == "resume-once");
         const auto name = L"chast-rollback-run-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(count);
         SetEnvironmentVariableW(L"CHAST_INSTALLER_TEST_MAP", name.c_str()); Mapping map(name, true);
         struct Cleanup {
@@ -107,8 +107,8 @@ void compensation_run_tests() {
             }
         } cleanup;
         execution_test_mode = true; state->desktop_case = kind == "worker-failure" ? 108 : 101;
-        state->compensation_case = kind == "adapters" ? 1 : 0;
-        state->runtime_mask = kind == "adapters" ? 0 : 5;
+        state->compensation_case = kind == "adapters" ? 1 : kind == "resume-once" ? 38 : 0;
+        state->runtime_mask = kind == "adapters" || kind == "resume-once" ? 0 : 5;
         state->release = kind == "timeout" ? 0 : 1;
         if (kind == "archive-failure") finalization_fault.fail_rename = 2;
         const auto launches = custody_launch_attempts;
@@ -143,8 +143,10 @@ void compensation_run_tests() {
             require(f.command(true) == chast::kVdisplayExitOk && custody_launch_attempts == after, "separate metadata CLI completes only the original archival");
             compensation_context_reader = {};
         } else require(success, "one explicit approval completes all planned supervised stages and joint archival");
-        require(chast::display_driver_disk_idle() && state->commands == (kind == "adapters" ? 3 : kind == "already-restored" ? 0 : 1) &&
-            state->runtime_mask == 5 && custody_launch_attempts == launches + (kind == "adapters" ? 4 : kind == "outputs-drained" ? 1 : 2),
+        require(chast::display_driver_disk_idle() && state->commands ==
+            (kind == "adapters" || kind == "resume-once" ? 3 : kind == "already-restored" ? 0 : 1) &&
+            state->runtime_mask == 5 && custody_launch_attempts == launches +
+                (kind == "adapters" ? 4 : kind == "resume-once" ? 5 : kind == "outputs-drained" ? 1 : 2),
             "each required action runs exactly once; the originally stopped adapter stays stopped");
         chast::DisplayDriverCompensationFinalization receipt;
         require(chast::resume_display_driver_compensation_finalization(original.operation, receipt, &original.error) && receipt.retired &&

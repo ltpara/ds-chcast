@@ -28,7 +28,8 @@ bool layout_binding(const DisplayDriverLifecycleState& original, const DisplayDr
     if (record.journal_version != 3 || !layout_id(original.operation_id) || original.operation_id != record.operation_id ||
         !layout_id(record.authorization.decision_id) || record.phase != phase || record.adapter_index != UINT32_MAX ||
         record.sequence < (phase == Phase::OutputsIntent ? 2u : phase == Phase::OutputsDrained ? 3u : phase == Phase::LayoutIntent ? 5u :
-            phase == Phase::LayoutConfirmed ? 7u : phase == Phase::RollbackVerified ? 8u : 6u) || record.sequence > 56 ||
+            phase == Phase::LayoutConfirmed ? 7u : phase == Phase::RollbackVerified ? 8u : 6u) ||
+        record.sequence > kMaxDisplayDriverCompensationFrames ||
         (prior.classification != Class::OutputRestoreRequired && prior.classification != Class::LayoutVerificationRequired) ||
         (phase != Phase::OutputsIntent && phase != Phase::OutputsDrained && !same_virtual_display_inventory(original.baseline, record.observation.inventory)) ||
         !decode_display_uninstall_topology(original.restore_baseline.topology, before, error) ||

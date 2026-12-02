@@ -17,9 +17,10 @@ bool run_display_driver_compensation_rollback(const std::string& operation_id,
     const auto deadline = GetTickCount64() + timeout_ms;
     uint64_t previous_sequence = 0;
     unsigned output_probe_retries = 0;
+    unsigned never_started_retries = 0;
     std::string decision;
     using Phase = DisplayDriverCompensationPhase;
-    for (unsigned step = 0; step != 56; ++step) {
+    for (uint64_t step = 0; step != kMaxDisplayDriverCompensationFrames; ++step) {
         const auto remaining = [&]() -> DWORD {
             const auto now = GetTickCount64();
             return now < deadline ? static_cast<DWORD>(deadline - now) : 0;
@@ -54,15 +55,15 @@ bool run_display_driver_compensation_rollback(const std::string& operation_id,
         previous_sequence = record.sequence;
         if (record.phase == Phase::LayoutConfirmed || record.phase == Phase::RollbackVerified)
             return session->finalize_rollback(result.finalization, error);
-        if (record.phase == Phase::AdapterDrained) {
-            if (!session->confirm_drained_adapter(error)) return false;
-            continue;
-        }
         const bool output_probe_not_ready = record.phase == Phase::OutputsDrained &&
             record.desktop_execution.recorded && record.desktop_execution.receipt_valid &&
-            record.desktop_execution.request.submission == DisplayLayoutRestoreSubmission::NotSubmitted &&
+            (record.desktop_execution.request.submission == DisplayLayoutRestoreSubmission::NotSubmitted ||
+             record.desktop_execution.request.submission == DisplayLayoutRestoreSubmission::WorkerNeverStarted) &&
             !record.desktop_execution.request.system_error;
         if (output_probe_not_ready) {
+            if (record.desktop_execution.request.submission == DisplayLayoutRestoreSubmission::WorkerNeverStarted &&
+                never_started_retries++ != 0)
+                return refuse("the output worker could not be resumed twice; its durable no-start receipt is safe to retry in a later approved invocation");
             if (output_probe_retries == 3)
                 return refuse("original outputs are still unavailable after bounded read-only probes; the same decision can be continued later");
             Sleep(200);
@@ -77,6 +78,43 @@ bool run_display_driver_compensation_rollback(const std::string& operation_id,
             if (waited != DisplayCompensationGuardWait::Released) return false;
             guard.reset();
             ++output_probe_retries;
+            continue;
+        }
+        if (record.phase == Phase::AdapterDrained && record.execution.recorded && record.execution.receipt_valid &&
+            record.execution.request.submission == DisplayAdapterRestoreSubmission::WorkerNeverStarted) {
+            if (never_started_retries++ != 0)
+                return refuse("the adapter worker could not be resumed twice; its durable no-start receipt is safe to retry in a later approved invocation");
+            auto guard = session->restore_next_adapter(error);
+            session.reset();
+            if (!guard) return false;
+            const auto waited = guard->release_and_wait(remaining(), error);
+            if (waited == DisplayCompensationGuardWait::Pending) {
+                result.pending = true;
+                return refuse("the safely retried adapter stage remains independently supervised after caller timeout");
+            }
+            if (waited != DisplayCompensationGuardWait::Released) return false;
+            guard.reset();
+            continue;
+        }
+        if (record.phase == Phase::LayoutDrained && record.desktop_execution.recorded &&
+            record.desktop_execution.receipt_valid &&
+            record.desktop_execution.request.submission == DisplayLayoutRestoreSubmission::WorkerNeverStarted) {
+            if (never_started_retries++ != 0)
+                return refuse("the layout worker could not be resumed twice; its durable no-start receipt is safe to retry in a later approved invocation");
+            auto guard = session->restore_next_desktop(error);
+            session.reset();
+            if (!guard) return false;
+            const auto waited = guard->release_and_wait(remaining(), error);
+            if (waited == DisplayCompensationGuardWait::Pending) {
+                result.pending = true;
+                return refuse("the safely retried layout stage remains independently supervised after caller timeout");
+            }
+            if (waited != DisplayCompensationGuardWait::Released) return false;
+            guard.reset();
+            continue;
+        }
+        if (record.phase == Phase::AdapterDrained) {
+            if (!session->confirm_drained_adapter(error)) return false;
             continue;
         }
         if (record.phase == Phase::OutputsDrained || record.phase == Phase::LayoutDrained) {

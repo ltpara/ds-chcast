@@ -50,6 +50,7 @@ struct FinalizationFault {
     bool crash_receipt = false;
 } finalization_fault;
 bool deny_compensation_administrator = false;
+bool fail_published_identity = false, fail_next_final_path = false;
 chast::DisplayUninstallDesktopContext compensation_live_context;
 std::function<bool(chast::DisplayUninstallDesktopContext&, std::string*)> compensation_context_reader;
 std::wstring store_root() {
@@ -95,7 +96,14 @@ BOOL WINAPI store_rename(HANDLE file, FILE_INFO_BY_HANDLE_CLASS kind, LPVOID dat
     if (kind != FileRenameInfo || !data) return SetFileInformationByHandle(file, kind, data, bytes);
     const auto* rename = static_cast<FILE_RENAME_INFO*>(data);
     const std::wstring destination(rename->FileName, rename->FileNameLength / sizeof(wchar_t));
-    if (destination.find(L".rollback-") == std::wstring::npos) return SetFileInformationByHandle(file, kind, data, bytes);
+    if (destination.find(L".rollback-") == std::wstring::npos) {
+        const BOOL renamed = SetFileInformationByHandle(file, kind, data, bytes);
+        if (renamed && fail_published_identity) {
+            fail_published_identity = false;
+            fail_next_final_path = true;
+        }
+        return renamed;
+    }
     require(!store_root().empty() && destination.starts_with(store_root()) && !rename->ReplaceIfExists,
         "joint archival never replaces a file or leaves its unique fixture directory");
     const auto step = ++finalization_fault.renames;
@@ -106,6 +114,14 @@ BOOL WINAPI store_rename(HANDLE file, FILE_INFO_BY_HANDLE_CLASS kind, LPVOID dat
     }
     if (renamed && step == finalization_fault.after_rename) { SetLastError(ERROR_GEN_FAILURE); return FALSE; }
     return renamed;
+}
+DWORD WINAPI store_final_path(HANDLE file, LPWSTR path, DWORD size, DWORD flags) {
+    if (fail_next_final_path) {
+        fail_next_final_path = false;
+        SetLastError(ERROR_GEN_FAILURE);
+        return 0;
+    }
+    return GetFinalPathNameByHandleW(file, path, size, flags);
 }
 bool store_administrator() { return !deny_compensation_administrator && !store_root().empty(); }
 bool store_context(chast::DisplayUninstallDesktopContext& context, std::string* error) {
@@ -275,7 +291,9 @@ bool test_commit_virtual_display_install_transaction(bool previous_present,
 #define read_display_uninstall_context ::store_context
 #include "../src/win/display_recovery_identity.cc"
 #define SetFileInformationByHandle ::store_rename
+#define GetFinalPathNameByHandleW ::store_final_path
 #include "../src/win/display_driver_lifecycle_store.cc"
+#undef GetFinalPathNameByHandleW
 #undef SetFileInformationByHandle
 #undef read_display_uninstall_context
 #undef process_is_elevated_administrator
@@ -651,6 +669,14 @@ BOOL WINAPI execution_create_process(LPCWSTR, LPWSTR command, LPSECURITY_ATTRIBU
     if (started) InterlockedExchange(&state->installer, process->dwProcessId);
     return started;
 }
+DWORD WINAPI execution_resume_thread(HANDLE thread) {
+    if (execution_test_mode && state && state->compensation_case == 38 &&
+        InterlockedIncrement(&state->effect_stage) == 1) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return static_cast<DWORD>(-1);
+    }
+    return ResumeThread(thread);
+}
 bool execution_append(HANDLE file, HANDLE lifecycle, chast::DisplayDriverCompensationPhase phase, uint32_t index,
     const chast::DisplayDriverCompensationObservation& observation, std::string* error,
     const chast::DisplayAdapterExecutionResult* execution = nullptr,
@@ -672,6 +698,11 @@ bool execution_append(HANDLE file, HANDLE lifecycle, chast::DisplayDriverCompens
     const bool written = chast::append_display_driver_compensation_store(file, lifecycle, phase, index, observation, error, execution, desktop_execution);
     fail_store_flush = false; short_store_write = false;
     if (written) InterlockedExchange(&state->effect_observed, static_cast<LONG>(phase));
+    else std::printf("execution append rejected phase=%u index=%u error=%s\n", UINT(phase), index,
+        error && !error->empty() ? error->c_str() : "<none>");
+    if (desktop_execution) std::printf("execution desktop result phase=%u submission=%u exit=%lu receipt=%d system_error=%lu\n",
+        UINT(phase), UINT(desktop_execution->request.submission), desktop_execution->worker_exit_code,
+        desktop_execution->receipt_valid, desktop_execution->request.system_error);
     return written;
 }
 } // namespace
@@ -680,9 +711,11 @@ bool execution_append(HANDLE file, HANDLE lifecycle, chast::DisplayDriverCompens
 #define default_virtual_display_package_dir ::session_package_dir
 #define verify_virtual_display_package ::session_verify_package
 #define CreateProcessW ::execution_create_process
+#define ResumeThread ::execution_resume_thread
 #define append_display_driver_compensation_store ::execution_append
 #include "../src/win/display_driver_compensation_execute.cc"
 #undef append_display_driver_compensation_store
+#undef ResumeThread
 #undef CreateProcessW
 #undef process_is_elevated_administrator
 #undef VirtualDisplayPackageGuard
@@ -806,8 +839,8 @@ struct Mapping {
 std::wstring executable() { wchar_t path[32768]{}; GetModuleFileNameW(nullptr, path, 32768); return path; }
 std::wstring map_name() { wchar_t name[256]{}; GetEnvironmentVariableW(L"CHAST_INSTALLER_TEST_MAP", name, 256); return name; }
 std::wstring package_name() { wchar_t name[32768]{}; GetEnvironmentVariableW(L"CHAST_INSTALLER_TEST_FILE", name, 32768); return name; }
-template<class F> bool until(F predicate) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(7);
+template<class F> bool until(F predicate, DWORD timeout_ms = 7000) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     do { if (predicate()) return true; Sleep(10); } while (std::chrono::steady_clock::now() < deadline);
     return false;
 }
@@ -1576,6 +1609,27 @@ void lifecycle_store_tests() {
     unsigned index = 0;
     {
         StoreDirectory dir(++index);
+        const auto destination = chast::display_driver_lifecycle_pending_path();
+        std::wstring staged;
+        std::string error;
+        Handle file;
+        file.value = chast::create_staged_machine_state_file(destination, staged, &error);
+        const BYTE payload[] = {0x43, 0x44, 0x4c, 0x33};
+        DWORD written = 0;
+        require(file.value != INVALID_HANDLE_VALUE && WriteFile(file.value, payload, sizeof(payload), &written, nullptr) &&
+            written == sizeof(payload) && FlushFileBuffers(file.value),
+            "prepare a durable isolated staged journal for post-rename identity failure injection");
+        fail_published_identity = true;
+        require(!chast::publish_staged_machine_state_file(file.value, staged, destination, &error),
+            "post-rename identity failure is reported after the destination has been published");
+        chast::discard_staged_machine_state_file(file.value, staged);
+        require(GetFileAttributesW(destination.c_str()) != INVALID_FILE_ATTRIBUTES,
+            "staged cleanup preserves the published recovery journal after post-rename verification failure");
+        CloseHandle(file.value); file.value = nullptr;
+        require(DeleteFileW(destination.c_str()) != FALSE, "remove only the isolated published-journal fixture");
+    }
+    {
+        StoreDirectory dir(++index);
         const auto path = chast::display_driver_lifecycle_pending_path();
         const auto baseline = driver_probe(chast::DisplayDriverAction::Stop, false);
         const auto operation_id = chast::new_display_driver_lifecycle_id(nullptr);
@@ -2108,6 +2162,23 @@ void uninstall_desktop_tests() {
         require(chast::encode_display_uninstall_topology(legacy, modern, nullptr) &&
             chast::decode_display_uninstall_topology(modern, decoded, nullptr) && decoded.desktop.has_boot_id && !decoded.desktop.boot_id,
             "a known zero boot counter remains distinct from a legacy missing counter");
+        auto paired = desktop;
+        paired.desktop.paired_authentication_id = 54321;
+        std::vector<uint8_t> cut3;
+        chast::DisplayUninstallTopology decoded_pair;
+        require(chast::encode_display_uninstall_topology(paired, cut3, nullptr) &&
+            chast::decode_display_uninstall_topology(cut3, decoded_pair, nullptr) &&
+            decoded_pair.desktop.authentication_id == desktop.desktop.authentication_id &&
+            decoded_pair.desktop.paired_authentication_id == paired.desktop.paired_authentication_id &&
+            decoded_pair.desktop == paired.desktop,
+            "CUT3 preserves both members of the verified linked-token identity pair");
+        auto legacy_full_token = desktop;
+        legacy_full_token.desktop.authentication_id = paired.desktop.paired_authentication_id;
+        std::vector<uint8_t> cut2_full;
+        require(chast::encode_display_uninstall_topology(legacy_full_token, cut2_full, nullptr) &&
+            chast::assess_display_uninstall_desktop(cut2_full, cut3, {L"monitor\\old"}).classification ==
+                chast::DisplayUninstallDesktopCheck::MatchesOriginal,
+            "a pre-upgrade CUT2 baseline written by the linked full token matches the verified CUT3 pair");
     }
 }
 struct CompensationFixture {
@@ -2699,7 +2770,7 @@ void compensation_custody_tests() {
         require(CreateProcessW(executable().c_str(), command.data(), nullptr, nullptr, FALSE,
             CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child), "launch isolated compensation parent");
         parent.value = child.hProcess; CloseHandle(child.hThread);
-        require(until([&] { return state->ready || WaitForSingleObject(parent.value, 0) == WAIT_OBJECT_0; }) && state->ready,
+        require(until([&] { return state->ready || WaitForSingleObject(parent.value, 0) == WAIT_OBJECT_0; }, 20000) && state->ready,
             "compensation parent reaches its handoff or safe-failure checkpoint");
         const bool has_work = scenario == L"normal" || scenario == L"descendant" || scenario == L"orphan" || scenario == L"drop-owner" || helper_crash;
         if (state->guardian) helper.value = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, state->guardian);
@@ -2762,7 +2833,7 @@ void compensation_custody_tests() {
 }
 bool execution_success(LONG scenario) {
     return scenario == 1 || scenario == 2 || scenario == 3 || scenario == 4 || scenario == 5 ||
-        scenario == 13 || scenario == 14 || scenario == 25;
+        scenario == 13 || scenario == 14 || scenario == 25 || scenario == 38;
 }
 int execution_owner() {
     Mapping map(map_name(), false); execution_test_mode = true;
@@ -2814,6 +2885,7 @@ void compensation_execution_tests() {
         {24,"external-start"},{25,"second-adapter"},{26,"intent-short-write"},{27,"drain-short-write"},{28,"confirm-short-write"},
         {29,"forged-worker-result"},{30,"worker-revalidation-failed"},{31,"ownership-after-effect"},{32,"failed-request-needs-restart"},
         {33,"context-after-effect"},{34,"invalid-worker-flags"},{35,"invalid-worker-submission"},
+        {38,"resume-failed-before-worker-start"},
         {36,"worker-exit-with-receipt"},{37,"failed-request-unknown-restart"}}) {
         const auto scenario = item.first;
         std::printf("\ncompensation execution %s\n", item.second);
@@ -2846,11 +2918,11 @@ void compensation_execution_tests() {
         require(CreateProcessW(executable().c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
             nullptr, nullptr, &startup, &child), "launch only an isolated compensation execution owner");
         parent.value = child.hProcess; CloseHandle(child.hThread);
-        require(until([&] { return state->ready || WaitForSingleObject(parent.value, 0) == WAIT_OBJECT_0; }) && state->ready,
+        require(until([&] { return state->ready || WaitForSingleObject(parent.value, 0) == WAIT_OBJECT_0; }, 20000) && state->ready,
             "owner reaches confirmed handoff or an unarmed timeout");
         if (state->guardian) helper.value = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, state->guardian);
         const bool before_worker = scenario == 21 || scenario == 22;
-        const bool has_api = scenario != 8 && scenario != 9 && scenario != 18 && scenario != 20 && scenario != 21 && scenario != 22 && scenario != 23 && scenario != 26 && scenario != 30;
+        const bool has_api = scenario != 8 && scenario != 9 && scenario != 18 && scenario != 20 && scenario != 21 && scenario != 22 && scenario != 23 && scenario != 26 && scenario != 30 && scenario != 38;
         if (before_worker) {
             require(until([] { return state->checkpoint == 1; }) && state->effect_observed != LONG(Phase::AdapterIntent) && !state->commands,
                 "worker creation remains suspended before the durable intent and no API can run");
@@ -2896,7 +2968,7 @@ void compensation_execution_tests() {
         require(f.source.lifecycle.value != INVALID_HANDLE_VALUE && f.source.compensation.value != INVALID_HANDLE_VALUE &&
             chast::load_display_driver_compensation_store(f.source.compensation.value, f.source.lifecycle.value, record, &f.source.error),
             "a fresh reader obtains the original bound compensation record after supervision releases");
-        const auto expected_phase = execution_success(scenario) || scenario == 11 ? Phase::AdapterConfirmed :
+        const auto expected_phase = scenario == 38 ? Phase::AdapterDrained : execution_success(scenario) || scenario == 11 ? Phase::AdapterConfirmed :
             scenario == 8 || scenario == 20 || scenario == 21 || scenario == 22 ? Phase::Authorized :
             scenario == 6 || scenario == 7 || scenario == 9 || scenario == 24 || scenario == 31 || scenario == 33 ? Phase::AdapterIntent : Phase::AdapterDrained;
         if (record.phase != expected_phase) std::printf("phase actual=%u expected=%u error=%s\n", UINT(record.phase), UINT(expected_phase), f.source.error.c_str());
@@ -2921,10 +2993,17 @@ void compensation_execution_tests() {
                 "crash after a device effect records actual exit status without inventing a request receipt");
             if (scenario == 23 || scenario == 30) require(record.execution.request.submission == Submission::NotSubmitted,
                 "worker revalidation refusal is durable and cannot be mistaken for a failed submitted request");
+            if (scenario == 38) require(record.execution.request.submission == Submission::WorkerNeverStarted &&
+                record.execution.worker_exit_code == chast::kDisplayCompensationWorkerNeverStartedExitCode,
+                "failed ResumeThread is recorded as a proven no-start instead of an unresolved intent");
         }
         uint32_t next = UINT32_MAX;
         const bool may_continue = chast::next_display_driver_compensation_adapter(record, next, &f.source.error);
-        if (record.phase == Phase::AdapterIntent || record.phase == Phase::AdapterDrained || scenario == 25) {
+        if (scenario == 38) {
+            require(record.phase == Phase::AdapterDrained && may_continue && next == record.adapter_index &&
+                !chast::display_adapter_execution_allows_confirmation(record.execution, &f.source.error),
+                "only the exact stage with a durable never-started receipt may be retried; it cannot be falsely confirmed");
+        } else if (record.phase == Phase::AdapterIntent || record.phase == Phase::AdapterDrained || scenario == 25) {
             require(!may_continue, "unknown actions and exhausted adapter plans cannot be replayed by the next-action selector");
             f.release_source();
             session_readers = {}; session_readers.observed = record.observation;
@@ -4835,7 +4914,7 @@ int wmain(int argc, wchar_t** argv) {
         if (argc > 1 && std::wstring(argv[1]) == L"--custody-invalid-version") return 2;
         if (argc > 1 && std::wstring(argv[1]) == L"--compensation-custody") {
             Mapping map(map_name(), false); InterlockedExchange(&state->guardian, GetCurrentProcessId());
-            if (state->effect_stage == 5) Sleep(5500);
+            if (state->effect_stage == 5) Sleep(15500);
             HANDLE lifecycle = nullptr;
             require(argc > 9 && chast::compensation_guard_detail::parse_inherited(argv[7], lifecycle), "custody child receives an inherited source journal");
             chast::DisplayDriverLifecycleState original; chast::DisplayUninstallTopology desktop;
@@ -4851,7 +4930,8 @@ int wmain(int argc, wchar_t** argv) {
                     "execution coordinator initializes simulated observations from its inherited journal");
                 session_readers = {}; session_readers.observed = record.observation;
             }
-            if (state->effect_stage == 4) ++compensation_live_context.boot_id;
+            if (state->effect_stage == 4 && !state->compensation_case && !state->desktop_case)
+                ++compensation_live_context.boot_id;
             std::wstring altered;
             if (state->effect_stage == 8) argv[5] = argv[4]; // duplicate Ready/Release values
             if (state->effect_stage == 9) {

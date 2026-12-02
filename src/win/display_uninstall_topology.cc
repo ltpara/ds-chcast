@@ -23,7 +23,12 @@ struct PackedUninstallTopologyV2 {
     PackedUninstallTopology original;
     UINT boot_id = 0, reserved = 0;
 };
-static_assert(sizeof(PackedUninstallTopologyV2) <= 65536);
+struct PackedUninstallTopologyV3 {
+    PackedUninstallTopology original;
+    UINT boot_id = 0, flags = 0; // bit 0: boot_id is present.
+    uint64_t paired_authentication_id = 0;
+};
+static_assert(sizeof(PackedUninstallTopologyV3) <= 65536);
 bool topology_fail(std::string* error, const char* text) {
     if (error) *error = text;
     return false;
@@ -55,12 +60,14 @@ bool read_token_context_impl(HANDLE token, DisplayUninstallDesktopContext& conte
 
     // A UAC full token and its linked filtered token can carry distinct token
     // AuthenticationIds while belonging to the same interactive logon. Store
-    // the filtered token's ID as the stable identity for both sides of that
-    // linked pair. A default token (no UAC pair) keeps its own ID.
-    if (elevation == TokenElevationTypeFull) {
+    // the limited token ID as canonical and retain the paired full-token ID in
+    // CUT3. This lets new records compare exactly across elevation state and
+    // lets legacy CUT1/CUT2 records match either verified member of the pair.
+    uint64_t paired_authentication_id = 0;
+    if (elevation == TokenElevationTypeFull || elevation == TokenElevationTypeLimited) {
         TOKEN_LINKED_TOKEN linked{};
         if (!GetTokenInformation(token, TokenLinkedToken, &linked, sizeof(linked), &bytes) || !linked.LinkedToken)
-            return topology_fail(error, "cannot resolve the filtered token for the uninstall desktop login");
+            return topology_fail(error, "cannot resolve the paired UAC token for the uninstall desktop login");
         struct LinkedClose { HANDLE value; ~LinkedClose() { if (value) CloseHandle(value); } } linked_close{linked.LinkedToken};
         TOKEN_ELEVATION_TYPE linked_elevation{};
         TOKEN_STATISTICS linked_statistics{};
@@ -71,7 +78,9 @@ bool read_token_context_impl(HANDLE token, DisplayUninstallDesktopContext& conte
             return topology_fail(error, "cannot measure the linked filtered-token owner");
         std::vector<BYTE> linked_user(linked_user_bytes);
         if (!GetTokenInformation(linked.LinkedToken, TokenElevationType, &linked_elevation, sizeof(linked_elevation), &bytes) ||
-            linked_elevation != TokenElevationTypeLimited ||
+            linked_elevation == elevation ||
+            (elevation == TokenElevationTypeFull && linked_elevation != TokenElevationTypeLimited) ||
+            (elevation == TokenElevationTypeLimited && linked_elevation != TokenElevationTypeFull) ||
             !GetTokenInformation(linked.LinkedToken, TokenStatistics, &linked_statistics, sizeof(linked_statistics), &bytes) ||
             !GetTokenInformation(linked.LinkedToken, TokenSessionId, &linked_session, sizeof(linked_session), &bytes) ||
             !GetTokenInformation(linked.LinkedToken, TokenUser, linked_user.data(), linked_user_bytes, &linked_user_bytes) ||
@@ -79,7 +88,14 @@ bool read_token_context_impl(HANDLE token, DisplayUninstallDesktopContext& conte
             !EqualSid(reinterpret_cast<TOKEN_USER*>(storage.data())->User.Sid,
                 reinterpret_cast<TOKEN_USER*>(linked_user.data())->User.Sid))
             return topology_fail(error, "linked filtered token does not match the uninstall user and session");
-        statistics = linked_statistics;
+        if (elevation == TokenElevationTypeFull) {
+            paired_authentication_id = (uint64_t(static_cast<uint32_t>(statistics.AuthenticationId.HighPart)) << 32) |
+                statistics.AuthenticationId.LowPart;
+            statistics = linked_statistics;
+        } else {
+            paired_authentication_id = (uint64_t(static_cast<uint32_t>(linked_statistics.AuthenticationId.HighPart)) << 32) |
+                linked_statistics.AuthenticationId.LowPart;
+        }
     } else if (elevation != TokenElevationTypeLimited && elevation != TokenElevationTypeDefault) {
         return topology_fail(error, "uninstall desktop token has an unsupported elevation type");
     }
@@ -91,6 +107,7 @@ bool read_token_context_impl(HANDLE token, DisplayUninstallDesktopContext& conte
     context.session_id = session_id;
     context.authentication_id = (uint64_t(static_cast<uint32_t>(statistics.AuthenticationId.HighPart)) << 32) |
         statistics.AuthenticationId.LowPart;
+    context.paired_authentication_id = paired_authentication_id;
     return context_valid(context) || topology_fail(error, "uninstall desktop login identity is invalid");
 }
 bool normalized_identity(const std::wstring& text, size_t capacity) {
@@ -214,33 +231,53 @@ bool display_uninstall_desktop_ready(const DisplayUninstallDesktopContext& conte
 bool encode_display_uninstall_topology(const DisplayUninstallTopology& snapshot,
     std::vector<uint8_t>& bytes, std::string* error) {
     bytes.clear();
-    auto packed = std::make_unique<PackedUninstallTopologyV2>();
+    auto packed = std::make_unique<PackedUninstallTopologyV3>();
     if (!pack_topology(snapshot, packed->original)) return topology_fail(error, "uninstall desktop snapshot is incomplete or invalid");
     const bool boot_bound = snapshot.desktop.has_boot_id;
-    if (boot_bound) {
+    const bool paired = snapshot.desktop.paired_authentication_id != 0;
+    if (paired) {
+        packed->original.magic = 0x43555433; // CUT3: boot evidence plus both verified linked-token IDs.
+        packed->flags = boot_bound ? 1u : 0u;
+        packed->boot_id = boot_bound ? snapshot.desktop.boot_id : 0;
+        packed->paired_authentication_id = snapshot.desktop.paired_authentication_id;
+        const auto* begin = reinterpret_cast<const uint8_t*>(packed.get());
+        bytes.assign(begin, begin + sizeof(*packed));
+    } else if (boot_bound) {
         packed->original.magic = 0x43555432; // CUT2: exact login plus successful-boot counter.
         packed->boot_id = snapshot.desktop.boot_id;
+        const auto* begin = reinterpret_cast<const uint8_t*>(packed.get());
+        bytes.assign(begin, begin + sizeof(PackedUninstallTopologyV2));
+    } else {
+        const auto* begin = reinterpret_cast<const uint8_t*>(&packed->original);
+        bytes.assign(begin, begin + sizeof(packed->original));
     }
-    const auto* begin = reinterpret_cast<const uint8_t*>(packed.get());
-    bytes.assign(begin, begin + (boot_bound ? sizeof(*packed) : sizeof(packed->original)));
     if (error) error->clear();
     return true;
 }
 bool decode_display_uninstall_topology(const std::vector<uint8_t>& bytes,
     DisplayUninstallTopology& snapshot, std::string* error) {
     snapshot = {};
-    const bool boot_bound = bytes.size() == sizeof(PackedUninstallTopologyV2);
-    if (!boot_bound && bytes.size() != sizeof(PackedUninstallTopology)) return topology_fail(error, "invalid uninstall desktop snapshot size");
-    auto storage = std::make_unique<PackedUninstallTopologyV2>();
+    const bool paired = bytes.size() == sizeof(PackedUninstallTopologyV3);
+    const bool boot_bound = paired || bytes.size() == sizeof(PackedUninstallTopologyV2);
+    if (!paired && !boot_bound && bytes.size() != sizeof(PackedUninstallTopology))
+        return topology_fail(error, "invalid uninstall desktop snapshot size");
+    auto storage = std::make_unique<PackedUninstallTopologyV3>();
     auto* packed = &storage->original;
     std::memcpy(storage.get(), bytes.data(), bytes.size());
-    if (packed->magic != (boot_bound ? 0x43555432u : 0x43555431u) || storage->reserved ||
+    const UINT expected_magic = paired ? 0x43555433u : boot_bound ? 0x43555432u : 0x43555431u;
+    const bool invalid_extension = paired
+        ? (storage->flags & ~1u) || !storage->paired_authentication_id ||
+            (!(storage->flags & 1u) && storage->boot_id)
+        : boot_bound && storage->flags;
+    if (packed->magic != expected_magic || invalid_extension ||
         packed->paths > 64 || packed->modes > 256 ||
         !std::memchr(packed->owner_sid, 0, sizeof(packed->owner_sid)))
         return topology_fail(error, "invalid uninstall desktop snapshot header");
     DisplayUninstallTopology candidate;
     candidate.desktop = {packed->owner_sid, packed->session_id, packed->authentication_id};
-    candidate.desktop.boot_id = storage->boot_id; candidate.desktop.has_boot_id = boot_bound;
+    candidate.desktop.boot_id = boot_bound ? storage->boot_id : 0;
+    candidate.desktop.has_boot_id = paired ? (storage->flags & 1u) != 0 : boot_bound;
+    candidate.desktop.paired_authentication_id = paired ? storage->paired_authentication_id : 0;
     candidate.layout.paths.assign(packed->path, packed->path + packed->paths);
     candidate.layout.modes.assign(packed->mode, packed->mode + packed->modes);
     for (UINT i = 0; i < packed->paths; ++i) {

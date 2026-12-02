@@ -7,12 +7,30 @@ namespace chast {
 struct DisplayUninstallDesktopContext {
     std::string owner_sid;
     uint32_t session_id = 0;
+    // Canonical UAC identity: AuthenticationId of the linked limited token.
     uint64_t authentication_id = 0;
     uint32_t boot_id = 0;
     // Zero is a possible counter value. Presence is explicit so legacy CUT1
     // evidence is never silently assigned the current boot's identity.
     bool has_boot_id = false;
-    bool operator==(const DisplayUninstallDesktopContext&) const = default;
+    // The paired full-token AuthenticationId, when this logon has a UAC pair.
+    // CUT3 stores both so CUT1/CUT2 records written by either elevation token
+    // can be compared without weakening identity to SID/session alone.
+    uint64_t paired_authentication_id = 0;
+    bool operator==(const DisplayUninstallDesktopContext& other) const {
+        if (owner_sid != other.owner_sid || session_id != other.session_id ||
+            boot_id != other.boot_id || has_boot_id != other.has_boot_id) return false;
+        if (authentication_id == other.authentication_id &&
+            paired_authentication_id == other.paired_authentication_id) return true;
+        // A legacy CUT1/CUT2 record contains only the token ID of the process
+        // that wrote it. Accept it only when that exact ID is one member of
+        // the current Windows-verified linked-token pair.
+        if (paired_authentication_id && !other.paired_authentication_id)
+            return other.authentication_id == authentication_id || other.authentication_id == paired_authentication_id;
+        if (!paired_authentication_id && other.paired_authentication_id)
+            return authentication_id == other.authentication_id || authentication_id == other.paired_authentication_id;
+        return false;
+    }
 };
 struct DisplayUninstallTopology {
     DisplayUninstallDesktopContext desktop;

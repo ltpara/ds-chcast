@@ -23,9 +23,9 @@ struct DisplayDriverRestoreBaseline {
     std::vector<VirtualDisplayAdapterRuntime> adapters;
     std::string package_sha256;
     std::string ownership_json;
-    // CUT2 contains the original active layout, exact CCD/PnP association and
-    // boot/login context, bound to this lifecycle's operation ID by CDL3 frames.
-    // Legacy CUT1 is readable but cannot authorize compensation writes.
+    // CUT3 contains the original active layout, exact CCD/PnP association,
+    // boot context and linked UAC token IDs, bound to this lifecycle's operation
+    // ID by CDL3 frames. CUT1/CUT2 remain readable; only CUT2 has boot evidence.
     std::vector<uint8_t> topology;
 };
 using DisplayDriverRuntimeReader = std::function<bool(const std::vector<std::wstring>&,

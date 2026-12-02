@@ -427,6 +427,10 @@ HANDLE create_staged_machine_state_file(const std::wstring& destination, std::ws
 }
 void discard_staged_machine_state_file(HANDLE file, const std::wstring& staged) {
     if (file && file != INVALID_HANDLE_VALUE) {
+        // The handle follows a successful rename. Only mark it for deletion
+        // while it still names the temporary stage; otherwise it may now be
+        // the sole authoritative recovery journal at its published path.
+        if (!identity_matches(file, staged, nullptr)) return;
         FILE_DISPOSITION_INFO disposition{TRUE};
         SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition));
     } else if (!staged.empty()) {
@@ -443,9 +447,13 @@ bool publish_staged_machine_state_file(HANDLE file, const std::wstring& staged,
     rename->RootDirectory = nullptr;
     rename->FileNameLength = static_cast<DWORD>(destination.size() * sizeof(wchar_t));
     std::copy(destination.c_str(), destination.c_str() + destination.size() + 1, rename->FileName);
-    if (!SetFileInformationByHandle(file, FileRenameInfo, rename, static_cast<DWORD>(storage.size())) ||
-        !identity_matches(file, destination, error))
+    if (!SetFileInformationByHandle(file, FileRenameInfo, rename, static_cast<DWORD>(storage.size())))
         return fail(error, "cannot atomically publish the staged journal without replacing existing recovery state");
+    // From this point the handle names the authoritative destination. A failed
+    // post-rename identity check must never route callers through staged-file
+    // cleanup, which would mark the newly published recovery journal for delete.
+    if (!identity_matches(file, destination, error))
+        return fail(error, "the recovery journal was renamed into place but its published identity could not be verified; preserve it");
     return true;
 }
 bool make_ack(DisplayDriverLifecycleAcknowledgment& ack, std::string* error) {
@@ -1075,13 +1083,16 @@ bool display_adapter_execution_result_valid(const DisplayAdapterExecutionResult&
         return !result.worker_exit_known && !result.worker_exit_code && !result.receipt_valid && empty_request;
     if (!result.worker_exit_known && result.worker_exit_code) return false;
     if (!result.receipt_valid) return empty_request;
-    if (!result.worker_exit_known || result.worker_exit_code || (request.restart_required && !request.install_flags_known)) return false;
+    if (!result.worker_exit_known || (request.restart_required && !request.install_flags_known)) return false;
     switch (request.submission) {
-    case Submission::NotSubmitted: return !request.install_flags_known && !request.restart_required;
-    case Submission::Submitted: return !request.system_error && request.install_flags_known && !request.restart_required;
-    case Submission::SubmissionFailed: return true; // Preserve even an unhelpful zero OS error.
-    case Submission::RestartRequired: return !request.system_error && request.install_flags_known && request.restart_required;
-    case Submission::ResultUnknown: return !request.install_flags_known && !request.restart_required;
+    case Submission::NotSubmitted: return !result.worker_exit_code && !request.install_flags_known && !request.restart_required;
+    case Submission::WorkerNeverStarted:
+        return result.worker_exit_code == kDisplayCompensationWorkerNeverStartedExitCode &&
+            !request.system_error && !request.install_flags_known && !request.restart_required;
+    case Submission::Submitted: return !result.worker_exit_code && !request.system_error && request.install_flags_known && !request.restart_required;
+    case Submission::SubmissionFailed: return !result.worker_exit_code; // Preserve even an unhelpful zero OS error.
+    case Submission::RestartRequired: return !result.worker_exit_code && !request.system_error && request.install_flags_known && request.restart_required;
+    case Submission::ResultUnknown: return !result.worker_exit_code && !request.install_flags_known && !request.restart_required;
     default: return false;
     }
 }
@@ -1105,12 +1116,14 @@ bool display_desktop_execution_result_valid(const DisplayDesktopExecutionResult&
     if (!result.recorded) return !result.worker_exit_known && !result.worker_exit_code && !result.receipt_valid && empty;
     if (!result.worker_exit_known && result.worker_exit_code) return false;
     if (!result.receipt_valid) return empty;
-    if (!result.worker_exit_known || result.worker_exit_code) return false;
+    if (!result.worker_exit_known) return false;
     switch (request.submission) {
-    case Submission::NotSubmitted: return true;
+    case Submission::NotSubmitted: return !result.worker_exit_code;
+    case Submission::WorkerNeverStarted:
+        return result.worker_exit_code == kDisplayCompensationWorkerNeverStartedExitCode && !request.system_error;
     case Submission::AlreadyRestored:
-    case Submission::Submitted: return !request.system_error;
-    case Submission::SubmissionFailed: return request.system_error != ERROR_SUCCESS;
+    case Submission::Submitted: return !result.worker_exit_code && !request.system_error;
+    case Submission::SubmissionFailed: return !result.worker_exit_code && request.system_error != ERROR_SUCCESS;
     default: return false;
     }
 }
@@ -1128,7 +1141,9 @@ using Phase = DisplayDriverCompensationPhase;
 constexpr UINT kCompensationMagicV1 = 0x43444331; // Historical CDC1 is observation-only.
 constexpr UINT kCompensationMagicV2 = 0x43444332; // CDC2 retains adapter request evidence.
 constexpr UINT kCompensationMagic = 0x43444333; // CDC3 also retains output/layout request evidence.
-constexpr uint64_t kMaxFrames = 1 + 3 * 16 + 3 + 3 + 1;
+// Each adapter and desktop stage may carry one durable, coordinator-proved
+// never-started receipt followed by one safe same-stage retry.
+constexpr uint64_t kMaxFrames = kMaxDisplayDriverCompensationFrames;
 struct CompensationFrameV1 {
     UINT magic = kCompensationMagicV1, bytes = sizeof(CompensationFrameV1);
     uint64_t sequence = 0, previous_checksum = 0, lifecycle_checksum = 0;
@@ -1320,7 +1335,8 @@ bool validate_frame(const CompensationFrame& frame, const CompensationFrame* pre
              std::memcmp(&frame.desktop_execution, &previous->desktop_execution, sizeof(frame.desktop_execution)))) ||
         ((frame.phase == Phase::OutputsDrained || frame.phase == Phase::OutputsConfirmed) && desktop.receipt_valid &&
          desktop.request.submission != DisplayLayoutRestoreSubmission::NotSubmitted &&
-         desktop.request.submission != DisplayLayoutRestoreSubmission::AlreadyRestored))
+          desktop.request.submission != DisplayLayoutRestoreSubmission::AlreadyRestored &&
+          !(frame.phase == Phase::OutputsDrained && desktop.request.submission == DisplayLayoutRestoreSubmission::WorkerNeverStarted)))
         return fail(error, "output/layout request evidence is missing, changed or incompatible with its phase");
     DisplayUninstallTopology original_desktop;
     if (!decode_display_uninstall_topology(original.restore_baseline.topology, original_desktop, error) ||
@@ -1354,6 +1370,10 @@ bool validate_frame(const CompensationFrame& frame, const CompensationFrame* pre
     const bool next_action = before == Phase::Authorized || before == Phase::AdapterConfirmed;
     const bool transition =
         (next_action && remaining && after == Phase::AdapterIntent && frame.adapter_index == next_index) ||
+        (before == Phase::AdapterDrained && after == Phase::AdapterIntent &&
+            previous->execution.recorded && previous->execution.receipt_valid &&
+            previous->execution.submission == static_cast<UINT>(DisplayAdapterRestoreSubmission::WorkerNeverStarted) &&
+            frame.adapter_index == previous->adapter_index && frame.adapter_index == next_index) ||
         (next_action && !remaining && after == Phase::OutputsIntent) ||
         (before == Phase::AdapterIntent && after == Phase::AdapterDrained && frame.adapter_index == previous->adapter_index) ||
         (before == Phase::AdapterDrained && after == Phase::AdapterConfirmed && frame.adapter_index == previous->adapter_index) ||
@@ -1361,9 +1381,14 @@ bool validate_frame(const CompensationFrame& frame, const CompensationFrame* pre
         (before == Phase::OutputsDrained && after == Phase::OutputsConfirmed) ||
         (before == Phase::OutputsDrained && after == Phase::OutputsIntent &&
             previous->desktop_execution.recorded && previous->desktop_execution.receipt_valid &&
-            previous->desktop_execution.submission == static_cast<UINT>(DisplayLayoutRestoreSubmission::NotSubmitted) &&
+            (previous->desktop_execution.submission == static_cast<UINT>(DisplayLayoutRestoreSubmission::NotSubmitted) ||
+             previous->desktop_execution.submission == static_cast<UINT>(DisplayLayoutRestoreSubmission::WorkerNeverStarted)) &&
             !previous->desktop_execution.system_error) ||
         (before == Phase::OutputsConfirmed && after == Phase::LayoutIntent) ||
+        (before == Phase::LayoutDrained && after == Phase::LayoutIntent &&
+            previous->desktop_execution.recorded && previous->desktop_execution.receipt_valid &&
+            previous->desktop_execution.submission == static_cast<UINT>(DisplayLayoutRestoreSubmission::WorkerNeverStarted) &&
+            !previous->desktop_execution.system_error) ||
         (before == Phase::LayoutIntent && after == Phase::LayoutDrained) ||
         (before == Phase::LayoutDrained && after == Phase::LayoutConfirmed) ||
         (before == Phase::LayoutConfirmed && after == Phase::RollbackVerified);
@@ -1895,7 +1920,7 @@ bool decode(const Record& record, DisplayDriverRecoveryBinding& binding, std::st
     binding = {};
     if (record.magic != 0x43444231 || record.bytes != sizeof(record) || record.reference_bytes != sizeof(record.reference) ||
         record.reserved || record.checksum != checksum(record) || record.operation[32] || record.decision[32] ||
-        !hex_id(record.operation) || !hex_id(record.decision) || !record.sequence || record.sequence > 56 ||
+        !hex_id(record.operation) || !hex_id(record.decision) || !record.sequence || record.sequence > kMaxDisplayDriverCompensationFrames ||
         !std::memchr(record.actor, 0, sizeof(record.actor)) || !std::memchr(record.authorized_at, 0, sizeof(record.authorized_at)) ||
         !valid_timestamp(record.authorized_at) || record.lifecycle.reserved || record.compensation.reserved ||
         !record.lifecycle.bytes || record.compensation.bytes != record.sequence * sizeof(compensation_detail::CompensationFrame))
