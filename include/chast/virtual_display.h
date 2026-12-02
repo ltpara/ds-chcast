@@ -368,6 +368,7 @@ enum class VdisplayAction {
     CreateRecoveryPlan,
     ReviewRecoveryPlan,
     ApproveRecoveryPlan,
+    VerifyRecoveryPlan,
 };
 
 struct VdisplayCommand {
@@ -400,7 +401,8 @@ struct VdisplayCommand {
 // create-recovery-plan requires an operation, a complete layout target and
 // explicit dispositions/targets for each active source; its output remains
 // pending until separately reviewed and approved. approve-recovery-plan
-// requires --sha256 with its full displayed hash.
+// requires --sha256 with its full displayed hash. verify-recovery-plan runs
+// only approved read-only verification actions and leaves source journals pending.
 VdisplayCommand parse_vdisplay_command(const std::vector<std::wstring>& args);
 
 // Runs a parsed command, logs one line per step and returns the documented

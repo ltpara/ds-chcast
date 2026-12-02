@@ -5984,6 +5984,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                         L"--vdisplay finalize-compensation --operation <事务ID>  续接已验证恢复结果的归档（需要原管理员）\n"
                         L"--vdisplay review-recovery-plan [--log <文件>]  只读查看待处理的多事务恢复计划（需要管理员，完整计划写入日志）\n"
                         L"--vdisplay approve-recovery-plan --sha256 <完整哈希> [--log <文件>]  明确批准审阅过的计划，不会执行恢复动作（需要管理员）\n"
+                        L"--vdisplay verify-recovery-plan [--log <文件>]  验证已批准计划中的只读步骤；源事务仍保持待处理，不执行设备写入（需要管理员）\n"
                         L"--firewall <端口> [隧道端口]  添加防火墙规则（含局域网发现 21129/UDP，需要管理员）"),
                         window_title(), MB_OK | MB_ICONINFORMATION);
             LocalFree(argv);

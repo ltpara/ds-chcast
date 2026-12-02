@@ -171,12 +171,17 @@ void display_recovery_coordinator_journal_tests() {
 
     using Record = chast::DisplayRecoveryCoordinatorRecordKind;
     for (uint32_t action = 1; action <= plan.actions.size(); ++action) {
+        const auto kind = plan.actions[action - 1].kind;
+        const auto receipt = kind == chast::DisplayRecoveryCoordinatorActionKind::VerifyLayout ||
+                kind == chast::DisplayRecoveryCoordinatorActionKind::VerifyRuntimeMode ||
+                kind == chast::DisplayRecoveryCoordinatorActionKind::VerifySavedMode
+            ? Record::ObservationReceipt : Record::WorkerReceipt;
         require(chast::append_display_recovery_coordinator_record(journal, Record::ActionIntent, action, {0x11}, &error),
             "append the next exact-plan action intent");
         require(!chast::append_display_recovery_coordinator_record(journal, Record::EffectConfirmed, action, {0x33}, &error),
-            "reject effect confirmation before a worker receipt");
-        require(chast::append_display_recovery_coordinator_record(journal, Record::WorkerReceipt, action, {0x22}, &error),
-            "append a structurally valid worker receipt after intent");
+            "reject effect confirmation before the action-specific receipt");
+        require(chast::append_display_recovery_coordinator_record(journal, receipt, action, {0x22}, &error),
+            "append the receipt kind required for the action after intent");
         require(chast::append_display_recovery_coordinator_record(journal, Record::EffectConfirmed, action, {0x33}, &error),
             "append independent-effect confirmation after the receipt");
     }

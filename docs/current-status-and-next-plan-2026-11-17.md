@@ -1,6 +1,8 @@
-2026-12-03 多事务恢复当前状态：CCO1/CCOJ1 持久计划与进度、CCOA1 精确计划哈希管理员批准、只读审阅入口已完成；本轮新增 reservation 驱动的 CCO1 计划生成器与 `create-recovery-plan` CLI。命令从固定活动日志读取事务 ID，要求操作者逐项选择布局目标、每个源日志 disposition，以及 runtime/saved mode 各自的 original/current 目标；生成时双样本读取当前 CCD 与 CPM1 两个 plane，校验 CDB1/source binding，再构造串行动作 DAG 并原子发布待审计划。CLI 当前支持明确选择卸载基线或当前布局；生成器 API 还接受唯一映射的 CVD6 快照。目标输出集合必须与现状完全一致，缺失 PnP 输出、新 adapter 身份或不完整映射均拒绝，不声称可重建。计划生成和批准都不执行设备动作。
+2026-12-03 多事务恢复当前状态：CCO1/CCOJ1 持久计划与进度、CCOA1 精确计划哈希管理员批准、只读审阅入口、reservation 驱动计划生成器与 `create-recovery-plan` CLI 已完成；新增 `verify-recovery-plan` 只读执行入口。它只接受已批准且全部为布局/模式验证节点的计划，逐动作复核 source binding，分别持久化两轮相同的只读观察收据与 EffectConfirmed，可从 Intent 或 ObservationReceipt 中断后安全重试；含任何写设备动作的计划在追加进度前拒绝。该能力不调用显示/注册表写入，且不会归档或结束源事务，pending gate 继续有效。
 
 Windows Release `chast-host`、`chast-display-installer-test`、`chast-virtual-display-test` 构建通过；最终关联 CTest **8/8 PASS，100.72 秒**（含 display installer、compensation、全部 coordinator 子项及 virtual display CLI），planner 专项覆盖 **12/12 场景，0.59 秒**。测试使用隔离日志、合成布局和 fake backend，未操作真实显示、驱动、注册表、SCM 或真实 ProgramData。专题见[计划审阅与生成记录](display-recovery-coordinator-review-2026-12-03.md)。
+
+只读 verifier 本轮 Windows Release 构建通过；新增 `display_recovery_coordinator_verify` 与 `virtual_display` **2/2 PASS**，覆盖 Intent/ObservationReceipt 中断续接和写动作拒绝；受影响完整关联 CTest **9/9 PASS，101.22 秒**。下一步继续获批写动作的 helper 交接与设备效果确认。
 
 当前仍未实现获批计划执行器、helper 能力交接、崩溃接班和设备动作效果独立确认；CCOJ1 opaque receipt 不能证明设备动作或效果发生。USBMMIDD 对已删除 PnP 实例的精确重建能力、新 adapter LUID 身份映射、跨启动裁决、实机恢复及 W1/W5 门禁继续待。H01 真实签名验收需要本机当前没有的发布证书和签名映像，不阻断隔离协调器开发。
 

@@ -1,4 +1,4 @@
-2026-12-03 当前执行入口：分支 `codex/complete-workspace-2026-11-20`，代码 HEAD `634553e`，本轮实现和文档尚在工作区。CCO1/CCOJ1、CCOA1、只读审阅/明确批准，以及 reservation 驱动的 CCO1 计划生成器和 `create-recovery-plan` CLI 已实现。生成要求显式完整布局目标、runtime/saved mode 分别选择及全部源 disposition；reservation 双样本观察、CDB1 重验、严格输出集合匹配后发布 pending 计划。CLI 当前支持 current/baseline 布局；缺失 PnP 输出、身份变化或映射不全时拒绝。最终关联 CTest **8/8 PASS，100.72 秒**；planner 专项 **12/12 场景，0.59 秒**。生成和批准都不执行设备动作。证据见[计划审阅与生成专题](display-recovery-coordinator-review-2026-12-03.md)。获批计划执行器、helper 接班、设备动作效果证明、USBMMIDD 精确重建、adapter LUID 变化映射、真实环境和 W1/W5 门禁仍待；H01 真实签名验收仍需发布证书/签名映像。
+2026-12-03 当前执行入口：分支 `codex/complete-workspace-2026-11-20`，基线 HEAD `d8475d1`；只读 approved-plan verifier 与文档现处于工作区。CCO1/CCOJ1、CCOA1、计划生成、审阅、精确哈希批准均已实现；`verify-recovery-plan` 只运行纯验证动作，按 CCOJ1 `ObservationReceipt`/`EffectConfirmed` 续接并明确保留源 pending gate，写动作计划在记进度前拒绝。受影响完整关联 CTest **9/9 PASS，101.22 秒**。获批写动作执行器、helper 接班与崩溃恢复、设备动作/效果证明、USBMMIDD 精确重建、adapter LUID 变化映射、真实环境和 W1/W5 门禁仍待；H01 真实签名验收仍需发布证书/签名映像。详见[专题记录](display-recovery-coordinator-review-2026-12-03.md)。
 
 最近执行顺序：实现获批计划的独立 helper 能力交接、进程失效后的安全接班及设备效果独立确认；先完成隔离故障注入，再讨论可回滚 Windows 环境中的真实驱动/显示、权限、身份变化与重启验收。任何证据不完整时保留 pending，不启动活动多事务恢复。
 

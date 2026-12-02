@@ -16,6 +16,18 @@ bool fail(std::string* error, const char* message) {
     return false;
 }
 
+DisplayRecoveryCoordinatorRecordKind receipt_kind(
+    DisplayRecoveryCoordinatorActionKind action) {
+    switch (action) {
+    case DisplayRecoveryCoordinatorActionKind::VerifyLayout:
+    case DisplayRecoveryCoordinatorActionKind::VerifyRuntimeMode:
+    case DisplayRecoveryCoordinatorActionKind::VerifySavedMode:
+        return DisplayRecoveryCoordinatorRecordKind::ObservationReceipt;
+    default:
+        return DisplayRecoveryCoordinatorRecordKind::WorkerReceipt;
+    }
+}
+
 bool sha256(const uint8_t* data, size_t size, std::array<uint8_t, kDigestBytes>& digest) {
     BCRYPT_ALG_HANDLE algorithm = nullptr;
     BCRYPT_HASH_HANDLE hash = nullptr;
@@ -186,10 +198,10 @@ bool validate_records(const DisplayRecoveryCoordinatorPlan& plan,
             record.previous_record_sha256 != previous || record.payload.size() > kDisplayRecoveryCoordinatorMaxRecordPayloadBytes)
             return fail(error, "CCOJ1 record sequence, action binding, hash chain, or payload size is invalid");
         const auto expected_kind = stage == 0 ? DisplayRecoveryCoordinatorRecordKind::ActionIntent :
-            stage == 1 ? DisplayRecoveryCoordinatorRecordKind::WorkerReceipt :
+            stage == 1 ? receipt_kind(plan.actions[action_index].kind) :
                 DisplayRecoveryCoordinatorRecordKind::EffectConfirmed;
         if (record.kind != expected_kind || record.payload.empty())
-            return fail(error, "CCOJ1 action must advance Intent, worker receipt, then effect confirmation");
+            return fail(error, "CCOJ1 action must advance Intent, its action-kind-specific receipt, then effect confirmation");
         std::array<uint8_t, kDigestBytes> digest{};
         if (!record_hash(record, digest) || digest != record.record_sha256)
             return fail(error, "CCOJ1 record digest is invalid");
@@ -234,7 +246,7 @@ bool append_display_recovery_coordinator_record(DisplayRecoveryCoordinatorJourna
     const size_t action_index = journal.records.size() / 3;
     const uint32_t stage = static_cast<uint32_t>(journal.records.size() % 3);
     const auto expected_kind = stage == 0 ? DisplayRecoveryCoordinatorRecordKind::ActionIntent :
-        stage == 1 ? DisplayRecoveryCoordinatorRecordKind::WorkerReceipt :
+        stage == 1 ? receipt_kind(plan.actions[action_index].kind) :
             DisplayRecoveryCoordinatorRecordKind::EffectConfirmed;
     if (kind != expected_kind || action_id != plan.actions[action_index].id || payload.empty())
         return fail(error, "CCOJ1 append would skip or reorder an action state transition");

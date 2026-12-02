@@ -1043,6 +1043,9 @@ void test_vdisplay_cli() {
     check(command.error.empty() && command.action == chast::VdisplayAction::ApproveRecoveryPlan &&
         command.recovery_plan_sha256 == std::string(64, 'a'),
         "coordinator approval requires the full explicitly reviewed plan hash");
+    command = chast::parse_vdisplay_command({L"verify-recovery-plan"});
+    check(command.error.empty() && command.action == chast::VdisplayAction::VerifyRecoveryPlan,
+        "coordinator verification has a dedicated no-argument action");
     command = chast::parse_vdisplay_command({L"create-recovery-plan", L"--operation", operation,
         L"--layout-target", L"baseline", L"--topology-disposition", L"restore",
         L"--mode-disposition", L"restore", L"--runtime-target", L"original",
@@ -1068,6 +1071,7 @@ void test_vdisplay_cli() {
         {L"approve-recovery-plan"}, {L"approve-recovery-plan", L"--sha256", full_hash, L"--sha256", full_hash},
         {L"approve-recovery-plan", L"--sha256", std::wstring(64, L'A')},
         {L"approve-recovery-plan", L"--sha256", std::wstring(63, L'a')},
+        {L"verify-recovery-plan", L"--operation", operation},
         {L"create-recovery-plan"},
         {L"create-recovery-plan", L"--operation", operation},
         {L"create-recovery-plan", L"--operation", operation, L"--layout-target", L"wanted"},

@@ -28,6 +28,10 @@ chast-host.exe --vdisplay create-recovery-plan --operation <32位小写ID> --lay
 
 目标输出集合必须与当前活动 CCD 完全一致；不接受缺失、额外、重复或 adapter LUID 不一致的输出，因为精确 PnP 重建与跨 LUID 身份证明尚未实现。计划生成后仅供审阅/批准，批准仍不执行动作。最终 Windows Release 关联 CTest **8/8 PASS，100.72 秒**；planner 专项覆盖 **12/12 场景，0.59 秒**。测试只使用隔离日志、合成布局和 fake backend。
 
-随后仍需实现获批计划的独立执行者能力交接、helper 崩溃后的安全接班和每个设备动作的独立结果确认。当前 opaque worker receipt 不能证明动作或设备效果真实发生；计划 codec、journal 和 CCOA1 都不执行设备操作。
+2026-12-03 新增已批准计划的只读验证执行器：`chast-host.exe --vdisplay verify-recovery-plan` 重新发现固定 pending 计划、取得精确联合 reservation、重新打开计划并验证 CCOA1；仅接受全部由 `VerifyLayout`、`VerifyRuntimeMode`、`VerifySavedMode` 组成的 DAG。每个动作前复核 source binding，以两轮相同的布局/模式双样本观察分别追加 `ObservationReceipt` 与 `EffectConfirmed`，允许在 Intent 或 ObservationReceipt 后中断并从只读观察安全续接。出现任何写设备或 PnP 动作就先行拒绝；没有调用显示/模式写接口，源日志和 pending gate 仍保持活动。
+
+Windows Release `chast-host` 与 installer test 构建通过；新增 verifier 故障注入及 CLI 回归 **2/2 PASS**，受影响的完整关联 CTest **9/9 PASS，101.22 秒**。隔离测试覆盖 Intent 后续接、ObservationReceipt 持久后读取中断再续接、精确逐动作证据链、写动作计划零进度拒绝，以及 fake mode backend 写计数为零。此 `ObservationReceipt` 是只读观察证据，不是独立 worker 或写动作回执；获批计划的写动作执行者、真实 helper 能力交接、崩溃接班和设备效果确认仍未实现。
+
+下一步仍需实现获批写动作的独立执行者能力交接、helper 崩溃后的安全接班和每个设备动作的独立结果确认。当前 opaque worker receipt 不能单独证明动作或设备效果真实发生；计划 codec、journal 和 CCOA1 自身不执行设备操作。
 
 适配器重启后的新 LUID 与旧身份映射、usbmmidd 对已删除 PnP 输出的精确重建能力、跨启动人工裁决、真实 Windows 显示/驱动/ACL/UAC/SCM/重启验收，以及 W1/W5 发布门禁仍待。H01 签名正向验收需要用户目前没有的真实发布证书和签名映像；该限制不阻碍隔离协调器开发。
