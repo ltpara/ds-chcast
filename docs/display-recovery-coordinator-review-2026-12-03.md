@@ -47,3 +47,5 @@ Windows Release `chast-host` 与 `chast-display-installer-test` 构建通过，�
 当前下一步：覆盖生产 helper 在设备提交前退出、提交结果不确定及 coordinator/helper 交界处回执丢失的隔离故障注入；实现获批 runtime/saved mode 写入、adapter LUID 变化映射、精确 PnP 输出重建及源事务最终归档。随后在专门可回滚环境验收真实布局恢复及 Windows 显示/驱动/ACL/UAC/SCM/重启路径，并完成 W1/W5 发布门禁。H01 签名正向验收因缺少真实发布证书和签名映像暂不可做，但不阻碍隔离开发。
 
 2026-12-03 helper 超时清理回退：生产等待函数在专属 Job 的 `TerminateJobObject` 失败时，改为直接 `TerminateProcess`，并记录 Job、进程终止及排空阶段的 Win32 错误；等待失败仍保留可重试 pending。超时专项保留 Job 终止成功场景，另用非 Job 事件句柄触发 Job 终止失败，确认直接进程终止后子进程排空且退出码为 92。Release `chast-host` 与 installer test 构建通过；关联 CTest **16/16 PASS，148.84 秒**。测试只运行隔离等待子进程，没有执行显示或驱动写入；真实 helper 提交结果不确定与跨进程崩溃接班仍待后续故障注入。
+
+2026-12-03 真实 helper 提交前退出接入：在隔离计划执行测试中调用生产 helper 启动器与 `chast-display-guard.exe`，故意提交零计划摘要，helper 在任何显示 API 或 `SetDisplayConfig` 前返回 `ERROR_INVALID_DATA`。测试确认 helper 进程身份/拒绝回执有效、真实桌面捕获字节前后相同、协调器只持久化 `ActionIntent`，外部第三态保持拒绝，回到精确前置状态后可安全重试并完成。Release installer test 构建通过，`display_recovery_coordinator_execute` 与 `display_recovery_coordinator_helper_handoff` **2/2 PASS**。这证明拒绝路径及 pending 续接，不覆盖真实提交后异常退出的 CCD 效果。

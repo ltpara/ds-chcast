@@ -2,6 +2,8 @@
 
 下一步：覆盖生产 helper 在设备提交前退出、提交结果不确定及 coordinator/helper 交界处回执丢失的隔离故障注入；实现获批 runtime/saved mode 写入、adapter LUID 变化映射、精确 PnP 输出重建和源事务最终归档，再在可回滚 Windows 环境验收真实布局恢复与显示/驱动/ACL/UAC/SCM/重启路径，并完成 W1/W5 发布门禁。证据不完整时保留 pending，不启动未验证的活动多事务恢复。
 
+2026-12-03 后续验证：把真实 `chast-display-guard.exe` 子进程接入协调器的隔离执行测试。helper 收到无效计划摘要后在任何显示 API 或写入前以 `ERROR_INVALID_DATA` 拒绝；活动桌面捕获前后字节一致，协调器日志只保留一条可接手的 `ActionIntent`，外部第三态不会重放，恢复到原前置状态后可继续完成。Release installer test 构建通过，`display_recovery_coordinator_execute` 与真实 helper handoff **2/2 PASS**。该用例没有执行显示写入；helper 写入后进程退出及提交结果不确定仍待故障注入。
+
 2026-11-29 Windows 虚拟显示缩容恢复推进：`enableidd 0` 使用独立 **CDD1** 删除日志，逐步保存完整 PnP 清单和安装器进程树结束证据；只有恰好一个 PnP 实例消失且相应 CCD 活动目标不再出现，删除才算确认。扫描不完整、执行结果未知或活动目标仍在时保留 pending；恢复重试再次核验 CCD，避免已删设备的旧确认过期。拓扑记录升级为 **CVD6**，保存有界有符号输出数量变化，继续读取旧 CVD5。缩容接入拓扑守护；由于 usbmmidd 数量接口不能重建已删除的 PnP 实例，失败恢复只恢复仍可用的布局，不宣称完整回滚。定向 CTest **3/3 PASS，79.64 秒**（display_installer、virtual_display_probe、display_topology_recovery），四个 Windows Release 目标及完整 `build/root` Release 构建通过；Flutter analyze 无问题、Flutter 测试 **1154 项通过**，Go `./...` 全通过；详见[精确删除恢复记录](display-removal-recovery-2026-11-29.md)。真实驱动/显示、stop/remove 包级部分失败回滚、跨会话与系统重启验收仍待；C02/H02 未整体完成。以下为此前阶段记录。
 
 2026-11-29 驱动卸载共同事务再推进：未知 stop/remove 命令经稳定完整清单管理员审计裁决后，CDP4 现把 CDL1 operation ID 持久写入每条命令帧，并在创建、追加、恢复、裁决重试时核对 ID 与阶段；新 durable stop/remove 必须绑定生命周期。CDP1–CDP3 的普通历史结果继续兼容；旧 CDP3 未知卸载若对应 CDL1 pending 因没有绑定 ID 将 fail-closed，并已有拒绝迁移回归。Release 三目标构建成功，定向 `display_installer`、`virtual_display` **2/2 PASS，17.17 秒**。下一步为真实可回滚驱动/服务及跨会话/重启/ACL 验收，并设计 stop 成功、remove 失败补偿；未提交/推送。详见[卸载生命周期专题](display-driver-lifecycle-2026-11-28.md)。

@@ -144,7 +144,8 @@ void display_recovery_coordinator_execute_tests() {
         }
     }
 
-    const auto run_layout_case = [&](unsigned fixture_id, bool lose_receipt_after_write) {
+    const auto run_layout_case = [&](unsigned fixture_id, bool lose_receipt_after_write,
+        bool real_helper_rejects_before_submit = false) {
         CompensationBindingFixture fixture(fixture_id);
         bind_both_recovery_dependencies(fixture);
         auto& source = fixture.prepared.source;
@@ -220,6 +221,25 @@ void display_recovery_coordinator_execute_tests() {
             ++launches;
             require(action_id == 1 && approved_target == target,
                 "worker capability names the exact first action and approved target");
+            if (real_helper_rejects_before_submit) {
+                std::array<uint8_t, 32> plan_digest{}, action_digest{}, wrong_precondition{};
+                action_digest.fill(0x62);
+                wrong_precondition.fill(0xa5);
+                std::vector<uint8_t> real_before, real_after;
+                const bool captured_before = chast::capture_display_uninstall_topology(real_before, detail);
+                const bool helper_completed = chast::launch_display_recovery_coordinator_layout_worker(
+                    approved_target, plan_digest, action_digest, action_id, wrong_precondition, receipt, detail);
+                const std::string helper_error = detail ? *detail : std::string();
+                const bool captured_after = chast::capture_display_uninstall_topology(real_after, detail);
+                require(captured_before && !helper_completed && captured_after && real_before == real_after &&
+                    receipt.process_id != 0 &&
+                    (receipt.process_created.dwLowDateTime != 0 || receipt.process_created.dwHighDateTime != 0) &&
+                    receipt.result == chast::DisplayRecoveryCoordinatorWorkerResult::Rejected &&
+                    receipt.exit_code == 6 && receipt.system_error == ERROR_INVALID_DATA,
+                    "real supervised helper rejects an invalid capability before display access or submission");
+                if (detail) *detail = helper_error;
+                return false;
+            }
             if (lose_receipt_after_write) {
                 current = target;
                 if (detail) *detail = "simulated coordinator loss after the device effect";
@@ -235,27 +255,36 @@ void display_recovery_coordinator_execute_tests() {
         };
 
         chast::DisplayRecoveryCoordinatorExecutionResult result;
+        if (real_helper_rejects_before_submit) {
+            require(!chast::execute_display_recovery_coordinator_plan(*reservation, store.value,
+                    result, &error, hooks),
+                "keep the approved action pending when the real helper exits before submission");
+        }
         if (lose_receipt_after_write) {
             require(chast::execute_display_recovery_coordinator_plan(*reservation, store.value,
                     result, &error, hooks) && result.complete && result.completed_actions == 2,
                 "adopt an exact target observed after helper exit even when its process receipt was lost");
         } else {
-            hooks.launch_layout_worker = [&](const std::vector<uint8_t>&,
-                const std::array<uint8_t, 32>&, const std::array<uint8_t, 32>&, uint32_t,
-                const std::array<uint8_t, 32>&,
-                chast::DisplayRecoveryCoordinatorWorkerReceipt&, std::string* detail) {
-                ++launches;
-                if (detail) *detail = "simulated helper never started";
-                return false;
-            };
-            require(!chast::execute_display_recovery_coordinator_plan(*reservation, store.value,
-                    result, &error, hooks),
-                "leave an intent retryable when helper preparation fails without changing the desktop");
+            if (!real_helper_rejects_before_submit) {
+                hooks.launch_layout_worker = [&](const std::vector<uint8_t>&,
+                    const std::array<uint8_t, 32>&, const std::array<uint8_t, 32>&, uint32_t,
+                    const std::array<uint8_t, 32>&,
+                    chast::DisplayRecoveryCoordinatorWorkerReceipt&, std::string* detail) {
+                    ++launches;
+                    if (detail) *detail = "simulated helper never started";
+                    return false;
+                };
+                require(!chast::execute_display_recovery_coordinator_plan(*reservation, store.value,
+                        result, &error, hooks),
+                    "leave an intent retryable when helper preparation fails without changing the desktop");
+            }
             chast::DisplayRecoveryCoordinatorJournal journal;
             require(chast::load_display_recovery_coordinator_store(*reservation, store.value, journal, &error) &&
                 journal.records.size() == 1 && journal.records[0].kind ==
                     chast::DisplayRecoveryCoordinatorRecordKind::ActionIntent,
-                "persist only the precondition-bound intent when the helper never starts");
+                real_helper_rejects_before_submit
+                    ? "persist only the precondition-bound intent after the real helper rejects before submission"
+                    : "persist only the precondition-bound intent when the helper never starts");
 
             // A third state is ambiguous and must never trigger a blind replay.
             auto external = changed;
@@ -313,6 +342,7 @@ void display_recovery_coordinator_execute_tests() {
 
     run_layout_case(4410, false);
     run_layout_case(4411, true);
+    if (chast::process_is_elevated_administrator()) run_layout_case(4413, false, true);
 
     {
         CompensationBindingFixture fixture(4412);
