@@ -151,8 +151,14 @@ bool staged_image_is_trusted(const PortableHelperServiceSpec& spec,
     return fail(error, "portable helper image is missing, a directory, or a reparse point");
   }
   return chast::machine_state_file_trusted(spec.executable_path, error) &&
-      verify_configured_portable_helper_publisher_signature(
-          spec.executable_path, error);
+      chast::machine_state_file_trusted(
+          portable_helper_release_manifest_path(spec.staging_directory),
+          error) &&
+      chast::machine_state_file_trusted(
+          portable_helper_release_signature_path(spec.staging_directory),
+          error) &&
+      verify_configured_portable_helper_release(spec.executable_path, false,
+                                                error);
 }
 
 bool staging_directory_has_only_owned_files(
@@ -169,6 +175,8 @@ bool staging_directory_has_only_owned_files(
     if (wcscmp(entry.cFileName, L".") == 0 || wcscmp(entry.cFileName, L"..") == 0)
       continue;
     if (_wcsicmp(entry.cFileName, L"chast-portable-helper-service.exe") != 0 &&
+        _wcsicmp(entry.cFileName, kPortableHelperReleaseManifestName) != 0 &&
+        _wcsicmp(entry.cFileName, kPortableHelperReleaseSignatureName) != 0 &&
         _wcsicmp(entry.cFileName, L"recovery.dat") != 0 &&
         !(allow_recovery_temporary &&
           _wcsicmp(entry.cFileName, L"recovery.tmp") == 0)) {
@@ -285,48 +293,69 @@ bool remove_staged_image_files(const PortableHelperServiceSpec& spec,
   if (intent_present &&
       !remove_portable_helper_recovery_temporary(spec, error))
     return false;
-  const DWORD image_attributes = GetFileAttributesW(spec.executable_path.c_str());
-  if (image_attributes != INVALID_FILE_ATTRIBUTES) {
-    if ((image_attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
-      return fail(error, "refusing to remove a non-regular helper image");
-    if (!chast::machine_state_file_trusted(spec.executable_path, error)) return false;
-    FileHandle image(CreateFileW(spec.executable_path.c_str(),
+  const auto delete_owned_file = [&](const std::wstring& path,
+                                     const char* label,
+                                     std::string* action_error) {
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+      const DWORD code = GetLastError();
+      if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND)
+        return true;
+      return fail(action_error,
+                  scm_error("GetFileAttributes(helper staged file)", code));
+    }
+    if ((attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
+      return fail(action_error,
+                  std::string("refusing to remove a non-regular ") + label);
+    if (!chast::machine_state_file_trusted(path, action_error)) return false;
+    FileHandle file(CreateFileW(path.c_str(),
         DELETE | READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr,
         OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-    if (image.value == INVALID_HANDLE_VALUE)
-      return fail(error, scm_error("OpenFile(helper image for cleanup)",
-                                   GetLastError()));
+    if (file.value == INVALID_HANDLE_VALUE)
+      return fail(action_error,
+                  scm_error("OpenFile(helper staged file for cleanup)",
+                            GetLastError()));
     const std::filesystem::path root(spec.staging_directory);
-    if (!chast::machine_state_directory_trusted(spec.staging_directory, error) ||
-        !chast::machine_state_directory_trusted(root.parent_path().wstring(), error) ||
-        !chast::machine_state_directory_trusted(root.parent_path().parent_path().wstring(), error))
+    if (!chast::machine_state_directory_trusted(spec.staging_directory, action_error) ||
+        !chast::machine_state_directory_trusted(root.parent_path().wstring(), action_error) ||
+        !chast::machine_state_directory_trusted(
+            root.parent_path().parent_path().wstring(), action_error))
       return false;
     FILE_ATTRIBUTE_TAG_INFO tag{};
-    if (!GetFileInformationByHandleEx(image.value, FileAttributeTagInfo,
+    if (!GetFileInformationByHandleEx(file.value, FileAttributeTagInfo,
                                       &tag, sizeof(tag)) ||
         (tag.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
-      return fail(error, "helper image changed type before cleanup");
+      return fail(action_error,
+                  std::string(label) + " changed type before cleanup");
     BY_HANDLE_FILE_INFORMATION information{};
-    if (!GetFileInformationByHandle(image.value, &information) ||
+    if (!GetFileInformationByHandle(file.value, &information) ||
         information.nNumberOfLinks != 1)
-      return fail(error, "helper image is not a single-link regular file");
-    if (!chast::machine_state_file_trusted(spec.executable_path, error)) return false;
+      return fail(action_error,
+                  std::string(label) + " is not a single-link regular file");
+    if (!chast::machine_state_file_trusted(path, action_error)) return false;
     BY_HANDLE_FILE_INFORMATION current_information{};
-    if (!GetFileInformationByHandle(image.value, &current_information) ||
+    if (!GetFileInformationByHandle(file.value, &current_information) ||
         current_information.dwVolumeSerialNumber != information.dwVolumeSerialNumber ||
         current_information.nFileIndexHigh != information.nFileIndexHigh ||
         current_information.nFileIndexLow != information.nFileIndexLow ||
         current_information.nNumberOfLinks != 1)
-      return fail(error, "helper image changed before cleanup");
+      return fail(action_error,
+                  std::string(label) + " changed before cleanup");
     FILE_DISPOSITION_INFO disposition{TRUE};
-    if (!SetFileInformationByHandle(image.value, FileDispositionInfo,
+    if (!SetFileInformationByHandle(file.value, FileDispositionInfo,
                                     &disposition, sizeof(disposition)))
-      return fail(error, scm_error("delete helper image by handle", GetLastError()));
-  } else {
-    const DWORD image_error = GetLastError();
-    if (image_error != ERROR_FILE_NOT_FOUND && image_error != ERROR_PATH_NOT_FOUND)
-      return fail(error, scm_error("GetFileAttributes(helper image)", image_error));
-  }
+      return fail(action_error,
+                  scm_error("delete helper staged file by handle", GetLastError()));
+    return true;
+  };
+  if (!delete_owned_file(spec.executable_path, "helper image", error) ||
+      !delete_owned_file(
+          portable_helper_release_manifest_path(spec.staging_directory),
+          "helper release manifest", error) ||
+      !delete_owned_file(
+          portable_helper_release_signature_path(spec.staging_directory),
+          "helper release signature", error))
+    return false;
 
   const DWORD directory_attributes = GetFileAttributesW(spec.staging_directory.c_str());
   if (directory_attributes == INVALID_FILE_ATTRIBUTES) {

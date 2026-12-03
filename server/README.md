@@ -1111,17 +1111,30 @@ chast-server --http-listen 0.0.0.0:8443 --punch-listen 0.0.0.0:8444 \
   下发 `sha256`/`size`/`signature`；客户端固定服务器公钥即可同时校验通告
   与下载内容。设置该旗标时 URL 必须指向 `/software/` 下的文件名；URL 在
   `/software/` 下但未设置目录时启动只警告，由其他主机负责下载。
+  若同时设置 `--software-publisher-key`，服务端启动时还会读取安装器旁的
+  `<name>.pubsig`，要求其中的 key id 命中固定集合且签名覆盖同一组版本、
+  URL、摘要和大小；缺少或错误时服务端拒绝启动。该文件由
+  `chast-publish -key <seed> -file <software dir>/<name> -version <version>
+  -url <public URL>` 生成；使用 `tools/package-windows.ps1 -PublisherKey ...
+  -SoftwareURL <public URL>` 时打包脚本会自动生成 `.pubsig`。主机的第二道
+  发布者校验使用安装器清单 `.release-manifest`/`.sig`，与 `.pubsig` 是
+  两条独立签名：前者绑定安装器字节，后者绑定更新通告字段。
 - `chast-tunnel host --auto-update` 让主机代理自动应用上述通告：必须同时
   给出 `--server-pubkey`，否则启动直接失败；收到带摘要与签名的通告后先按
   签名校验版本/URL/摘要/大小，再下载到 `--auto-update-dir`（默认可执行文件
   旁的 `updates` 目录，继承安装目录 ACL），边下载边核对 SHA-256 与长度，
   一致才改名为最终文件；启动安装器前再按路径重算一次摘要，文件若在下载后
-  被替换就拒绝执行。安装器以分离进程启动，每个版本最多尝试一次。未固定
-  公钥、签名不符、超限、下载失败、摘要复核失败或启动失败都只记日志
+  被替换就拒绝执行。对于单文件安装器，代理还会从同一 URL 追加下载
+  `.release-manifest` 与 `.release-manifest.sig`；配置了发布公钥时先复验，
+  否则由安装器用内置公钥复验。缺少边车或验签失败不会启动安装器。安装器
+  以分离进程启动，每个版本最多尝试一次。未固定公钥、签名不符、超限、
+  下载失败、摘要复核失败或启动失败都只记日志
   （`software update rejected`/`download failed`/`no longer matches`/
   `launch failed`），不执行任何下载文件，也不影响注册与远程会话。
 - 查看器在已固定服务器身份（`ServerIdentityStore`）时，把更新对话框的
   “下载并安装”交给同目录的 `chast-tunnel apply-update`：helper 用 pin 验签、
+  并用 `chast-tunnel.exe` 内置的发布公钥集合校验通告的 `publisher_sig`
+  （生产打包时编入；无内置公钥的开发构建才使用 `CHAST_PUBLISHER_KEYS`）、
   流式下载核对 SHA-256 与长度、安装前再按路径复核一次摘要、等待查看器 PID
   退出、把当前 exe 改名为 `*.old-<纳秒>` 备份、换入新文件并启动，成功后删除
   备份；新文件无法启动时还原并重启旧文件。`apply-update` 拒绝替换正在运行
@@ -1785,6 +1798,24 @@ off` 关闭，显式地址可单独监听。`--upnp` 让主机或查看者尝试
 读取失败直接退出；`--server-key` 仅保留给手工调试，它会出现在进程命令行。
 嵌入调用应使用 stdin 传递密钥（Flutter 查看器已这样做）；托盘主机目前仍从
 `host.ini` 读取后经 `--server-key` 传递。
+
+### Windows 安装器
+
+`chast-setup.exe` 支持 `--machine`（Program Files、全用户服务）和默认的
+按用户安装。覆盖安装前会先检查安装卷可用空间、安装根内的运行进程、Windows
+待重启状态和已安装版本，再停止已注册的 `chast-host` 服务；停服后若安装根内
+仍有残留进程，会重启服务并中止安装。降级默认拒绝，确认回滚方案后才可用
+`--allow-downgrade` 放行；该开关只对 1–4 段纯数字版本生效，`dev` 构建跳过
+版本比较并记录原因。
+
+安装/卸载日志始终写在安装根之外，`--quiet` 只抑制控制台进度：
+
+- 机器级：`%ProgramData%\chast\logs\install-<时间>.log`（卸载为
+  `uninstall-<时间>.log`）；
+- 用户级：`%LocalAppData%\chast\logs\` 下的同名文件。
+
+失败时错误信息会带上实际日志路径。在线自动更新不属于当前交付范围；发布与
+离线验签流程见[不依赖公共 CA 的发布与设备信任方案](../docs/release-signing-without-ca-2026-12-03.md)。
 
 ## 查看者集成（Flutter）
 

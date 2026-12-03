@@ -144,8 +144,14 @@ bool connect_portable_helper_service_channel(
 
   std::string trust_error;
   if (!chast::machine_state_file_trusted(spec.executable_path, &trust_error) ||
-      !verify_configured_portable_helper_publisher_signature(
-          spec.executable_path, &trust_error))
+      !chast::machine_state_file_trusted(
+          portable_helper_release_manifest_path(spec.staging_directory),
+          &trust_error) ||
+      !chast::machine_state_file_trusted(
+          portable_helper_release_signature_path(spec.staging_directory),
+          &trust_error) ||
+      !verify_configured_portable_helper_release(spec.executable_path, false,
+                                                 &trust_error))
     return fail(error, "portable helper service image is not trusted: " +
                            trust_error);
 

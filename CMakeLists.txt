@@ -23,16 +23,99 @@ if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
 endif()
 
 option(CHAST_BUILD_TESTS "Build the capture test tools" ON)
-set(CHAST_PORTABLE_HELPER_PUBLISHER_CERT_SHA256 "" CACHE STRING
-    "SHA-256 thumbprint of the Authenticode publisher certificate allowed to stage portable helper services")
-if(CHAST_PORTABLE_HELPER_PUBLISHER_CERT_SHA256)
-    string(LENGTH "${CHAST_PORTABLE_HELPER_PUBLISHER_CERT_SHA256}"
-           _chast_publisher_thumbprint_length)
-    if(NOT _chast_publisher_thumbprint_length EQUAL 64 OR
-       NOT CHAST_PORTABLE_HELPER_PUBLISHER_CERT_SHA256 MATCHES "^[A-Fa-f0-9]+$")
+set(CHAST_PORTABLE_HELPER_RELEASE_PUBKEY "" CACHE STRING
+    "Ed25519 public key (43-character unpadded base64url) that signs the portable helper release manifest")
+set(CHAST_PORTABLE_HELPER_RELEASE_KEY_ID "" CACHE STRING
+    "Publisher key id (16 hexadecimal characters) embedded in the portable helper release manifest")
+set(CHAST_PORTABLE_HELPER_RELEASE_KEYS "" CACHE STRING
+    "Optional rotation set of pinned publishers as comma-separated key_id:public_key entries (at most eight); combined with the legacy single pair above")
+set(CHAST_PORTABLE_HELPER_RELEASE_NAME "chast-host.exe" CACHE STRING
+    "Release file name recorded in the portable helper release manifest")
+if(CHAST_PORTABLE_HELPER_RELEASE_PUBKEY OR CHAST_PORTABLE_HELPER_RELEASE_KEY_ID)
+    if(NOT CHAST_PORTABLE_HELPER_RELEASE_PUBKEY OR
+       NOT CHAST_PORTABLE_HELPER_RELEASE_KEY_ID)
         message(FATAL_ERROR
-            "CHAST_PORTABLE_HELPER_PUBLISHER_CERT_SHA256 must be exactly 64 hexadecimal characters")
+            "CHAST_PORTABLE_HELPER_RELEASE_PUBKEY and CHAST_PORTABLE_HELPER_RELEASE_KEY_ID must be set together")
     endif()
+    string(LENGTH "${CHAST_PORTABLE_HELPER_RELEASE_PUBKEY}"
+           _chast_release_pubkey_length)
+    string(LENGTH "${CHAST_PORTABLE_HELPER_RELEASE_KEY_ID}"
+           _chast_release_key_id_length)
+    if(NOT _chast_release_pubkey_length EQUAL 43 OR
+       NOT CHAST_PORTABLE_HELPER_RELEASE_PUBKEY MATCHES "^[A-Za-z0-9_-]+$")
+        message(FATAL_ERROR
+            "CHAST_PORTABLE_HELPER_RELEASE_PUBKEY must be exactly 43 unpadded base64url characters")
+    endif()
+    if(NOT _chast_release_key_id_length EQUAL 16 OR
+       NOT CHAST_PORTABLE_HELPER_RELEASE_KEY_ID MATCHES "^[0-9a-f]+$")
+        message(FATAL_ERROR
+            "CHAST_PORTABLE_HELPER_RELEASE_KEY_ID must be exactly 16 lowercase hexadecimal characters")
+    endif()
+endif()
+set(_chast_release_keys_value "")
+if(CHAST_PORTABLE_HELPER_RELEASE_KEYS)
+    # Accept a CMake list too, but normalize to the comma form the C++ parser
+    # expects so the compile definition stays a single argument.
+    string(REPLACE ";" "," _chast_release_keys
+           "${CHAST_PORTABLE_HELPER_RELEASE_KEYS}")
+    string(LENGTH "${_chast_release_keys}" _chast_release_keys_length)
+    math(EXPR _chast_release_keys_last "${_chast_release_keys_length} - 1")
+    string(SUBSTRING "${_chast_release_keys}" ${_chast_release_keys_last} 1
+           _chast_release_keys_last_character)
+    string(FIND "${_chast_release_keys}" ",," _chast_release_double_comma)
+    if(_chast_release_keys_length EQUAL 0 OR
+       _chast_release_keys_last_character STREQUAL "," OR
+       NOT _chast_release_double_comma EQUAL -1)
+        message(FATAL_ERROR
+            "CHAST_PORTABLE_HELPER_RELEASE_KEYS contains an empty entry")
+    endif()
+    string(REPLACE "," ";" _chast_release_key_list "${_chast_release_keys}")
+    list(LENGTH _chast_release_key_list _chast_release_key_count)
+    if(_chast_release_key_count GREATER 8)
+        message(FATAL_ERROR
+            "CHAST_PORTABLE_HELPER_RELEASE_KEYS may pin at most eight keys")
+    endif()
+    set(_chast_release_key_ids "")
+    set(_chast_release_key_publics "")
+    foreach(_chast_release_entry ${_chast_release_key_list})
+        string(LENGTH "${_chast_release_entry}" _chast_release_entry_length)
+        if(NOT _chast_release_entry_length EQUAL 60 OR
+           NOT _chast_release_entry MATCHES "^[0-9a-f]+:[A-Za-z0-9_-]+$")
+            message(FATAL_ERROR
+                "CHAST_PORTABLE_HELPER_RELEASE_KEYS entries must be key_id:public_key with a 16-character lowercase key id and a 43-character unpadded base64url public key")
+        endif()
+        string(SUBSTRING "${_chast_release_entry}" 0 16
+               _chast_release_key_id)
+        string(SUBSTRING "${_chast_release_entry}" 17 -1
+               _chast_release_public_key)
+        if(_chast_release_key_id IN_LIST _chast_release_key_ids)
+            message(FATAL_ERROR
+                "CHAST_PORTABLE_HELPER_RELEASE_KEYS repeats key id ${_chast_release_key_id}")
+        endif()
+        if(_chast_release_public_key IN_LIST _chast_release_key_publics)
+            message(FATAL_ERROR
+                "CHAST_PORTABLE_HELPER_RELEASE_KEYS repeats a public key")
+        endif()
+        list(APPEND _chast_release_key_ids "${_chast_release_key_id}")
+        list(APPEND _chast_release_key_publics "${_chast_release_public_key}")
+    endforeach()
+    if(CHAST_PORTABLE_HELPER_RELEASE_PUBKEY)
+        if(CHAST_PORTABLE_HELPER_RELEASE_KEY_ID IN_LIST _chast_release_key_ids OR
+           CHAST_PORTABLE_HELPER_RELEASE_PUBKEY IN_LIST _chast_release_key_publics)
+            message(FATAL_ERROR
+                "the legacy release pin duplicates an entry in CHAST_PORTABLE_HELPER_RELEASE_KEYS")
+        endif()
+    endif()
+    set(_chast_release_keys_value "${_chast_release_keys}")
+endif()
+string(LENGTH "${CHAST_PORTABLE_HELPER_RELEASE_NAME}"
+       _chast_release_name_length)
+if(_chast_release_name_length GREATER 128 OR
+   NOT CHAST_PORTABLE_HELPER_RELEASE_NAME MATCHES "^[A-Za-z0-9][A-Za-z0-9._-]*$" OR
+   CHAST_PORTABLE_HELPER_RELEASE_NAME STREQUAL "." OR
+   CHAST_PORTABLE_HELPER_RELEASE_NAME STREQUAL "..")
+    message(FATAL_ERROR
+        "CHAST_PORTABLE_HELPER_RELEASE_NAME must be a single portable file name")
 endif()
 
 # Intel oneVPL. The static dispatcher is linked directly (VPL_SHARED=OFF is the
@@ -75,10 +158,6 @@ target_link_libraries(chast.security PUBLIC chast.base bcrypt crypt32)
 add_library(chast.dxgi STATIC
     src/win/com.cc
     src/capture/display.cc
-    src/capture/display_mode.cc
-    src/win/display_mode_guard.cc
-    src/win/display_change_lease.cc
-    src/win/display_topology_store.cc
     src/capture/rotation.cc
     src/capture/shader.cc
     src/capture/hdr_pass.cc
@@ -310,10 +389,12 @@ target_link_libraries(chast.net PUBLIC chast.base chast.security chast.clipboard
 # Host product code shared by the tray application and the command-line
 # server: settings persistence and the capture/encode/serve loop. It sits on
 # top of both chast.codec and chast.net so neither of those has to know about
-# the other.
+# the other. Display mode changes share the host's durable driver state;
+# read-only capture does not depend on that recovery stack.
 add_library(chast.host STATIC
     src/capture/camera.cc
     src/capture/camera_capturer.cc
+    src/capture/display_mode.cc
     src/host/audit_spool.cc
     src/host/camera_relay.cc
     src/host/display_privacy.cc
@@ -335,6 +416,9 @@ add_library(chast.host STATIC
     src/win/annotation_history.cc
     src/win/annotation_overlay.cc
     src/win/annotation_paint.cc
+    src/win/display_mode_guard.cc
+    src/win/display_change_lease.cc
+    src/win/display_topology_store.cc
     src/win/display_privacy.cc
     src/win/persistent_display_mode.cc
     src/win/display_recovery_identity.cc
@@ -418,7 +502,10 @@ target_include_directories(chast.host.tray PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/host)
 target_compile_definitions(chast.host.tray PRIVATE
-    CHAST_PORTABLE_HELPER_PUBLISHER_CERT_SHA256="${CHAST_PORTABLE_HELPER_PUBLISHER_CERT_SHA256}")
+    CHAST_PORTABLE_HELPER_RELEASE_PUBKEY="${CHAST_PORTABLE_HELPER_RELEASE_PUBKEY}"
+    CHAST_PORTABLE_HELPER_RELEASE_KEY_ID="${CHAST_PORTABLE_HELPER_RELEASE_KEY_ID}"
+    CHAST_PORTABLE_HELPER_RELEASE_KEYS="${_chast_release_keys_value}"
+    CHAST_PORTABLE_HELPER_RELEASE_NAME="${CHAST_PORTABLE_HELPER_RELEASE_NAME}")
 target_link_libraries(chast.host.tray PUBLIC chast.host shell32 advapi32 wtsapi32 userenv oleaut32)
 
 # Notification-area host application. It is product code, so it is built even
@@ -730,7 +817,7 @@ if(CHAST_BUILD_TESTS)
     target_include_directories(chast-display-mode-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_executable(chast-display-mode-guard-test tests/display_mode_guard_test.cc)
     target_include_directories(chast-display-mode-guard-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(chast-display-mode-guard-test PRIVATE chast.dxgi)
+    target_link_libraries(chast-display-mode-guard-test PRIVATE chast.host)
     add_executable(chast-persistent-display-mode-test tests/persistent_display_mode_test.cc)
     target_include_directories(chast-persistent-display-mode-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(chast-persistent-display-mode-test PRIVATE chast.host)
@@ -1101,7 +1188,10 @@ if(CHAST_BUILD_TESTS)
     set_tests_properties(display_subscriptions PROPERTIES TIMEOUT 30)
     add_test(NAME video_qos COMMAND chast-video-qos-test)
     set_tests_properties(desktop_stream PROPERTIES TIMEOUT 45)
-    set_tests_properties(host_parity PROPERTIES TIMEOUT 240)
+    # The production host parity suite covers several real loopback sessions
+    # plus helper, display recovery and failure paths. Keep enough headroom for
+    # the expanded suite to finish under CPU contention in the full CTest batch.
+    set_tests_properties(host_parity PROPERTIES TIMEOUT 480)
     add_test(NAME host_voice COMMAND chast-host-voice-test)
     set_tests_properties(host_voice PROPERTIES TIMEOUT 180)
     add_test(NAME host_control COMMAND chast-host-control-test)

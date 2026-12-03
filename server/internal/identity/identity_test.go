@@ -212,3 +212,61 @@ func TestLoadOrCreateServerPersistsSeed(t *testing.T) {
 		t.Fatalf("identity file permissions = %o, want owner-only", info.Mode().Perm())
 	}
 }
+
+func TestParsePublisherKeysAcceptsRotationSet(t *testing.T) {
+	first, err := GenerateServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := GenerateServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, err := ParsePublisherKeys([]string{
+		"  " + first.PublicKeyText() + "  ",
+		"",
+		second.PublicKeyText(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 2 {
+		t.Fatalf("parsed %d keys, want 2", len(keys))
+	}
+	for i, server := range []*Server{first, second} {
+		wantID, err := PublisherKeyID(server.PublicKeyText())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if keys[i].KeyID != wantID {
+			t.Fatalf("key %d id = %q, want %q", i, keys[i].KeyID, wantID)
+		}
+		if keys[i].Text != server.PublicKeyText() {
+			t.Fatalf("key %d text = %q, want the canonical text", i, keys[i].Text)
+		}
+	}
+}
+
+func TestParsePublisherKeysRejectsAmbiguousOrOversizedSet(t *testing.T) {
+	server, err := GenerateServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParsePublisherKeys([]string{server.PublicKeyText(), server.PublicKeyText()}); err == nil {
+		t.Fatal("duplicate publisher keys were accepted")
+	}
+	if _, err := ParsePublisherKeys([]string{"not-a-key"}); err == nil {
+		t.Fatal("an invalid publisher key was accepted")
+	}
+	var many []string
+	for i := 0; i <= 8; i++ {
+		next, err := GenerateServer()
+		if err != nil {
+			t.Fatal(err)
+		}
+		many = append(many, next.PublicKeyText())
+	}
+	if _, err := ParsePublisherKeys(many); err == nil {
+		t.Fatal("more than eight publisher keys were accepted")
+	}
+}

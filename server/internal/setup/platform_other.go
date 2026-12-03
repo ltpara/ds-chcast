@@ -9,17 +9,28 @@ import (
 )
 
 // DefaultRoot returns the per-user or machine-wide install directory.
-func DefaultRoot(machine bool) string {
+func DefaultRoot(machine bool) (string, error) {
 	if machine {
-		return "/opt/chast"
+		return "/opt/chast", nil
 	}
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".local", "share", "chast")
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".local", "share", "chast"), nil
 }
 
 // IsElevated reports whether the current process holds an elevated token.
 func IsElevated() bool {
 	return os.Geteuid() == 0
+}
+
+func preflightInstall(opts Options) error {
+	return nil
+}
+
+func preflightUninstall(opts Options) error {
+	return nil
 }
 
 func prepareInstall(opts Options) (func() error, error) {
@@ -36,4 +47,12 @@ func platformUninstall(opts Options) error {
 
 func finishUninstall(root string) error {
 	return RemoveTree(root)
+}
+
+func defaultLogPath(opts Options, operation string) (string, error) {
+	base, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, "chast", "logs", logFileName(operation)), nil
 }

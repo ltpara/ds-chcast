@@ -67,12 +67,16 @@ powershell -ExecutionPolicy Bypass -File tools\fetch-usbmmidd.ps1 -SourceZip D:\
 # 生成单文件安装器（同时把驱动放进 drivers\usbmmidd_v2）
 powershell -ExecutionPolicy Bypass -File tools\package-windows.ps1 `
   -Version 0.1.0 `
+  -PublisherKey D:\keys\chast-publisher.seed `
   -VirtualDisplayPackageDir build\deps\usbmmidd_v2
 ```
 
 打包脚本会检查 `License.txt`、x64/win32 DLL、INF、CAT 与 `manifest.sha256`；
 缺任何一个都会报错。没有驱动包时安装器仍可生成，但 `--virtual-display`
-安装会被拒绝（CLI 退出码 3）。
+安装会被拒绝（CLI 退出码 3）。发布安装器必须与其
+`.release-manifest`/`.release-manifest.sig` 一起分发；普通安装会先验签。
+仅本地开发可改用 `-AllowUnsignedInstaller`，运行时还需显式传
+`--allow-unsigned-install`。
 
 ### 1.3 本机构建与包检查
 

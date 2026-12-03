@@ -212,13 +212,14 @@ class TunnelAgent implements TunnelConnection {
       throw UnsupportedError('automatic update is only supported on Windows');
     }
     final String helper = executable ?? defaultExecutable();
-    // The publisher key is a second, independent pin. Deployments that hold
-    // the publisher public key set CHAST_PUBLISHER_KEY; without it the helper
-    // still verifies the server signature.
-    final String publisherKey =
-        (Platform.environment['CHAST_PUBLISHER_KEY'] ?? '').trim();
+    // The publisher key is a second, independent pin. Packaged builds embed
+    // the project-owned rotation set in chast-tunnel.exe; CHAST_PUBLISHER_KEYS
+    // (comma separated) or the legacy CHAST_PUBLISHER_KEY only overrides a
+    // development build that has no embedded key set.
+    final Map<String, String> environment = Platform.environment;
+    final List<String> publisherKeys = publisherPublicKeys(environment);
     final bool requirePublisher =
-        (Platform.environment['CHAST_REQUIRE_PUBLISHER'] ?? '') == '1';
+        (environment['CHAST_REQUIRE_PUBLISHER'] ?? '') == '1';
     await Process.start(helper, <String>[
       'apply-update',
       '--version',
@@ -233,12 +234,12 @@ class TunnelAgent implements TunnelConnection {
       signature,
       '--server-pubkey',
       serverPublicKey,
-      if (publisherKey.isNotEmpty) ...<String>[
+      for (final String key in publisherKeys) ...<String>[
         '--publisher-pubkey',
-        publisherKey,
-        '--publisher-sig',
-        publisherSignature,
+        key,
       ],
+      '--publisher-sig',
+      publisherSignature,
       if (requirePublisher) '--require-publisher',
       '--target',
       Platform.resolvedExecutable,
@@ -247,6 +248,19 @@ class TunnelAgent implements TunnelConnection {
       '--log',
       '${Directory.systemTemp.path}\\chast-viewer-update.log',
     ], mode: ProcessStartMode.detached);
+  }
+
+  /// Reads the pinned publisher key set. CHAST_PUBLISHER_KEYS is the current
+  /// form and wins over the legacy single CHAST_PUBLISHER_KEY.
+  static List<String> publisherPublicKeys(Map<String, String> environment) {
+    final String combined = (environment['CHAST_PUBLISHER_KEYS'] ?? '').trim();
+    final Iterable<String> source = combined.isNotEmpty
+        ? combined.split(',')
+        : <String>[environment['CHAST_PUBLISHER_KEY'] ?? ''];
+    return source
+        .map((String key) => key.trim())
+        .where((String key) => key.isNotEmpty)
+        .toList(growable: false);
   }
 
   static String defaultExecutable() {

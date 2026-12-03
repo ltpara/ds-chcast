@@ -176,8 +176,8 @@ class SoftwareInfo {
 
   /// The release publisher's detached signature over the same fields. It is
   /// checked by the helper only when the viewer deployment pins
-  /// CHAST_PUBLISHER_KEY, so a compromised rendezvous server still cannot
-  /// publish a build the publisher did not sign.
+  /// CHAST_PUBLISHER_KEYS or the legacy CHAST_PUBLISHER_KEY, so a compromised
+  /// rendezvous server still cannot publish a build the publisher did not sign.
   final String publisherKeyId;
   final String publisherSignature;
 

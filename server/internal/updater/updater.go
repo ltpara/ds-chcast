@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/ltpara/ds-chcast/server/internal/identity"
+	"github.com/ltpara/ds-chcast/server/internal/release"
 )
 
 // MaxSize caps a staged release. The server refuses to advertise larger files
@@ -56,32 +57,32 @@ func (n Notice) PublisherComplete() bool {
 }
 
 // VerifyPublisher checks the publisher's detached signature against a pinned
-// publisher key. Pinning a key makes the check mandatory: a notice without a
-// publisher signature is rejected instead of silently downgraded.
-func VerifyPublisher(n Notice, publisherPublicKey string) error {
-	key := strings.TrimSpace(publisherPublicKey)
-	if key == "" {
-		return errors.New("publisher verification needs a pinned publisher key")
-	}
-	pub, err := identity.ParsePublicKey(key)
-	if err != nil {
-		return err
-	}
-	keyID, err := identity.PublisherKeyID(key)
-	if err != nil {
-		return err
-	}
+// set of publisher keys. Multiple keys are supported so a release signed with
+// the next key can be rolled out while the previous key is still trusted.
+// Pinning any key makes the check mandatory: a notice without a publisher
+// signature is rejected instead of silently downgraded.
+func VerifyPublisher(n Notice, publisherPublicKeys ...string) error {
 	if !n.PublisherComplete() {
 		return errors.New("the update notice carries no publisher signature")
 	}
-	if !strings.EqualFold(n.PublisherKeyID, keyID) {
-		return errors.New("publisher key id does not match the pinned key")
+	keys, err := identity.ParsePublisherKeys(publisherPublicKeys)
+	if err != nil {
+		return err
 	}
-	if !identity.Verify(pub, identity.PublisherSoftwareMessage(keyID, n.Version, n.URL,
-		n.SHA256, n.Size), n.PublisherSignature) {
+	if len(keys) == 0 {
+		return errors.New("publisher verification needs a pinned publisher key")
+	}
+	for _, key := range keys {
+		if !strings.EqualFold(n.PublisherKeyID, key.KeyID) {
+			continue
+		}
+		if identity.Verify(key.Public, identity.PublisherSoftwareMessage(key.KeyID, n.Version, n.URL,
+			n.SHA256, n.Size), n.PublisherSignature) {
+			return nil
+		}
 		return errors.New("publisher signature was not accepted")
 	}
-	return nil
+	return errors.New("publisher key id does not match any pinned key")
 }
 
 // Verify checks the notice signature against the pinned server key.
@@ -222,6 +223,149 @@ func VerifyFile(path, expectedSHA256 string, expectedSize int64) error {
 	if !strings.EqualFold(got, expectedSHA256) {
 		return fmt.Errorf("staged digest %s does not match the advertised %s", got, expectedSHA256)
 	}
+	return nil
+}
+
+// FetchInstallerSidecars downloads the detached release manifest and signature
+// that must sit beside a single-file installer. The files are not trusted by
+// this download alone: VerifyInstallerRelease checks the publisher signature
+// before the installer is launched.
+func FetchInstallerSidecars(ctx context.Context, client *http.Client, installURL,
+	artifactPath string) (string, string, error) {
+	if strings.TrimSpace(installURL) == "" {
+		return "", "", errors.New("installer URL is empty")
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Minute}
+	}
+	manifestURL, err := appendURLPath(installURL, release.InstallerManifestSuffix)
+	if err != nil {
+		return "", "", err
+	}
+	signatureURL, err := appendURLPath(installURL,
+		release.InstallerManifestSuffix+".sig")
+	if err != nil {
+		return "", "", err
+	}
+	manifestPath := artifactPath + release.InstallerManifestSuffix
+	signaturePath := manifestPath + ".sig"
+
+	manifest, err := fetchBounded(ctx, client, manifestURL, release.MaxManifestBytes)
+	if err != nil {
+		return "", "", fmt.Errorf("download release manifest: %w", err)
+	}
+	signature, err := fetchBounded(ctx, client, signatureURL, release.MaxSignatureBytes)
+	if err != nil {
+		return "", "", fmt.Errorf("download release signature: %w", err)
+	}
+	if err := writeAtomic(manifestPath, manifest, 0o644); err != nil {
+		return "", "", fmt.Errorf("stage release manifest: %w", err)
+	}
+	if err := writeAtomic(signaturePath, signature, 0o644); err != nil {
+		os.Remove(manifestPath)
+		return "", "", fmt.Errorf("stage release signature: %w", err)
+	}
+	return manifestPath, signaturePath, nil
+}
+
+// VerifyInstallerRelease verifies the staged installer against its detached
+// manifest and one of the pinned publisher keys. This mirrors the installer's
+// own pre-install check so a bad update is rejected before process launch.
+func VerifyInstallerRelease(artifactPath, manifestPath, signaturePath string,
+	publisherPublicKeys ...string) (release.Manifest, error) {
+	keys, err := identity.ParsePublisherKeys(publisherPublicKeys)
+	if err != nil {
+		return release.Manifest{}, err
+	}
+	if len(keys) == 0 {
+		return release.Manifest{}, errors.New("installer verification needs a pinned publisher key")
+	}
+	encoded, err := release.ReadManifest(manifestPath)
+	if err != nil {
+		return release.Manifest{}, fmt.Errorf("read release manifest: %w", err)
+	}
+	signature, err := release.ReadSignature(signaturePath)
+	if err != nil {
+		return release.Manifest{}, fmt.Errorf("read release signature: %w", err)
+	}
+	return release.VerifyArtifactFile(artifactPath, encoded, signature, keys)
+}
+
+func appendURLPath(rawURL, suffix string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", errors.New("update URL must be an absolute http or https URL")
+	}
+	if u.User != nil {
+		return "", errors.New("update URL must not carry credentials")
+	}
+	u.Path += suffix
+	return u.String(), nil
+}
+
+func fetchBounded(ctx context.Context, client *http.Client, rawURL string, maximum int64) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("download answered %s", resp.Status)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maximum+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 || int64(len(raw)) > maximum {
+		return nil, fmt.Errorf("download is outside the accepted size range (1..%d bytes)", maximum)
+	}
+	return raw, nil
+}
+
+func writeAtomic(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	temp, err := os.CreateTemp(dir, ".chast-sidecar-*")
+	if err != nil {
+		return err
+	}
+	tempName := temp.Name()
+	removeTemp := true
+	defer func() {
+		if removeTemp {
+			os.Remove(tempName)
+		}
+	}()
+	if err := temp.Chmod(mode); err != nil {
+		temp.Close()
+		return err
+	}
+	if _, err := temp.Write(data); err != nil {
+		temp.Close()
+		return err
+	}
+	if err := temp.Sync(); err != nil {
+		temp.Close()
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tempName, path); err != nil {
+		if os.Remove(path) == nil {
+			err = os.Rename(tempName, path)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	removeTemp = false
 	return nil
 }
 

@@ -429,7 +429,7 @@ Release `display_compensation_run` 首轮 **1/1 PASS（8.70 秒）**，随后重
 
 `CVD6 expected/pending` 与 `CPM1 wanted` 仅用于说明事务阶段及验证效果，不能隐式成为目标；saved registry plane 必须独立列项，不能从 CCD 布局推导。每笔活动事务均须显式纳入决定，并归类为恢复到已选目标或保留该平面已观察到的精确值；后者也必须写入目标哈希。观察值与已记录的 original/wanted 都不相符、目标与其它已选平面不兼容、输出映射不唯一、源日志未被 disposition，或恢复所需输出不能精确重建时，整份计划为 Conflict/InsufficientEvidence：不生成可执行 DAG、不启动动作、保留所有 pending。部分成功只能按同一决定续接，不能改目标或重放未知动作。
 
-这规定的是 CCO1 的显式授权边界，不选定某个机器的具体显示状态，也不宣称计划/CLI 已实现。它将 saved plane 与多事务 disposition 从“待定产品默认值”转为每次管理员批准时必须填写并审阅的字段；之后可以实现通用的持久计划格式，而不预设哪份历史日志天然优先。当前 CMake build cache 与进程环境均未配置 `CHAST_PORTABLE_HELPER_PUBLISHER_CERT_SHA256`；H01 的真实签名正向链仍需项目实际发布证书和签名映像，不能用测试证书或虚构 thumbprint 替代。
+这规定的是 CCO1 的显式授权边界，不选定某个机器的具体显示状态，也不宣称计划/CLI 已实现。它将 saved plane 与多事务 disposition 从“待定产品默认值”转为每次管理员批准时必须填写并审阅的字段；之后可以实现通用的持久计划格式，而不预设哪份历史日志天然优先。H01 现已改为项目自管 Ed25519 发布清单，不再要求公共 CA 或 Authenticode 发布证书；方案见 [不依赖公共 CA 的发布与设备信任方案](release-signing-without-ca-2026-12-03.md)。
 
 ### 2026-12-02 CCO1 未批准计划编解码器
 
@@ -437,7 +437,7 @@ Release `display_compensation_run` 首轮 **1/1 PASS（8.70 秒）**，随后重
 
 此切片仅是**未批准计划的结构编解码器**。`claimed_administrator_sid` 与 `claimed_approved_at_utc` 只是调用方声明；目标 SHA-256 绑定布局和 mode 目标，载荷尾部 SHA-256 只防意外损坏。任何人都能改写计划并重新计算这些哈希/校验和，所以成功 seal、validate、encode 或 decode 均不代表管理员身份、批准、持久决定或设备执行授权。今后只有独立的受保护管理员决定存储在验证真实 actor/ACL 后，绑定**完整规范化 CCO1 字节**且确认显式批准，才可授权后续动作；当前没有该存储、CLI/UI 或批准 API，也没有动作执行接口。
 
-Release `chast-display-installer-test` 构建通过；新增 `display_recovery_coordinator_plan` 与现有联合预约/补偿 `display_compensation_run` **2/2 PASS（12.95 秒）**。隔离回归覆盖双 mode plane、保存 plane 缺失、source disposition、动作依赖、目标变更、可被伪造的 SID/时间声明、错误校验和与截断载荷。测试只证明结构和完整性处理，不证明授权。未触碰真实显示、驱动、注册表、SCM 或 ProgramData。后续仍须实现 exact-byte-bound 受保护决定/进度日志及崩溃安全事务、helper 精确能力交接与父进程死亡后的安全续接、receipt/独立效果确认；未知执行不能重放。虚拟输出精确重建、LUID 变化映射、跨启动人工裁决和实机验收仍为前置门槛。`build/root` 的 publisher thumbprint cache 项与当前进程环境变量均为空，H01 签名正向验收仍等待真实发布证书和签名构建。
+Release `chast-display-installer-test` 构建通过；新增 `display_recovery_coordinator_plan` 与现有联合预约/补偿 `display_compensation_run` **2/2 PASS（12.95 秒）**。隔离回归覆盖双 mode plane、保存 plane 缺失、source disposition、动作依赖、目标变更、可被伪造的 SID/时间声明、错误校验和与截断载荷。测试只证明结构和完整性处理，不证明授权。未触碰真实显示、驱动、注册表、SCM 或 ProgramData。后续仍须实现 exact-byte-bound 受保护决定/进度日志及崩溃安全事务、helper 精确能力交接与父进程死亡后的安全续接、receipt/独立效果确认；未知执行不能重放。虚拟输出精确重建、LUID 变化映射、跨启动人工裁决和实机验收仍为前置门槛。2026-12-03 前提修正：H01 不再等待真实发布证书，改为项目自管 Ed25519 发布清单；当前构建尚未配置发布公钥/key id，因此正向验收仍 fail-closed。
 
 ### 2026-11-30 CCO1 最终状态与依赖语义草案
 
@@ -563,7 +563,7 @@ CDC3 记录补偿决定、每个动作的意图、进程树结束、独立效果
 
 该切片只实现内存结构、状态机校验和字节编解码，**没有实现磁盘持久化**。哈希不提供来源认证；任何调用方都能构造 payload，因此 codec 无法证明 worker 确实运行、进程树已退出或设备效果已独立观察。它也不验证真实审批者，不把 CCO1 中声明的 SID/时间升级成批准，不授予设备操作能力，不解决未知动作续接。`display_recovery_coordinator_plan`、`display_recovery_coordinator_journal` 与既有 `display_compensation_run` Release CTest **3/3 PASS（11.98 秒）**，构建目标为 `chast-display-installer-test`。只使用隔离日志和合成布局，未写 ProgramData、未操作真实桌面/驱动/注册表/SCM。
 
-下一步为独立的受保护存储层：固定 ProgramData machine-state 路径、真实 elevated-admin actor 核验、精确 CCO1 字节的不可覆盖决定绑定、原子首帧发布、串行 append+flush、损坏尾帧永久保留并拒绝续写，以及跨进程竞争/owner death 测试。之后才实现用户审阅与批准入口、helper 精确 lease/句柄交接和死亡接管。存储/批准/接管未完成之前，CCOJ1 记录不作为执行证据，也不开放活动多事务恢复。真实发布证书仍缺失；H01 签名正向验收继续独立等待证书与签名映像。
+下一步为独立的受保护存储层：固定 ProgramData machine-state 路径、真实 elevated-admin actor 核验、精确 CCO1 字节的不可覆盖决定绑定、原子首帧发布、串行 append+flush、损坏尾帧永久保留并拒绝续写，以及跨进程竞争/owner death 测试。之后才实现用户审阅与批准入口、helper 精确 lease/句柄交接和死亡接管。存储/批准/接管未完成之前，CCOJ1 记录不作为执行证据，也不开放活动多事务恢复。H01 已改为项目自管 Ed25519 发布清单，不再依赖公共 CA；当前尚未配置发布公钥/key id，故正向验收继续 fail-closed。
 
 ### 2026-12-02 CCOJ1 受保护磁盘存储与联合接管
 
@@ -573,4 +573,4 @@ CCOJ1 已接入固定 ProgramData coordinator pending 路径，并复用通用�
 
 Release `chast-display-installer-test` 构建通过；`display_installer`、`display_compensation_run`、`display_recovery_coordinator_plan`、`display_recovery_coordinator_journal`、`display_recovery_coordinator_store` **5/5 PASS（98.57 秒）**。隔离测试覆盖首帧创建、普通 admission 被 pending 阻断、竞争 writer 拒绝、同一 reservation 释放后重取、有效前缀恢复、截断追加保留及后续重开/追加拒绝。未操作真实显示、驱动、注册表、SCM 或真实 ProgramData。
 
-此存储层只持久化计划和状态字节：opaque progress payload 不能证明真实 worker receipt、进程树结束或设备效果；计划中的 SID/时间也没有与实际批准者认证绑定。尚无只读审阅/显式审批入口、exact-byte-bound 管理员决定记录、helper lease/句柄接班、死亡接管协议、真实设备执行器或共同终结。下一阶段先实现真实提升管理员身份绑定精确 canonical CCO1 字节的决定记录和审阅/批准入口；之后再评估 worker 能力交接与安全接管。H01 发布证书缺失是独立验收阻塞项，不使用测试证书或虚构 thumbprint。
+此存储层只持久化计划和状态字节：opaque progress payload 不能证明真实 worker receipt、进程树结束或设备效果；计划中的 SID/时间也没有与实际批准者认证绑定。尚无只读审阅/显式审批入口、exact-byte-bound 管理员决定记录、helper lease/句柄接班、死亡接管协议、真实设备执行器或共同终结。下一阶段先实现真实提升管理员身份绑定精确 canonical CCO1 字节的决定记录和审阅/批准入口；之后再评估 worker 能力交接与安全接管。H01 发布真实性使用项目自管 Ed25519 清单；当前未配置发布公钥/key id 是独立验收阻塞项，不使用公共 CA、测试证书或虚构 key id。

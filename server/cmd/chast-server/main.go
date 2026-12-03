@@ -93,7 +93,7 @@ func run() error {
 		softwareVer      = flag.String("software-version", "", "latest client/host version advertised to peers; requires --software-url")
 		softwareURL      = flag.String("software-url", "", "download URL advertised with --software-version")
 		softwareDir      = flag.String("software-dir", "", "release directory published read-only at /software/{name}; the file named by --software-url is hashed and signed in the notice")
-		softwarePubKey   = flag.String("software-publisher-key", "", "pinned release publisher Ed25519 public key; the hosted release must carry a matching .pubsig sidecar")
+		softwarePubKeys  = repeatedFlag{}
 		requireHostMeta  = flag.Bool("require-host-metadata-signature", false, "reject hosts whose registration does not carry a signed hostname/platform/version report")
 		smtpAddr         = flag.String("smtp-addr", "", "SMTP host:port used to send password-reset mail; empty disables email recovery")
 		smtpFrom         = flag.String("smtp-from", "", "From address for password-reset mail; required with --smtp-addr")
@@ -209,6 +209,7 @@ func run() error {
 		traceSample    = flag.Float64("trace-sample", 1, "fraction of HTTP requests traced, 0..1")
 		traceService   = flag.String("trace-service", "chast-server", "service.name attached to exported spans")
 	)
+	flag.Var(&softwarePubKeys, "software-publisher-key", "pinned release publisher Ed25519 public key; repeat to pin a rotation set, and the hosted release must carry a matching .pubsig sidecar")
 	flag.Parse()
 
 	var layers []*servercfg.Layer
@@ -726,31 +727,21 @@ func run() error {
 		}
 		log.Info("software update artifact", "name", artifact.Name, "size", softwareSize, "sha256", softwareSHA256)
 	}
-	if key := strings.TrimSpace(*softwarePubKey); key != "" {
+	publisherKeys, err := identity.ParsePublisherKeys(softwarePubKeys)
+	if err != nil {
+		return fmt.Errorf("--software-publisher-key: %w", err)
+	}
+	if len(publisherKeys) != 0 {
 		if softwareName == "" {
 			return errors.New("--software-publisher-key needs --software-dir and a hosted --software-url")
 		}
-		pub, err := identity.ParsePublicKey(key)
+		keyID, signature, err := verifySoftwarePublisher(publisherKeys, *softwareDir,
+			softwareName, softwareVersion, softwareDownload, softwareSHA256, softwareSize)
 		if err != nil {
 			return fmt.Errorf("--software-publisher-key: %w", err)
-		}
-		keyID, err := identity.PublisherKeyID(key)
-		if err != nil {
-			return fmt.Errorf("--software-publisher-key: %w", err)
-		}
-		sidecar, err := software.LoadPublisherSignature(*softwareDir, softwareName)
-		if err != nil {
-			return fmt.Errorf("--software-publisher-key: %w", err)
-		}
-		if !strings.EqualFold(sidecar.KeyID, keyID) {
-			return fmt.Errorf("--software-publisher-key: sidecar key id %q does not match the pinned key %q", sidecar.KeyID, keyID)
-		}
-		message := identity.PublisherSoftwareMessage(keyID, softwareVersion, softwareDownload, softwareSHA256, softwareSize)
-		if !identity.Verify(pub, message, sidecar.Signature) {
-			return errors.New("--software-publisher-key: publisher signature was not accepted")
 		}
 		softwarePublisherKeyID = keyID
-		softwarePublisherSignature = sidecar.Signature
+		softwarePublisherSignature = signature
 		log.Info("software update publisher signature verified", "key_id", keyID)
 	}
 

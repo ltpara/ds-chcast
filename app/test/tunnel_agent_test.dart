@@ -72,6 +72,29 @@ void main() {
     expect(TunnelAgent.parseListenPort(''), isNull);
   });
 
+  test('reads the publisher rotation set from the environment', () {
+    expect(
+      TunnelAgent.publisherPublicKeys(<String, String>{
+        'CHAST_PUBLISHER_KEYS': ' old-key , new-key ,',
+      }),
+      <String>['old-key', 'new-key'],
+    );
+    expect(
+      TunnelAgent.publisherPublicKeys(<String, String>{
+        'CHAST_PUBLISHER_KEY': ' legacy-key ',
+      }),
+      <String>['legacy-key'],
+    );
+    expect(
+      TunnelAgent.publisherPublicKeys(<String, String>{
+        'CHAST_PUBLISHER_KEYS': 'new-key',
+        'CHAST_PUBLISHER_KEY': 'legacy-key',
+      }),
+      <String>['new-key'],
+    );
+    expect(TunnelAgent.publisherPublicKeys(<String, String>{}), isEmpty);
+  });
+
   test('builds viewer arguments from the server settings', () {
     expect(
       TunnelAgent.arguments(

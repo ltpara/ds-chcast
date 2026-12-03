@@ -67,6 +67,42 @@ func TestStartHostRejectsAutoUpdateWithoutPin(t *testing.T) {
 	}
 }
 
+func TestStartHostValidatesPublisherKeySet(t *testing.T) {
+	base := HostConfig{
+		ServerURL:                 "http://127.0.0.1:1",
+		ID:                        "devbox",
+		Key:                       "host-secret-key",
+		RequirePublisherSignature: true,
+	}
+	if _, err := StartHost(context.Background(), base); err == nil ||
+		!strings.Contains(err.Error(), "--require-publisher-signature needs --publisher-pubkey") {
+		t.Fatalf("StartHost with --require-publisher-signature and no key = %v", err)
+	}
+	invalid := base
+	invalid.PublisherPublicKeys = []string{"not-a-key"}
+	if _, err := StartHost(context.Background(), invalid); err == nil ||
+		!strings.Contains(err.Error(), "--publisher-pubkey") {
+		t.Fatalf("StartHost with an invalid publisher key = %v", err)
+	}
+	first, err := identity.GenerateServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := identity.GenerateServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotating := base
+	rotating.PublisherPublicKeys = []string{first.PublicKeyText(), second.PublicKeyText()}
+	host, err := StartHost(context.Background(), rotating)
+	if host != nil {
+		host.Close()
+	}
+	if err != nil && strings.Contains(err.Error(), "--publisher-pubkey") {
+		t.Fatalf("StartHost rejected a valid rotation set: %v", err)
+	}
+}
+
 func TestStartUpdateIgnoredWhenDisabled(t *testing.T) {
 	h, _ := testHostAgent(t)
 	h.startUpdate(softwareInfo{Version: "9.9.9", URL: "https://example.com/a.exe"})

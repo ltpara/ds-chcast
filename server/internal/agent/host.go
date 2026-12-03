@@ -51,11 +51,12 @@ type HostConfig struct {
 	// ServerPublicKey pins the rendezvous server identity. When set, the
 	// registration reply must contain a valid server-signed host binding.
 	ServerPublicKey string
-	// PublisherPublicKey pins the release publisher key. When set, every
-	// update notice must carry a matching publisher key id and signature.
-	PublisherPublicKey string
+	// PublisherPublicKeys pins the release publisher keys. When non-empty,
+	// every update notice must carry a matching publisher key id and signature.
+	// More than one key is allowed during rotation.
+	PublisherPublicKeys []string
 	// RequirePublisherSignature refuses updates without a publisher signature.
-	// It is implied by PublisherPublicKey and rejects a notice that carries
+	// It is implied by PublisherPublicKeys and rejects a notice that carries
 	// none instead of silently downgrading.
 	RequirePublisherSignature bool
 	ID                        string
@@ -241,6 +242,9 @@ type HostAgent struct {
 	// updatesTried keeps the versions this process already staged or
 	// rejected, so a flapping server cannot loop the download.
 	updatesTried map[string]bool
+	// launchUpdate starts a staged installer. Nil uses updater.Launch; tests
+	// replace it to prove a rejected update never reaches the launcher.
+	launchUpdate func(string) error
 	// wakeSeen remembers successfully relayed wake job ids so repeated delivery
 	// or a failed-over server does not broadcast twice.
 	wakeSeen map[string]bool
@@ -310,15 +314,11 @@ func StartHost(parent context.Context, cfg HostConfig) (*HostAgent, error) {
 	if cfg.UploadRecordings && !filepath.IsAbs(cfg.RecordingQueue) {
 		return nil, fmt.Errorf("--recording-queue must be an absolute directory")
 	}
-	if cfg.PublisherPublicKey != "" {
-		if _, err := identity.ParsePublicKey(cfg.PublisherPublicKey); err != nil {
-			return nil, fmt.Errorf("--publisher-pubkey: %w", err)
-		}
-		if _, err := identity.PublisherKeyID(cfg.PublisherPublicKey); err != nil {
-			return nil, fmt.Errorf("--publisher-pubkey: %w", err)
-		}
+	publisherKeys, err := identity.ParsePublisherKeys(cfg.PublisherPublicKeys)
+	if err != nil {
+		return nil, fmt.Errorf("--publisher-pubkey: %w", err)
 	}
-	if cfg.RequirePublisherSignature && cfg.PublisherPublicKey == "" {
+	if cfg.RequirePublisherSignature && len(publisherKeys) == 0 {
 		return nil, fmt.Errorf("--require-publisher-signature needs --publisher-pubkey")
 	}
 	servers, err := newServerPool(cfg.ServerURL, cfg.Servers)
@@ -867,42 +867,94 @@ func (h *HostAgent) startUpdate(n softwareInfo) {
 		PublisherKeyID:     n.PublisherKeyID,
 		PublisherSignature: n.PublisherSignature,
 	}
-	go func() {
-		if err := updater.Verify(notice, h.cfg.ServerPublicKey); err != nil {
-			h.log.Error("software update rejected", "version", notice.Version, "error", err)
+	go h.runUpdate(notice)
+}
+
+// runUpdate verifies the notice, stages the installer with its signed
+// sidecars, and only then hands the staged path to the launcher.
+func (h *HostAgent) runUpdate(notice updater.Notice) {
+	if err := updater.Verify(notice, h.cfg.ServerPublicKey); err != nil {
+		h.log.Error("software update rejected", "version", notice.Version, "error", err)
+		return
+	}
+	if len(h.cfg.PublisherPublicKeys) != 0 {
+		if err := updater.VerifyPublisher(notice, h.cfg.PublisherPublicKeys...); err != nil {
+			h.log.Error("software update publisher rejected", "version", notice.Version, "error", err)
 			return
 		}
-		if h.cfg.PublisherPublicKey != "" {
-			if err := updater.VerifyPublisher(notice, h.cfg.PublisherPublicKey); err != nil {
-				h.log.Error("software update publisher rejected", "version", notice.Version, "error", err)
-				return
-			}
-		}
-		client := &http.Client{Timeout: 15 * time.Minute}
-		if h.cfg.TLS != nil || h.cfg.Proxy != nil {
-			client.Transport = h.cfg.Proxy.HTTPTransport(h.cfg.TLS)
-		}
-		ctx, cancel := context.WithTimeout(h.ctx, 15*time.Minute)
-		defer cancel()
-		path, err := updater.Fetch(ctx, client, notice, h.cfg.UpdateDir)
-		if err != nil {
+	}
+	client := &http.Client{Timeout: 15 * time.Minute}
+	if h.cfg.TLS != nil || h.cfg.Proxy != nil {
+		client.Transport = h.cfg.Proxy.HTTPTransport(h.cfg.TLS)
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 15*time.Minute)
+	defer cancel()
+	path, err := stageVerifiedInstaller(ctx, client, notice, h.cfg.UpdateDir,
+		h.cfg.PublisherPublicKeys)
+	if err != nil {
+		switch {
+		case errors.Is(err, errUpdateDownload):
 			h.log.Error("software update download failed", "version", notice.Version, "error", err)
-			return
-		}
-		h.log.Info("software update staged", "version", notice.Version,
-			"path", path, "size", notice.Size, "sha256", notice.SHA256)
-		if err := updater.VerifyFile(path, notice.SHA256, notice.Size); err != nil {
+		case errors.Is(err, errUpdateDigest):
 			h.log.Error("software update staged file no longer matches", "version", notice.Version,
-				"path", path, "error", err)
-			return
+				"error", err)
+		default:
+			h.log.Error("software update rejected", "version", notice.Version, "error", err)
 		}
-		if err := updater.Launch(path); err != nil {
-			h.log.Error("software update launch failed", "version", notice.Version,
-				"path", path, "error", err)
-			return
-		}
-		h.log.Info("software update installer started", "version", notice.Version, "path", path)
-	}()
+		return
+	}
+	h.log.Info("software update staged", "version", notice.Version,
+		"path", path, "size", notice.Size, "sha256", notice.SHA256)
+	if len(h.cfg.PublisherPublicKeys) == 0 {
+		h.log.Warn("software update has no pinned publisher key; the installer will verify its own embedded key",
+			"version", notice.Version, "path", path)
+	}
+	launch := h.launchUpdate
+	if launch == nil {
+		launch = updater.Launch
+	}
+	if err := launch(path); err != nil {
+		h.log.Error("software update launch failed", "version", notice.Version,
+			"path", path, "error", err)
+		return
+	}
+	h.log.Info("software update installer started", "version", notice.Version, "path", path)
+}
+
+var (
+	errUpdateDownload = errors.New("download")
+	errUpdateDigest   = errors.New("staged file no longer matches")
+)
+
+// stageVerifiedInstaller downloads a release and the detached publisher
+// metadata that must sit beside a single-file installer, re-checks the
+// advertised digest, and verifies the manifest when a publisher key is
+// pinned. A path returned here is the only installer the caller may launch.
+func stageVerifiedInstaller(ctx context.Context, client *http.Client, notice updater.Notice,
+	dir string, publisherKeys []string) (string, error) {
+	path, err := updater.Fetch(ctx, client, notice, dir)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", errUpdateDownload, err)
+	}
+	if err := updater.VerifyFile(path, notice.SHA256, notice.Size); err != nil {
+		return "", fmt.Errorf("%w: %v", errUpdateDigest, err)
+	}
+	manifestPath, signaturePath, err := updater.FetchInstallerSidecars(
+		ctx, client, notice.URL, path)
+	if err != nil {
+		return "", fmt.Errorf("release metadata: %w", err)
+	}
+	if len(publisherKeys) == 0 {
+		// The packaged installer still refuses to install without its own
+		// embedded publisher key, so an unsigned development layout stays
+		// fail-closed even when the agent has no pinned key.
+		return path, nil
+	}
+	if _, err := updater.VerifyInstallerRelease(path, manifestPath, signaturePath,
+		publisherKeys...); err != nil {
+		return "", fmt.Errorf("installer signature: %w", err)
+	}
+	return path, nil
 }
 
 // relayWakeJobs broadcasts queued Wake-on-LAN jobs on the target's link. The

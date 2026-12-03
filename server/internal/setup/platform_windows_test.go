@@ -7,16 +7,54 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
 
+func stubKnownFolder(t *testing.T, id *windows.KNOWNFOLDERID, path string) {
+	t.Helper()
+	previous := lookupKnownFolder
+	lookupKnownFolder = func(got *windows.KNOWNFOLDERID, flags uint32) (string, error) {
+		if got == id {
+			return path, nil
+		}
+		return previous(got, flags)
+	}
+	t.Cleanup(func() { lookupKnownFolder = previous })
+}
+
 func TestDefaultRoot(t *testing.T) {
-	root := DefaultRoot(false)
+	t.Setenv("ProgramFiles", `C:\Users\test\evil`)
+	t.Setenv("LOCALAPPDATA", `C:\Users\test\evil`)
+	stubKnownFolder(t, windows.FOLDERID_ProgramFiles, `C:\Program Files`)
+	stubKnownFolder(t, windows.FOLDERID_LocalAppData, `C:\Users\test\AppData\Local`)
+	root, err := DefaultRoot(false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !strings.HasSuffix(strings.ToLower(root), `programs\chast`) {
 		t.Fatalf("per-user root = %q", root)
 	}
-	if machine := DefaultRoot(true); !strings.HasSuffix(strings.ToLower(machine), `chast`) ||
+	machine, err := DefaultRoot(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(strings.ToLower(machine), `chast`) ||
 		strings.Contains(strings.ToLower(machine), "programs") {
 		t.Fatalf("machine root = %q", machine)
+	}
+}
+
+func TestMachineInstallRootMustBeBelowProgramFiles(t *testing.T) {
+	stubKnownFolder(t, windows.FOLDERID_ProgramFiles, `C:\Program Files`)
+	if err := validateMachineInstallRoot(`C:\Program Files\chast`); err != nil {
+		t.Fatalf("Program Files root rejected: %v", err)
+	}
+	for _, root := range []string{`C:\Program Files`, `C:\Users\test\chast`, `D:\Apps\chast`} {
+		if err := validateMachineInstallRoot(root); err == nil ||
+			!strings.Contains(err.Error(), "must be below") {
+			t.Fatalf("machine root %q = %v", root, err)
+		}
 	}
 }
 
@@ -30,6 +68,211 @@ func TestCheckElevation(t *testing.T) {
 	}
 	if err := checkElevation(Options{}); err != nil {
 		t.Fatalf("per-user check: %v", err)
+	}
+}
+
+func TestDefaultLogPathSeparatesMachineAndUserLogs(t *testing.T) {
+	stubKnownFolder(t, windows.FOLDERID_ProgramData, `C:\ProgramData`)
+	stubKnownFolder(t, windows.FOLDERID_LocalAppData, `C:\Users\test\AppData\Local`)
+
+	machine, err := defaultLogPath(Options{Machine: true}, "install")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(machine, `C:\ProgramData\chast\logs\install-`) ||
+		!strings.HasSuffix(machine, ".log") {
+		t.Fatalf("machine log path = %q", machine)
+	}
+	user, err := defaultLogPath(Options{}, "uninstall")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(user, `C:\Users\test\AppData\Local\chast\logs\uninstall-`) ||
+		!strings.HasSuffix(user, ".log") {
+		t.Fatalf("user log path = %q", user)
+	}
+	if strings.EqualFold(machine, user) {
+		t.Fatalf("machine and user logs share the same path %q", machine)
+	}
+}
+
+func TestCheckInstalledVersionUsesNumericComparison(t *testing.T) {
+	tests := []struct {
+		name           string
+		installed      string
+		packageVersion string
+		allowDowngrade bool
+		wantErr        bool
+	}{
+		{name: "upgrade", installed: "1.2.3", packageVersion: "1.2.4"},
+		{name: "same", installed: "1.2.3", packageVersion: "1.2.3"},
+		{name: "same shorter", installed: "1.2.3", packageVersion: "1.2.3.0"},
+		{name: "downgrade", installed: "1.2.3", packageVersion: "1.2.2", wantErr: true},
+		{name: "downgrade explicitly allowed", installed: "1.2.3", packageVersion: "1.2.2", allowDowngrade: true},
+		{name: "dev build skips", installed: "1.2.3", packageVersion: "dev"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			previous := probeInstalledVersion
+			probeInstalledVersion = func(Options) (string, error) { return test.installed, nil }
+			t.Cleanup(func() { probeInstalledVersion = previous })
+			err := checkInstalledVersion(Options{
+				Version:        test.packageVersion,
+				AllowDowngrade: test.allowDowngrade,
+			})
+			if (err != nil) != test.wantErr {
+				t.Fatalf("checkInstalledVersion = %v, want error %t", err, test.wantErr)
+			}
+			if err != nil && !strings.Contains(err.Error(), "--allow-downgrade") {
+				t.Fatalf("downgrade error does not name the override: %v", err)
+			}
+		})
+	}
+}
+
+func TestCheckRunningInstallProcessesScopesAndAllowsServices(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "chast")
+	outside := filepath.Join(t.TempDir(), "portable")
+	host := filepath.Join(root, "chast-host.exe")
+	service := filepath.Join(root, "chast-service.exe")
+	viewer := filepath.Join(root, "chast_viewer.exe")
+	portable := filepath.Join(outside, "chast_viewer.exe")
+	previous := probeProcesses
+	probeProcesses = func() ([]string, error) {
+		return []string{host, service, viewer, portable}, nil
+	}
+	t.Cleanup(func() { probeProcesses = previous })
+
+	err := checkRunningInstallProcesses(root, true)
+	if err == nil || !strings.Contains(err.Error(), viewer) || strings.Contains(err.Error(), host) {
+		t.Fatalf("service-allowed process check = %v", err)
+	}
+	probeProcesses = func() ([]string, error) { return []string{host, service, portable}, nil }
+	if err := checkRunningInstallProcesses(root, true); err != nil {
+		t.Fatalf("registered service processes blocked the upgrade: %v", err)
+	}
+	probeProcesses = func() ([]string, error) { return []string{portable}, nil }
+	if err := checkRunningInstallProcesses(root, false); err != nil {
+		t.Fatalf("processes outside the install root blocked the upgrade: %v", err)
+	}
+	probeProcesses = func() ([]string, error) { return []string{viewer}, nil }
+	if err := checkRunningInstallProcesses(root, false); err == nil ||
+		!strings.Contains(err.Error(), viewer) {
+		t.Fatalf("running viewer was not reported: %v", err)
+	}
+}
+
+func TestCheckPendingRebootRejectsRecordedReasons(t *testing.T) {
+	previous := probePendingReboot
+	t.Cleanup(func() { probePendingReboot = previous })
+	probePendingReboot = func() ([]string, error) {
+		return []string{`SYSTEM\CurrentControlSet\Control\Session Manager\PendingFileRenameOperations`}, nil
+	}
+	err := checkPendingReboot()
+	if err == nil || !strings.Contains(err.Error(), "pending restart") ||
+		!strings.Contains(err.Error(), "PendingFileRenameOperations") {
+		t.Fatalf("pending reboot error = %v", err)
+	}
+	probePendingReboot = func() ([]string, error) { return nil, nil }
+	if err := checkPendingReboot(); err != nil {
+		t.Fatalf("clear reboot state: %v", err)
+	}
+}
+
+func TestCheckFreeSpaceReservesEnoughRoom(t *testing.T) {
+	previous := probeFreeSpace
+	t.Cleanup(func() { probeFreeSpace = previous })
+	probeFreeSpace = func(_ *uint16, available, total, free *uint64) error {
+		*available = minimumInstallFreeBytes - 1
+		*total = 1 << 30
+		*free = minimumInstallFreeBytes - 1
+		return nil
+	}
+	root := filepath.Join(t.TempDir(), "chast")
+	if err := checkFreeSpace(root); err == nil || !strings.Contains(err.Error(), "at least") {
+		t.Fatalf("low disk error = %v", err)
+	}
+	probeFreeSpace = func(_ *uint16, available, total, free *uint64) error {
+		*available = minimumInstallFreeBytes
+		*total = 1 << 30
+		*free = minimumInstallFreeBytes
+		return nil
+	}
+	if err := checkFreeSpace(root); err != nil {
+		t.Fatalf("enough disk space: %v", err)
+	}
+}
+
+func TestCompareVersions(t *testing.T) {
+	cases := []struct {
+		left, right string
+		want        int
+		wantErr     bool
+	}{
+		{"1.2.3", "1.2.3", 0, false},
+		{"v1.2.4", "1.2.3", 1, false},
+		{"1.2", "1.2.0", 0, false},
+		{"1.2.3.4", "1.2.3", 1, false},
+		{"dev", "1.2.3", 0, true},
+		{"1.2.x", "1.2.3", 0, true},
+		{"1.2.3.4.5", "1.2.3", 0, true},
+	}
+	for _, test := range cases {
+		got, err := compareVersions(test.left, test.right)
+		if (err != nil) != test.wantErr {
+			t.Errorf("compareVersions(%q, %q) error = %v", test.left, test.right, err)
+			continue
+		}
+		if !test.wantErr && got != test.want {
+			t.Errorf("compareVersions(%q, %q) = %d, want %d", test.left, test.right, got, test.want)
+		}
+	}
+}
+
+func TestStoppedServiceStillBlocksLeftoverProcesses(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "chast")
+	previousStatus := serviceStatusProbe
+	previousInstalled := serviceInstalledProbe
+	previousProcesses := probeProcesses
+	previousStart := startServiceProbe
+	t.Cleanup(func() {
+		serviceStatusProbe = previousStatus
+		serviceInstalledProbe = previousInstalled
+		probeProcesses = previousProcesses
+		startServiceProbe = previousStart
+	})
+	serviceInstalledProbe = func() bool { return true }
+	serviceStatusProbe = func() string { return "Stopped" }
+	probeProcesses = func() ([]string, error) {
+		return []string{filepath.Join(root, hostExe)}, nil
+	}
+	starts := 0
+	startServiceProbe = func() (string, error) {
+		starts++
+		return "", nil
+	}
+	_, err := prepareInstall(Options{Machine: true, Root: root, AllowDowngrade: true})
+	if err == nil || !strings.Contains(err.Error(), hostExe) {
+		t.Fatalf("leftover stopped-service process error = %v", err)
+	}
+	if starts != 0 {
+		t.Fatalf("an already stopped service was started %d times", starts)
+	}
+}
+
+func TestStoppedServiceWithUnreadableStateFailsClosed(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "chast")
+	previousStatus := serviceStatusProbe
+	previousInstalled := serviceInstalledProbe
+	t.Cleanup(func() {
+		serviceStatusProbe = previousStatus
+		serviceInstalledProbe = previousInstalled
+	})
+	serviceInstalledProbe = func() bool { return true }
+	serviceStatusProbe = func() string { return "" }
+	_, err := prepareInstall(Options{Machine: true, Root: root})
+	if err == nil || !strings.Contains(err.Error(), "state could not be read") {
+		t.Fatalf("unreadable service state = %v", err)
 	}
 }
 
@@ -141,17 +384,20 @@ func TestVirtualDisplayPaths(t *testing.T) {
 	if got := virtualDisplayPackageDir(`C:\chast`); got != wantPackage {
 		t.Fatalf("package dir = %q, want %q", got, wantPackage)
 	}
-	t.Setenv("ProgramData", `C:\pd`)
-	if got := virtualDisplayStatePath(); got != filepath.Join(`C:\pd`, "chast", "virtual-display.json") {
-		t.Fatalf("state path = %q", got)
+	stubKnownFolder(t, windows.FOLDERID_ProgramData, `C:\pd`)
+	statePath, logPath, err := virtualDisplayPaths()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := virtualDisplayLogPath(); got != filepath.Join(`C:\pd`, "chast", "vdisplay.log") {
-		t.Fatalf("log path = %q", got)
+	if statePath != filepath.Join(`C:\pd`, "chast", "virtual-display.json") {
+		t.Fatalf("state path = %q", statePath)
+	}
+	if logPath != filepath.Join(`C:\pd`, "chast", "vdisplay.log") {
+		t.Fatalf("log path = %q", logPath)
 	}
 }
 
 func TestInstallVirtualDisplayRefusesMissingPieces(t *testing.T) {
-	t.Setenv("ProgramData", t.TempDir())
 	root := t.TempDir()
 	err := installVirtualDisplay(Options{Root: root, VirtualDisplayCount: 1})
 	if err == nil || !strings.Contains(err.Error(), hostExe) {
@@ -167,7 +413,7 @@ func TestInstallVirtualDisplayRefusesMissingPieces(t *testing.T) {
 }
 
 func TestUninstallVirtualDisplaySkipsWithoutRecord(t *testing.T) {
-	t.Setenv("ProgramData", t.TempDir())
+	stubKnownFolder(t, windows.FOLDERID_ProgramData, t.TempDir())
 	if err := uninstallVirtualDisplay(Options{Root: t.TempDir()}); err != nil {
 		t.Fatalf("uninstall without a record: %v", err)
 	}
@@ -175,15 +421,19 @@ func TestUninstallVirtualDisplaySkipsWithoutRecord(t *testing.T) {
 
 func TestUninstallVirtualDisplayKeepsFilesWhenHostMissing(t *testing.T) {
 	programData := t.TempDir()
-	t.Setenv("ProgramData", programData)
+	stubKnownFolder(t, windows.FOLDERID_ProgramData, programData)
 	if err := os.MkdirAll(filepath.Join(programData, "chast"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(virtualDisplayStatePath(), []byte(`{"owned":true}`), 0o644); err != nil {
+	statePath, _, err := virtualDisplayPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, []byte(`{"owned":true}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
-	err := uninstallVirtualDisplay(Options{Root: root})
+	err = uninstallVirtualDisplay(Options{Root: root})
 	if err == nil || !strings.Contains(err.Error(), hostExe) {
 		t.Fatalf("missing host uninstall error = %v", err)
 	}
@@ -201,15 +451,19 @@ func TestUninstallEntryAndShortcutRoundtrip(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, viewerExe), []byte("viewer"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("APPDATA", filepath.Join(dir, "appdata"))
+	stubKnownFolder(t, windows.FOLDERID_Programs, filepath.Join(dir, "programs"))
 	opts := Options{Root: root, AppID: "chast-accept-unit", Version: "9.9.9", Shortcut: true, Register: true}
 	key, err := uninstallKey(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
+	shortcut, err := shortcutPath(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		run("reg.exe", "delete", key, "/f")
-		os.Remove(shortcutPath(opts))
+		os.Remove(shortcut)
 	})
 	if err := platformInstall(opts, 2048); err != nil {
 		t.Fatalf("platformInstall: %v", err)
@@ -236,7 +490,6 @@ func TestUninstallEntryAndShortcutRoundtrip(t *testing.T) {
 	if out := query("DisplayIcon"); !strings.Contains(out, viewerExe) {
 		t.Fatalf("DisplayIcon: %s", out)
 	}
-	shortcut := shortcutPath(opts)
 	if _, err := os.Stat(shortcut); err != nil {
 		t.Fatalf("shortcut missing: %v", err)
 	}

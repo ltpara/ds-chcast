@@ -1,5 +1,7 @@
 #include <windows.h>
 
+#include <openssl/evp.h>
+
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -14,6 +16,7 @@
 
 #include <windows.h>
 
+#include "chast/access_ticket.h"
 #include "portable_helper_lifecycle.h"
 #include "portable_helper_recovery.h"
 #include "portable_helper_service_channel.h"
@@ -271,16 +274,8 @@ void test_recovery_record_is_versioned_and_instance_bound() {
         "non-canonical service identity cannot be persisted");
 }
 
-void test_publisher_signature_requires_trusted_pinned_signer() {
+void test_release_policy_fails_closed_without_pinned_key() {
   std::string error;
-  check(!verify_portable_helper_publisher_signature(
-            L"C:\\missing\\chast-host.exe", {}, &error) &&
-            error.find("thumbprint") != std::string::npos,
-        "publisher verification rejects a missing certificate pin");
-  check(!verify_portable_helper_publisher_signature(
-            L"C:\\missing\\chast-host.exe", "not-a-thumbprint", &error) &&
-            error.find("hexadecimal") != std::string::npos,
-        "publisher verification rejects malformed certificate pins");
   PortableHelperServiceSpec selected_instance_spec;
   selected_instance_spec.service_name = L"must-be-cleared";
   PortableHelperInstanceId zero_instance_id{};
@@ -293,41 +288,31 @@ void test_publisher_signature_requires_trusted_pinned_signer() {
   const DWORD image_length = GetModuleFileNameW(
       nullptr, image, static_cast<DWORD>(std::size(image)));
   check(image_length != 0 && image_length < std::size(image),
-        "resolve the unsigned lifecycle test executable for signature rejection");
+        "resolve the lifecycle test executable for release pin checks");
   if (image_length != 0 && image_length < std::size(image)) {
-    check(!verify_portable_helper_publisher_signature(
-              std::wstring(image, image_length), std::string(64, '0'), &error) &&
-              error.find("Authenticode validation failed") != std::string::npos,
-          "an unsigned executable is rejected even when a publisher pin is configured");
-
     error.clear();
-    const bool configured_signature_ok =
-        verify_configured_portable_helper_publisher_signature(
-            std::wstring(image, image_length), &error);
-    if (!configured_signature_ok &&
-        error.find("staging is disabled") != std::string::npos) {
-      PortableHelperServiceSpec spec;
-      spec.service_name = L"must-be-cleared";
-      error.clear();
-      check(!stage_portable_helper_service_image(&spec, &error) &&
-                spec.service_name.empty() &&
-                error.find("staging is disabled") != std::string::npos,
-            "an unset publisher pin rejects staging before elevation or filesystem access");
+    check(!verify_configured_portable_helper_release(
+              std::wstring(image, image_length), true, &error) &&
+              error.find("staging is disabled") != std::string::npos,
+          "an unset Ed25519 release pin rejects configured verification");
 
-      PortableHelperInstanceId approved_instance_id{};
-      approved_instance_id[0] = 0x7b;
-      spec.service_name = L"must-be-cleared";
-      error.clear();
-      check(!stage_portable_helper_service_image_for_instance(
-                approved_instance_id, &spec, &error) &&
-                spec.service_name.empty() &&
-                error.find("staging is disabled") != std::string::npos,
-            "instance-bound staging preserves fail-closed publisher policy before filesystem access");
-    } else {
-      check(configured_signature_ok ||
-                error.find("Authenticode validation failed") != std::string::npos,
-            "configured publisher verification accepts only a trusted pinned signature");
-    }
+    PortableHelperServiceSpec spec;
+    spec.service_name = L"must-be-cleared";
+    error.clear();
+    check(!stage_portable_helper_service_image(&spec, &error) &&
+              spec.service_name.empty() &&
+              error.find("staging is disabled") != std::string::npos,
+          "an unset release pin rejects staging before elevation or filesystem access");
+
+    PortableHelperInstanceId approved_instance_id{};
+    approved_instance_id[0] = 0x7b;
+    spec.service_name = L"must-be-cleared";
+    error.clear();
+    check(!stage_portable_helper_service_image_for_instance(
+              approved_instance_id, &spec, &error) &&
+              spec.service_name.empty() &&
+              error.find("staging is disabled") != std::string::npos,
+          "instance-bound staging preserves fail-closed release policy before filesystem access");
   }
 }
 
@@ -449,6 +434,344 @@ struct TempDirectory {
     std::filesystem::remove_all(path, ignored);
   }
 };
+
+struct TestReleaseKey {
+  std::array<uint8_t, 32> seed{};
+  std::vector<uint8_t> public_key;
+  std::string public_text;
+  std::string key_id;
+};
+
+bool create_test_release_key(uint8_t fill, TestReleaseKey* key) {
+  if (key == nullptr) return false;
+  *key = {};
+  key->seed.fill(fill);
+  EVP_PKEY* private_key = EVP_PKEY_new_raw_private_key(
+      EVP_PKEY_ED25519, nullptr, key->seed.data(), key->seed.size());
+  if (private_key == nullptr) return false;
+  key->public_key.resize(32);
+  size_t public_length = key->public_key.size();
+  const bool derived = EVP_PKEY_get_raw_public_key(
+      private_key, key->public_key.data(), &public_length) == 1 &&
+      public_length == key->public_key.size();
+  EVP_PKEY_free(private_key);
+  if (!derived) return false;
+  std::array<uint8_t, 32> digest{};
+  unsigned int digest_length = 0;
+  if (EVP_Digest(key->public_key.data(), key->public_key.size(),
+                 digest.data(), &digest_length, EVP_sha256(), nullptr) != 1 ||
+      digest_length != digest.size())
+    return false;
+  constexpr char digits[] = "0123456789abcdef";
+  key->key_id.clear();
+  for (size_t index = 0; index < 8; ++index) {
+    key->key_id.push_back(digits[digest[index] >> 4]);
+    key->key_id.push_back(digits[digest[index] & 0x0f]);
+  }
+  key->public_text = chast::encode_ticket_base64url(key->public_key);
+  return key->public_text.size() == 43;
+}
+
+bool sign_test_release_manifest(const TestReleaseKey& key,
+                                const std::vector<uint8_t>& manifest,
+                                std::string* signature_text) {
+  if (signature_text == nullptr) return false;
+  EVP_PKEY* private_key = EVP_PKEY_new_raw_private_key(
+      EVP_PKEY_ED25519, nullptr, key.seed.data(), key.seed.size());
+  if (private_key == nullptr) return false;
+  EVP_MD_CTX* context = EVP_MD_CTX_new();
+  std::vector<uint8_t> signature(64);
+  size_t signature_length = signature.size();
+  const bool signed_ok =
+      context != nullptr &&
+      EVP_DigestSignInit(context, nullptr, nullptr, nullptr, private_key) == 1 &&
+      EVP_DigestSign(context, signature.data(), &signature_length,
+                     manifest.data(), manifest.size()) == 1 &&
+      signature_length == signature.size();
+  EVP_MD_CTX_free(context);
+  EVP_PKEY_free(private_key);
+  if (!signed_ok) return false;
+  *signature_text = chast::encode_ticket_base64url(signature);
+  return !signature_text->empty();
+}
+
+std::string sha256_hex(const std::vector<uint8_t>& bytes) {
+  std::array<uint8_t, 32> digest{};
+  unsigned int length = 0;
+  if (EVP_Digest(bytes.data(), bytes.size(), digest.data(), &length,
+                 EVP_sha256(), nullptr) != 1 ||
+      length != digest.size())
+    return {};
+  constexpr char digits[] = "0123456789abcdef";
+  std::string text;
+  text.reserve(digest.size() * 2);
+  for (const uint8_t byte : digest) {
+    text.push_back(digits[byte >> 4]);
+    text.push_back(digits[byte & 0x0f]);
+  }
+  return text;
+}
+
+bool write_test_file(const std::filesystem::path& path,
+                     const std::vector<uint8_t>& bytes) {
+  std::ofstream output(path, std::ios::binary | std::ios::trunc);
+  output.write(reinterpret_cast<const char*>(bytes.data()),
+               static_cast<std::streamsize>(bytes.size()));
+  return static_cast<bool>(output);
+}
+
+void test_release_manifest_verification() {
+  TempDirectory temp;
+  check(!temp.path.empty(), "create an isolated release manifest fixture");
+  if (temp.path.empty()) return;
+  const auto release_dir = temp.path / L"release";
+  std::error_code filesystem_error;
+  std::filesystem::create_directory(release_dir, filesystem_error);
+  check(!filesystem_error, "create an isolated release directory");
+  if (filesystem_error) return;
+
+  wchar_t executable[MAX_PATH * 2]{};
+  const DWORD executable_length = GetModuleFileNameW(
+      nullptr, executable, static_cast<DWORD>(std::size(executable)));
+  check(executable_length != 0 && executable_length < std::size(executable),
+        "resolve the test executable as a release image");
+  if (executable_length == 0 || executable_length >= std::size(executable))
+    return;
+  std::ifstream input(std::filesystem::path(executable),
+                      std::ios::binary | std::ios::in);
+  const std::vector<uint8_t> image_bytes(
+      (std::istreambuf_iterator<char>(input)),
+      std::istreambuf_iterator<char>());
+  check(!image_bytes.empty(), "read the test executable release bytes");
+  if (image_bytes.empty()) return;
+
+  TestReleaseKey key;
+  TestReleaseKey other_key;
+  check(create_test_release_key(0x37, &key), "create the test release key");
+  check(create_test_release_key(0x91, &other_key),
+        "create a second test release key");
+  const std::string digest = sha256_hex(image_bytes);
+  check(digest.size() == 64, "compute the test release SHA-256");
+  if (digest.size() != 64) return;
+
+  const auto image_path = release_dir / L"chast-host.exe";
+  const auto manifest_path =
+      release_dir / kPortableHelperReleaseManifestName;
+  const auto signature_path =
+      release_dir / kPortableHelperReleaseSignatureName;
+  check(write_test_file(image_path, image_bytes),
+        "write the test release image");
+  const std::string manifest_text =
+      "chast-release-manifest-v1\n"
+      "key_id=" + key.key_id + "\n"
+      "name=chast-host.exe\n"
+      "version=1.2.3\n"
+      "size=" + std::to_string(image_bytes.size()) + "\n"
+      "sha256=" + digest + "\n"
+      "build_id=test-build\n";
+  const std::vector<uint8_t> manifest_bytes(manifest_text.begin(),
+                                            manifest_text.end());
+  std::string signature;
+  check(sign_test_release_manifest(key, manifest_bytes, &signature),
+        "sign the test release manifest");
+  check(write_test_file(manifest_path, manifest_bytes),
+        "write the test release manifest");
+  check(write_test_file(signature_path,
+                        std::vector<uint8_t>(signature.begin(), signature.end())),
+        "write the detached release signature");
+
+  const auto verify = [&](const std::wstring& image,
+                          const std::wstring& manifest,
+                          const std::wstring& signature_file,
+                          std::string_view public_key,
+                          std::string_view key_id,
+                          std::string_view release_name,
+                          bool require_image_name) {
+    std::string error;
+    return verify_portable_helper_release(
+        image, manifest, signature_file, public_key, key_id, release_name,
+        require_image_name, &error);
+  };
+  check(verify(image_path.wstring(), manifest_path.wstring(),
+               signature_path.wstring(), key.public_text, key.key_id,
+               "chast-host.exe", true),
+        "a canonical manifest and matching image pass Ed25519 verification");
+  check(!verify(image_path.wstring(), manifest_path.wstring(),
+                signature_path.wstring(), key.public_text, other_key.key_id,
+                "chast-host.exe", true),
+        "a manifest key id that does not match the pin is rejected");
+  check(!verify(image_path.wstring(), manifest_path.wstring(),
+                signature_path.wstring(), other_key.public_text, key.key_id,
+                "chast-host.exe", true),
+        "a manifest signature from another publisher key is rejected");
+
+  const std::string mismatched_key_manifest_text =
+      "chast-release-manifest-v1\n"
+      "key_id=" + other_key.key_id + "\n"
+      "name=chast-host.exe\n"
+      "version=1.2.3\n"
+      "size=" + std::to_string(image_bytes.size()) + "\n"
+      "sha256=" + digest + "\n"
+      "build_id=test-build\n";
+  const std::vector<uint8_t> mismatched_key_manifest(
+      mismatched_key_manifest_text.begin(), mismatched_key_manifest_text.end());
+  std::string mismatched_key_signature;
+  check(sign_test_release_manifest(key, mismatched_key_manifest,
+                                   &mismatched_key_signature) &&
+            write_test_file(manifest_path, mismatched_key_manifest) &&
+            write_test_file(
+                signature_path,
+                std::vector<uint8_t>(mismatched_key_signature.begin(),
+                                     mismatched_key_signature.end())) &&
+            !verify(image_path.wstring(), manifest_path.wstring(),
+                    signature_path.wstring(), key.public_text, other_key.key_id,
+                    "chast-host.exe", true),
+        "a key id that is not derived from the pinned public key is rejected");
+  check(write_test_file(manifest_path, manifest_bytes) &&
+            write_test_file(
+                signature_path,
+                std::vector<uint8_t>(signature.begin(), signature.end())),
+        "restore the valid release manifest after the key id test");
+
+  const auto verify_with_pins =
+      [&](const std::vector<PortableHelperReleasePin>& pins) {
+        std::string error;
+        return verify_portable_helper_release(
+            image_path.wstring(), manifest_path.wstring(),
+            signature_path.wstring(), pins, "chast-host.exe", true, &error);
+      };
+  check(verify_with_pins({{key.public_text, key.key_id},
+                          {other_key.public_text, other_key.key_id}}),
+        "a rotation set accepts a manifest signed by either pinned key");
+  check(!verify_with_pins({{other_key.public_text, other_key.key_id}}),
+        "a rotation set rejects a signer outside the set");
+  check(!verify_with_pins({{other_key.public_text, key.key_id}}),
+        "a pinned key id that is not derived from its public key fails closed");
+  const auto parse_pins = [&](std::string_view set,
+                              std::string_view legacy_key,
+                              std::string_view legacy_id,
+                              std::vector<PortableHelperReleasePin>* pins) {
+    std::string error;
+    return parse_portable_helper_release_pins(set, legacy_key, legacy_id, pins,
+                                              &error);
+  };
+  std::vector<PortableHelperReleasePin> rotation_pins;
+  check(parse_pins(key.key_id + ":" + key.public_text + "," +
+                       other_key.key_id + ":" + other_key.public_text,
+                   "", "", &rotation_pins) &&
+            rotation_pins.size() == 2,
+        "a comma-separated rotation set parses into two pins");
+  check(parse_pins("", key.public_text, key.key_id, &rotation_pins) &&
+            rotation_pins.size() == 1,
+        "the legacy single pin remains supported");
+  check(!parse_pins(key.key_id + ":" + key.public_text + ",", "", "",
+                    &rotation_pins),
+        "a trailing comma in the rotation set is rejected");
+  check(!parse_pins(other_key.key_id + ":" + key.public_text, "", "",
+                    &rotation_pins),
+        "a rotation entry whose key id is not derived from its public key is rejected");
+  check(!parse_pins(key.key_id + ":" + key.public_text + "," + key.key_id + ":" +
+                        other_key.public_text,
+                    "", "", &rotation_pins),
+        "duplicate key ids in the rotation set are rejected");
+  const std::string rotated_manifest_text =
+      "chast-release-manifest-v1\n"
+      "key_id=" + other_key.key_id + "\n"
+      "name=chast-host.exe\n"
+      "version=1.2.3\n"
+      "size=" + std::to_string(image_bytes.size()) + "\n"
+      "sha256=" + digest + "\n"
+      "build_id=test-build\n";
+  const std::vector<uint8_t> rotated_manifest(
+      rotated_manifest_text.begin(), rotated_manifest_text.end());
+  std::string rotated_signature;
+  check(sign_test_release_manifest(other_key, rotated_manifest,
+                                   &rotated_signature) &&
+            write_test_file(manifest_path, rotated_manifest) &&
+            write_test_file(
+                signature_path,
+                std::vector<uint8_t>(rotated_signature.begin(),
+                                     rotated_signature.end())) &&
+            verify_with_pins({{key.public_text, key.key_id},
+                              {other_key.public_text, other_key.key_id}}),
+        "a rotation set accepts a manifest signed by the new key");
+  check(write_test_file(manifest_path, manifest_bytes) &&
+            write_test_file(
+                signature_path,
+                std::vector<uint8_t>(signature.begin(), signature.end())),
+        "restore the original signed release after the rotation test");
+
+  check(!verify(image_path.wstring(), manifest_path.wstring(),
+                signature_path.wstring(), key.public_text, key.key_id,
+                "other-host.exe", true),
+        "a manifest naming another release is rejected");
+
+  const auto renamed_image = release_dir / L"renamed-host.exe";
+  check(write_test_file(renamed_image, image_bytes),
+        "write a renamed copy of the release image");
+  check(!verify(renamed_image.wstring(), manifest_path.wstring(),
+                signature_path.wstring(), key.public_text, key.key_id,
+                "chast-host.exe", true),
+        "the release name check rejects a renamed source image");
+  check(verify(renamed_image.wstring(), manifest_path.wstring(),
+               signature_path.wstring(), key.public_text, key.key_id,
+               "chast-host.exe", false),
+        "staged images are checked by manifest, size and digest without their target name");
+
+  std::string tampered_manifest = manifest_text;
+  const size_t build_position = tampered_manifest.find("build_id=");
+  if (build_position != std::string::npos)
+    tampered_manifest[build_position + 9] = 'X';
+  check(write_test_file(manifest_path,
+                        std::vector<uint8_t>(tampered_manifest.begin(),
+                                             tampered_manifest.end())) &&
+            !verify(image_path.wstring(), manifest_path.wstring(),
+                    signature_path.wstring(), key.public_text, key.key_id,
+                    "chast-host.exe", true),
+        "a manifest changed after signing is rejected");
+  check(write_test_file(manifest_path, manifest_bytes),
+        "restore the signed release manifest");
+
+  auto tampered_image = image_bytes;
+  tampered_image.push_back(0);
+  check(write_test_file(image_path, tampered_image) &&
+            !verify(image_path.wstring(), manifest_path.wstring(),
+                    signature_path.wstring(), key.public_text, key.key_id,
+                    "chast-host.exe", true),
+        "an image whose size differs from the manifest is rejected");
+  check(write_test_file(image_path, image_bytes),
+        "restore the verified release image");
+
+  check(std::filesystem::remove(signature_path) &&
+            !verify(image_path.wstring(), manifest_path.wstring(),
+                    signature_path.wstring(), key.public_text, key.key_id,
+                    "chast-host.exe", true),
+        "a missing detached signature is rejected");
+  check(write_test_file(signature_path,
+                        std::vector<uint8_t>(signature.begin(), signature.end())),
+        "restore the detached signature");
+  check(std::filesystem::remove(manifest_path) &&
+            !verify(image_path.wstring(), manifest_path.wstring(),
+                    signature_path.wstring(), key.public_text, key.key_id,
+                    "chast-host.exe", true),
+        "a missing release manifest is rejected");
+
+  const std::string reordered =
+      "chast-release-manifest-v1\n"
+      "name=chast-host.exe\n"
+      "key_id=" + key.key_id + "\n"
+      "version=1.2.3\n"
+      "size=" + std::to_string(image_bytes.size()) + "\n"
+      "sha256=" + digest + "\n"
+      "build_id=test-build\n";
+  check(write_test_file(manifest_path,
+                        std::vector<uint8_t>(reordered.begin(),
+                                             reordered.end())) &&
+            !verify(image_path.wstring(), manifest_path.wstring(),
+                    signature_path.wstring(), key.public_text, key.key_id,
+                    "chast-host.exe", true),
+        "non-canonical manifest field order is rejected");
+}
 
 void test_recovery_root_enumeration_uses_real_isolated_directory_entries() {
   TempDirectory temp;
@@ -1432,9 +1755,10 @@ int main() {
   test_service_start_arguments_are_exact_and_instance_bound();
   test_recovery_record_is_versioned_and_instance_bound();
   test_staging_persists_recovery_before_copy_and_rolls_back_safely();
+  test_release_manifest_verification();
   test_recovery_root_enumeration_uses_real_isolated_directory_entries();
   test_recovery_file_transaction_persists_and_loads_in_isolated_directory();
-  test_publisher_signature_requires_trusted_pinned_signer();
+  test_release_policy_fails_closed_without_pinned_key();
   test_helper_image_copy_is_validated_and_exclusive();
   test_successful_lifecycle_is_ordered_and_idempotent();
   test_start_failure_attempts_stop_and_delete();

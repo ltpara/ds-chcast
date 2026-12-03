@@ -81,6 +81,48 @@ func TestVerifyPublisherRejectsTamperedOrMissingNotice(t *testing.T) {
 	}
 }
 
+func TestVerifyPublisherAcceptsRotationSet(t *testing.T) {
+	oldKey, err := identity.GenerateServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	newKey, err := identity.GenerateServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	outsider, err := identity.GenerateServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := digestOf([]byte("release body"))
+	pinned := []string{oldKey.PublicKeyText(), newKey.PublicKeyText()}
+	for name, signer := range map[string]*identity.Server{"old key": oldKey, "new key": newKey} {
+		t.Run(name, func(t *testing.T) {
+			n := signedPublisherNotice(t, signer, "2.3.0",
+				"https://downloads.example.com/software/chast-2.3.0.exe", digest, 12)
+			if err := VerifyPublisher(n, pinned...); err != nil {
+				t.Fatalf("VerifyPublisher: %v", err)
+			}
+		})
+	}
+	t.Run("outside the set", func(t *testing.T) {
+		n := signedPublisherNotice(t, outsider, "2.3.0",
+			"https://downloads.example.com/software/chast-2.3.0.exe", digest, 12)
+		err := VerifyPublisher(n, pinned...)
+		if err == nil || !strings.Contains(err.Error(), "any pinned key") {
+			t.Fatalf("VerifyPublisher with an unknown signer = %v", err)
+		}
+	})
+	t.Run("duplicate pin", func(t *testing.T) {
+		n := signedPublisherNotice(t, oldKey, "2.3.0",
+			"https://downloads.example.com/software/chast-2.3.0.exe", digest, 12)
+		err := VerifyPublisher(n, oldKey.PublicKeyText(), oldKey.PublicKeyText())
+		if err == nil || !strings.Contains(err.Error(), "duplicate") {
+			t.Fatalf("VerifyPublisher with a duplicate pin = %v", err)
+		}
+	})
+}
+
 func withVersion(n Notice, version string) Notice {
 	n.Version = version
 	return n

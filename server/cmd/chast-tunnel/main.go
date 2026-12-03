@@ -25,6 +25,25 @@ import (
 	"github.com/ltpara/ds-chcast/server/internal/netutil"
 )
 
+// publisherKeySet is injected with -ldflags for packaged builds. It is the
+// same project-owned Ed25519 rotation set compiled into the installer and the
+// elevated helper. A packaged tunnel must not let an untrusted environment
+// variable widen this trust set.
+var publisherKeySet = ""
+
+func effectivePublisherKeys(runtimeKeys []string) []string {
+	compiled := make([]string, 0, 8)
+	for _, value := range strings.Split(publisherKeySet, ",") {
+		if value = strings.TrimSpace(value); value != "" {
+			compiled = append(compiled, value)
+		}
+	}
+	if len(compiled) != 0 {
+		return compiled
+	}
+	return runtimeKeys
+}
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "chast-tunnel:", err)
@@ -79,7 +98,11 @@ func runHost(args []string) error {
 	upnpEnabled := fs.Bool("upnp", false, "map the UDP port on the local UPnP gateway and report it")
 	autoUpdate := fs.Bool("auto-update", false, "stage and launch the installer advertised by the server; needs --server-pubkey")
 	autoUpdateDir := fs.String("auto-update-dir", "", "directory for the downloaded installer (default: updates beside the executable)")
-	publisherPubKey := fs.String("publisher-pubkey", "", "pin the release publisher Ed25519 public key; update notices must carry a matching signature")
+	var publisherPubKeys []string
+	fs.Func("publisher-pubkey", "pin a release publisher Ed25519 public key; repeat during key rotation", func(value string) error {
+		publisherPubKeys = append(publisherPubKeys, value)
+		return nil
+	})
 	requirePublisher := fs.Bool("require-publisher-signature", false, "refuse releases without a valid publisher signature; implied by --publisher-pubkey")
 	lanDiscovery := fs.Bool("lan-discovery", true, "answer LAN discovery pings; exposes id, hostname, username, platform and version on the local link")
 	lanPort := fs.Int("lan-port", lan.DefaultPort, "UDP port for LAN discovery")
@@ -165,7 +188,7 @@ func runHost(args []string) error {
 		UPnP:                      *upnpEnabled,
 		AutoUpdate:                *autoUpdate,
 		UpdateDir:                 *autoUpdateDir,
-		PublisherPublicKey:        *publisherPubKey,
+		PublisherPublicKeys:       effectivePublisherKeys(publisherPubKeys),
 		RequirePublisherSignature: *requirePublisher,
 		WakeRelay:                 *wakeRelay,
 		WakeTargets:               targets,

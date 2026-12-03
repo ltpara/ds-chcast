@@ -26,9 +26,13 @@ func runApplyUpdate(args []string) error {
 	size := fs.Int64("size", 0, "release size in bytes")
 	signature := fs.String("signature", "", "server signature over version, url, sha256 and size")
 	serverPubKey := fs.String("server-pubkey", "", "pinned server Ed25519 public key; required")
-	publisherPubKey := fs.String("publisher-pubkey", "", "pinned release publisher Ed25519 public key; checks a second signature")
+	var publisherPubKeys []string
+	fs.Func("publisher-pubkey", "pin a release publisher Ed25519 public key; repeat during key rotation", func(value string) error {
+		publisherPubKeys = append(publisherPubKeys, value)
+		return nil
+	})
 	publisherSig := fs.String("publisher-sig", "", "publisher signature over version, url, sha256 and size")
-	requirePublisher := fs.Bool("require-publisher", false, "refuse the release unless --publisher-pubkey and a publisher signature are present")
+	requirePublisher := fs.Bool("require-publisher", false, "refuse the release unless a pinned --publisher-pubkey and a publisher signature are present")
 	target := fs.String("target", "", "binary to replace, e.g. chast_viewer.exe")
 	launch := fs.String("launch", "", "binary to start after the swap; defaults to --target")
 	staging := fs.String("dir", "", "staging directory (default: updates beside this helper)")
@@ -60,18 +64,33 @@ func runApplyUpdate(args []string) error {
 	if err := updater.Verify(notice, *serverPubKey); err != nil {
 		return err
 	}
-	if *requirePublisher && (*publisherPubKey == "" || *publisherSig == "") {
+	publisherKeys, err := identity.ParsePublisherKeys(
+		effectivePublisherKeys(append([]string(nil), publisherPubKeys...)))
+	if err != nil {
+		return fmt.Errorf("--publisher-pubkey: %w", err)
+	}
+	if *requirePublisher && (len(publisherKeys) == 0 || strings.TrimSpace(*publisherSig) == "") {
 		return errors.New("--require-publisher needs --publisher-pubkey and --publisher-sig")
 	}
-	if *publisherPubKey != "" {
-		keyID, err := identity.PublisherKeyID(*publisherPubKey)
-		if err != nil {
-			return fmt.Errorf("--publisher-pubkey: %w", err)
+	if len(publisherKeys) != 0 {
+		if strings.TrimSpace(*publisherSig) == "" {
+			return errors.New("--publisher-pubkey needs --publisher-sig")
 		}
-		notice.PublisherKeyID = keyID
-		notice.PublisherSignature = *publisherSig
-		if err := updater.VerifyPublisher(notice, *publisherPubKey); err != nil {
-			return err
+		// The notice carries one signature and no key id, so derive the
+		// signer from the pinned set and let the matching key decide.
+		verified := false
+		for _, key := range publisherKeys {
+			candidate := notice
+			candidate.PublisherKeyID = key.KeyID
+			candidate.PublisherSignature = *publisherSig
+			if err := updater.VerifyPublisher(candidate, key.Text); err == nil {
+				notice = candidate
+				verified = true
+				break
+			}
+		}
+		if !verified {
+			return errors.New("publisher signature was not accepted by any pinned key")
 		}
 	}
 	if strings.TrimSpace(*target) == "" {

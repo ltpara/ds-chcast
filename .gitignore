@@ -1,4 +1,6 @@
 build/
+build-review-clean/
+dist/
 Testing/
 *.user
 .vs/
@@ -6,6 +8,18 @@ Testing/
 *.h264
 *.h265
 *.bmp
+
+# Detached release metadata produced beside packaged installers.
+*.release-manifest
+*.release-manifest.sig
+chast-*-release.json
+chast-*-release.json.sig
+
+# Local review artifacts and accidental shell output. These are generated
+# locally and must not be part of source commits.
+/$null
+/ds-chcastbuildgui-viewer-*.png
+/server/chast-setup.exe
 
 # Optional third-party virtual display driver package: fetched locally by
 # tools/fetch-usbmmidd.ps1, never committed.

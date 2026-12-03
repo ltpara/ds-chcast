@@ -288,6 +288,52 @@ func PublisherKeyID(publicKeyText string) (string, error) {
 	return hex.EncodeToString(sum[:8]), nil
 }
 
+// PublisherKey is one pinned release-signing key. ParsePublisherKeys keeps
+// the key text so callers can report which configured key accepted a release.
+type PublisherKey struct {
+	KeyID  string
+	Text   string
+	Public ed25519.PublicKey
+}
+
+// ParsePublisherKeys validates a rotation set of pinned publisher keys. Empty
+// entries are ignored so a repeated CLI flag can be absent, but a set that
+// contains duplicates or more than eight keys is rejected: key selection must
+// remain deterministic and operationally auditable.
+func ParsePublisherKeys(values []string) ([]PublisherKey, error) {
+	keys := make([]PublisherKey, 0, len(values))
+	seenIDs := make(map[string]struct{}, len(values))
+	seenText := make(map[string]struct{}, len(values))
+	for _, raw := range values {
+		text := strings.TrimSpace(raw)
+		if text == "" {
+			continue
+		}
+		pub, err := ParsePublicKey(text)
+		if err != nil {
+			return nil, err
+		}
+		canonical := PublicKeyText(pub)
+		keyID, err := PublisherKeyID(canonical)
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := seenIDs[keyID]; exists {
+			return nil, fmt.Errorf("duplicate publisher key id %s", keyID)
+		}
+		if _, exists := seenText[canonical]; exists {
+			return nil, fmt.Errorf("duplicate publisher public key %s", canonical)
+		}
+		seenIDs[keyID] = struct{}{}
+		seenText[canonical] = struct{}{}
+		keys = append(keys, PublisherKey{KeyID: keyID, Text: canonical, Public: pub})
+		if len(keys) > 8 {
+			return nil, errors.New("at most eight publisher keys may be pinned")
+		}
+	}
+	return keys, nil
+}
+
 // PublisherSoftwareMessage binds the publisher key id and every release field
 // the publisher signs. It deliberately includes the size as well as the digest
 // so a truncated release cannot reuse a signature.
@@ -317,6 +363,26 @@ func (s *Server) SignSoftwarePublisher(keyID, version, downloadURL, digest strin
 		return "", errors.New("publisher signature needs a publisher identity")
 	}
 	return SignSoftwarePublisher(s.priv, keyID, version, downloadURL, digest, size)
+}
+
+// SignReleaseManifest signs the exact canonical manifest bytes installed with
+// the host. The manifest carries its own domain magic, so no extra prefix is
+// added here.
+func (s *Server) SignReleaseManifest(manifest []byte) (string, error) {
+	return s.SignPayload(manifest)
+}
+
+// SignPayload signs caller-provided canonical bytes with the server identity.
+// The caller is responsible for including a schema or domain marker, as the
+// release manifest and release record both do.
+func (s *Server) SignPayload(payload []byte) (string, error) {
+	if s == nil {
+		return "", errors.New("signing needs a publisher identity")
+	}
+	if len(payload) == 0 {
+		return "", errors.New("signed payload is empty")
+	}
+	return Sign(s.priv, payload), nil
 }
 
 // HostMetadataMessage binds the display metadata to the host identity. A

@@ -11,11 +11,13 @@
 
 本项目已具备较完整的 Windows 远程桌面主链路，查看端交互、文件传输和多观看者会话也已覆盖不少常用场景。相较 RustDesk，当前最值得优先处理的差异是便携高权限辅助链路尚不能正向启用，以及虚拟显示缺少可证明的设备身份精确恢复能力。其余较明确差异包括软件编码器选择面较窄、没有远程打印，以及产品明确不实现 Switch Sides。真实 Windows 环境验收和 RustDesk 同条件性能 A/B 仍是证据缺口，不能用源码存在或单机测试代替。
 
+> **2026-12-03 证书前提修正。** 项目当前和长期都不购买公共 CA 证书。H01 不再要求 Authenticode publisher pin，改用项目自管 Ed25519 发布清单；RustDesk 自身的设备身份和更新元数据也使用 Ed25519 签名，而不是靠公共 CA 证明应用发布者。下文历史对照中出现的“真实发布证书”均不再作为 H01 前置。
+
 ## 仍存在的差异
 
 | 优先级 | 差异 | 本项目现状 | RustDesk Windows 对照与判断 |
 | --- | --- | --- | --- |
-| P1 | 便携高权限辅助服务 | H01 的 helper、审批、manager 和 capture 路径已有大量接线，但 Authenticode publisher pin 尚未配置，产品 staged launch 因此 fail-closed；键鼠授权仍关闭。真实 UAC、SCM/SYSTEM、ProgramData ACL、安全桌面和崩溃恢复未验收。 | RustDesk 有可复用的 `portable_service` 路径。当前差异不只是界面或安装选项：本项目的正向产品链路尚未可用。优先补齐真实发布证书配置，再进行隔离管理员环境验收；键鼠授权需先解决输入来源隔离。见[当前状态与计划](current-status-and-next-plan-2026-11-17.md) H01。 |
+| P1 | 便携高权限辅助服务 | H01 的 helper、审批、manager 和 capture 路径已有大量接线，但项目自管 Ed25519 发布公钥/key id 尚未配置，产品 staged launch 因此 fail-closed；键鼠授权仍关闭。真实 UAC、SCM/SYSTEM、ProgramData ACL、安全桌面和崩溃恢复未验收。 | RustDesk 有可复用的 `portable_service` 路径。当前差异不只是界面或安装选项：本项目的正向产品链路尚未可用。优先配置项目发布密钥与签名清单，再进行隔离管理员环境验收；不购买公共 CA。键鼠授权需先解决输入来源隔离。见[当前状态与计划](current-status-and-next-plan-2026-11-17.md) H01。 |
 | P1 | 虚拟显示驱动及精确恢复 | 当前使用 usbmmidd。其受支持接口按数量增减，现有证据不能证明能重建卸载前同一个 PnP 实例；证据不足时恢复流程保留 pending。驱动、显示器热插拔和跨重启恢复尚未实机验收。 | RustDesk Windows 源码包含 RustDesk IDD 与 Amyuni 路径，后端选择面更广。但这不证明 RustDesk 已解决跨重启稳定设备身份这一具体问题。应先决定本项目的目标后端及供应商可支持的身份/回执契约，再扩大真实设备验收。见[usbmmidd 精确输出重建复核](current-status-and-next-plan-2026-11-17.md#2026-11-30-usbmmidd-精确输出重建能力复核)及[显示后端评估](display-output-recreation-backend-assessment-2026-11-30.md)。 |
 | P2 | 软件编码器覆盖 | 本项目 CPU 软件编码目前只有 VP9；H.264、HEVC、AV1 依赖可用的硬件编码后端。 | RustDesk 的 Windows 编码选择包含 VP8 等路径，能提供不同的兼容性/性能取舍。本项目主要差异是软件回退与协商选项更少；是否需要补齐应按目标机器硬件覆盖和兼容需求排序。见[`encoder.h`](../include/chast/encoder.h)、[`encoder_factory.cc`](../src/codec/encoder_factory.cc)及 RustDesk `libs/scrap/src/common/codec.rs`。 |
 | P2（产品暂缓） | 远程打印 | 没有等价的端到端远程打印链路。项目已明确暂缓，等待可签名、可部署并具备回滚方案的 Windows 虚拟打印机驱动。 | RustDesk 有 `src/server/printer_service.rs` 打印服务路径。下载文件后在本机打印不等价于主机应用透明地打印到查看端。若目标客户需要该能力，应先解决驱动签名、部署和回滚，再立项实现协议及两端服务。见[远程打印决策](g19-decision-2026-11-14.md)。 |
@@ -36,7 +38,7 @@
 
 ## 建议的推进顺序
 
-1. **先收口 H01。** 配置真实发布证书 thumbprint，完成隔离管理员环境下 staged launch、UAC、SCM/SYSTEM、ACL、桌面/安全桌面和失败清理验收；键鼠授权继续等待来源隔离后再开放。
+1. **先收口 H01。** 生成并配置项目自管 Ed25519 发布公钥/key id 与签名清单，完成隔离管理员环境下 staged launch、UAC、SCM/SYSTEM、ACL、桌面/安全桌面和失败清理验收；键鼠授权继续等待来源隔离后再开放。
 2. **明确 H02 的恢复目标。** 获取后端供应商支持的稳定设备身份与操作回执契约，或决定更换/增加后端；随后验证安装、缩放、精确移除、失败恢复、重启和热插拔。没有精确身份依据时继续保留 pending。
 3. **按客户需求决定功能取舍。** 先评估软件 VP8 等编码兼容需求；远程打印需先具备驱动签名和部署/回滚条件；Switch Sides 保持有意排除，除非产品范围变更。
 4. **补齐协作与系统验收。** 明确共享密码的产品安全边界；按目标并发规模验证观看者容量。最后完成真实 Windows 设备验收和 RustDesk 同条件 A/B，再更新总体对齐结论。

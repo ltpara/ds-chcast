@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/ltpara/ds-chcast/server/internal/release"
 )
 
 func makeZip(t *testing.T, path string, files map[string]string) {
@@ -129,6 +131,44 @@ func TestOpenSelfRejectsMissingOrTruncatedTrailer(t *testing.T) {
 	}
 }
 
+func TestOpenPayloadFileIgnoresAReplacedPath(t *testing.T) {
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "stub.exe")
+	if err := os.WriteFile(stub, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(dir, "release.zip")
+	makeZip(t, archive, map[string]string{"original.txt": "original"})
+	packed := filepath.Join(dir, "setup-full.exe")
+	if err := AppendPayload(stub, archive, packed); err != nil {
+		t.Fatal(err)
+	}
+	handle, err := os.Open(packed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handle.Close()
+
+	// A second installer with the same name but a different payload stands in
+	// for a replacement at the verified path.
+	otherDir := t.TempDir()
+	replacementArchive := filepath.Join(dir, "replacement.zip")
+	makeZip(t, replacementArchive, map[string]string{"replacement.txt": "replacement"})
+	replacement := filepath.Join(otherDir, filepath.Base(packed))
+	if err := AppendPayload(stub, replacementArchive, replacement); err != nil {
+		t.Fatal(err)
+	}
+
+	payload, err := OpenPayloadFile(handle)
+	if err != nil {
+		t.Fatalf("OpenPayloadFile: %v", err)
+	}
+	entries := payload.Entries()
+	if len(entries) != 1 || entries[0] != "original.txt" {
+		t.Fatalf("handle payload entries = %v, want the verified archive", entries)
+	}
+}
+
 func TestExtractWritesAndOverwrites(t *testing.T) {
 	dir := t.TempDir()
 	archive := filepath.Join(dir, "release.zip")
@@ -245,6 +285,8 @@ func TestSnapshotServiceBinariesRestoresPreviousRelease(t *testing.T) {
 	}
 	write("chast-host.exe", "old host")
 	write("chast-service.exe", "old service")
+	write(release.ManifestName, "old manifest")
+	write(release.SignatureName, "old signature")
 	write("chast_viewer.exe", "viewer")
 
 	backup, err := snapshotServiceBinaries(root)
@@ -257,6 +299,8 @@ func TestSnapshotServiceBinariesRestoresPreviousRelease(t *testing.T) {
 
 	write("chast-host.exe", "new host")
 	write("chast-service.exe", "new service")
+	write(release.ManifestName, "new manifest")
+	write(release.SignatureName, "new signature")
 	if err := backup.restore(); err != nil {
 		t.Fatalf("restore: %v", err)
 	}
@@ -265,6 +309,12 @@ func TestSnapshotServiceBinariesRestoresPreviousRelease(t *testing.T) {
 	}
 	if body, err := os.ReadFile(filepath.Join(root, "chast-service.exe")); err != nil || string(body) != "old service" {
 		t.Fatalf("chast-service.exe = %q, %v", body, err)
+	}
+	if body, err := os.ReadFile(filepath.Join(root, release.ManifestName)); err != nil || string(body) != "old manifest" {
+		t.Fatalf("release manifest = %q, %v", body, err)
+	}
+	if body, err := os.ReadFile(filepath.Join(root, release.SignatureName)); err != nil || string(body) != "old signature" {
+		t.Fatalf("release signature = %q, %v", body, err)
 	}
 	if body, err := os.ReadFile(filepath.Join(root, "chast_viewer.exe")); err != nil || string(body) != "viewer" {
 		t.Fatalf("chast_viewer.exe = %q, %v", body, err)
@@ -282,9 +332,50 @@ func TestSnapshotServiceBinariesWithoutInstalledTree(t *testing.T) {
 	}
 }
 
+func TestSnapshotServiceBinariesRemovesNewReleaseMetadataOnRollback(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "chast")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"chast-host.exe":    "old host",
+		"chast-service.exe": "old service",
+	} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	backup, err := snapshotServiceBinaries(root)
+	if err != nil || backup == nil {
+		t.Fatalf("snapshotServiceBinaries = %v, %v", backup, err)
+	}
+	for name, body := range map[string]string{
+		release.ManifestName:  "new manifest",
+		release.SignatureName: "new signature",
+	} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := backup.restore(); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	for _, name := range []string{release.ManifestName, release.SignatureName} {
+		if _, err := os.Stat(filepath.Join(root, name)); !os.IsNotExist(err) {
+			t.Fatalf("%s survived rollback: %v", name, err)
+		}
+	}
+	if body, err := os.ReadFile(filepath.Join(root, "chast-host.exe")); err != nil || string(body) != "old host" {
+		t.Fatalf("chast-host.exe = %q, %v", body, err)
+	}
+	backup.discard()
+}
+
 func TestInstallRestoresBinariesWhenExtractionFails(t *testing.T) {
 	dir := t.TempDir()
 	root := filepath.Join(dir, "chast")
+	logPath := filepath.Join(dir, "logs", "install.log")
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -318,14 +409,112 @@ func TestInstallRestoresBinariesWhenExtractionFails(t *testing.T) {
 	}
 
 	payload := openZip(t, archive)
-	if err := Install(payload, Options{Root: root, Quiet: true}); err == nil {
+	err = Install(payload, Options{Root: root, Quiet: true, LogPath: logPath})
+	if err == nil {
 		t.Fatal("an escaping payload was installed")
+	}
+	if !strings.Contains(err.Error(), "(log: "+logPath+")") {
+		t.Fatalf("install error does not name the log: %v", err)
+	}
+	logBody, readErr := os.ReadFile(logPath)
+	if readErr != nil {
+		t.Fatalf("read install log: %v", readErr)
+	}
+	for _, want := range []string{
+		"=== chast install ",
+		"preflight: checking install path",
+		"preflight passed",
+		"error: payload entry \"../escaped.txt\" escapes the install directory",
+		logPath,
+	} {
+		if !strings.Contains(string(logBody), want) {
+			t.Fatalf("install log is missing %q:\n%s", want, logBody)
+		}
 	}
 	if body, err := os.ReadFile(filepath.Join(root, "chast-host.exe")); err != nil || string(body) != "old host" {
 		t.Fatalf("chast-host.exe = %q, %v", body, err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "escaped.txt")); !os.IsNotExist(err) {
 		t.Fatalf("escaping entry was written: %v", err)
+	}
+}
+
+func TestInstallWritesProgressToLogWhileQuiet(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "chast")
+	logPath := filepath.Join(dir, "logs", "install.log")
+	archive := filepath.Join(dir, "release.zip")
+	makeZip(t, archive, map[string]string{"chast_viewer.exe": "viewer"})
+	payload := openZip(t, archive)
+
+	var shown []string
+	opts := Options{
+		Root:    root,
+		Quiet:   true,
+		LogPath: logPath,
+		Logf: func(format string, args ...any) {
+			shown = append(shown, format)
+		},
+	}
+	if err := Install(payload, opts); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if len(shown) != 0 {
+		t.Fatalf("--quiet displayed progress: %v", shown)
+	}
+	logBody, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(logBody), "installed "+filepath.Join(root, "chast_viewer.exe")) {
+		t.Fatalf("install progress was not written to the log:\n%s", logBody)
+	}
+	if !strings.Contains(string(logBody), "install completed") {
+		t.Fatalf("install completion was not written to the log:\n%s", logBody)
+	}
+}
+
+func TestInstallLogStaysOutsideTheInstallRoot(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "chast")
+	logPath := filepath.Join(dir, "logs", "install.log")
+	archive := filepath.Join(dir, "release.zip")
+	makeZip(t, archive, map[string]string{"chast_viewer.exe": "viewer"})
+	payload := openZip(t, archive)
+	if err := Install(payload, Options{Root: root, Quiet: true, LogPath: logPath}); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if inside(logPath, root) {
+		t.Fatalf("log path %s is inside the install root %s", logPath, root)
+	}
+	if _, err := os.Stat(logPath); err != nil {
+		t.Fatalf("log was lost after install: %v", err)
+	}
+}
+
+func TestInstallWithUnsupportedPlatformWritesTheFinalError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the generic platform reports success on Windows")
+	}
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "logs", "install.log")
+	archive := filepath.Join(dir, "release.zip")
+	makeZip(t, archive, map[string]string{"chast_viewer.exe": "viewer"})
+	payload := openZip(t, archive)
+	err := Install(payload, Options{
+		Root:    filepath.Join(dir, "chast"),
+		Quiet:   true,
+		LogPath: logPath,
+	})
+	if err == nil {
+		t.Fatal("the unsupported platform installed successfully")
+	}
+	logBody, readErr := os.ReadFile(logPath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if !strings.Contains(string(logBody), "error: the chast installer supports Windows only") {
+		t.Fatalf("final error was not logged:\n%s", logBody)
 	}
 }
 

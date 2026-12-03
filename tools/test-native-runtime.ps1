@@ -205,10 +205,27 @@ try {
     $testName = '^TestWindowsNativeRuntimeAcceptance$'
     if ($MultiWindowAudio) { $testName = '^TestWindowsNativeFlutterTabAudioAcceptance$' }
     if ($MultiWindowDisplay) { $testName = '^TestWindowsNativeFlutterDisplayWindowLifecycleAcceptance$' }
-    & go test ./internal/api -run $testName -v -count=1 -timeout 6m *> (Join-Path $runRoot 'acceptance.log')
-    $testExit = $LASTEXITCODE
+    $acceptanceStarted = Get-Date
+    $goExecutable = (Get-Command go -CommandType Application).Source
+    $testExit = & {
+        # Native stderr is part of the acceptance log, even on Windows PowerShell.
+        $ErrorActionPreference = 'Continue'
+        $PSNativeCommandUseErrorActionPreference = $false
+        & $goExecutable test ./internal/api -run $testName -v -count=1 -timeout 6m *> (Join-Path $runRoot 'acceptance.log')
+        $LASTEXITCODE
+    }
     Get-Content -LiteralPath (Join-Path $runRoot 'acceptance.log')
-    if ($testExit -ne 0) { throw "Native process acceptance failed; see $runRoot" }
+    if ($testExit -ne 0) {
+        try {
+            & (Join-Path $PSScriptRoot 'capture-native-failure-diagnostics.ps1') `
+                -StartTime $acceptanceStarted -EndTime (Get-Date) `
+                -ProcessName 'chast_viewer.exe' `
+                -OutputPath (Join-Path $runRoot 'viewer-failure-diagnostics.json')
+        } catch {
+            Write-Warning "Could not collect viewer failure diagnostics: $($_.Exception.Message)"
+        }
+        throw "Native process acceptance failed (Go exit code $testExit); see $runRoot"
+    }
     Write-Output "Native process acceptance passed. Artifacts: $runRoot"
 } finally {
     [Environment]::SetEnvironmentVariable('CHAST_NATIVE_BIN_DIR', $oldBin, 'Process')

@@ -40,10 +40,10 @@ type nativeLiveState struct {
 // native side, plus what the server already accepted so a restart does not
 // replay a settled receipt.
 type liveCommandState struct {
-	Version   int                  `json:"version"`
-	RuntimeID string               `json:"runtime_id"`
-	Commands  []liveconn.Command   `json:"commands"`
-	Acked     map[string]uint64    `json:"acked_receipts,omitempty"`
+	Version   int                `json:"version"`
+	RuntimeID string             `json:"runtime_id"`
+	Commands  []liveconn.Command `json:"commands"`
+	Acked     map[string]uint64  `json:"acked_receipts,omitempty"`
 }
 
 func (h *HostAgent) liveStatePath() string {

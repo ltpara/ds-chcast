@@ -1,14 +1,37 @@
+2026-12-03 离线安装预检与诊断日志（本段优先于下方同日记录）：按当前产品决定，在线/自动更新暂不投入，只收口离线安装可靠性。`chast-setup` 现于任何文件或服务修改前检查安装卷剩余空间（至少 256 MiB）、安装根内运行中的产品进程、Windows 待重启状态、机器级安装目录重解析点/ACL，以及已安装 `DisplayVersion` 是否高于包版本。机器级升级允许待停止的 `chast-host`/`chast-service` 进程先存在，停服后再次检查残留，若有残留则重启服务并中止。安装/卸载日志固定写在安装根之外：机器级为 `%ProgramData%\chast\logs`，用户级为 `%LocalAppData%\chast\logs`；`--quiet` 只抑制控制台输出，日志仍记录逐项进度和最终错误，失败返回实际日志路径。降级默认拒绝，数字版本可用 `--allow-downgrade` 显式放行；`dev` 等非数字版本跳过比较并记录原因。复验：`go test ./internal/setup ./cmd/chast-setup`、`go vet` 通过。日志写入默认路径、quiet 不回显、安装根外日志保留、进程范围、待重启、磁盘空间、数字版本比较及停服后残留进程均已有定向测试。该能力不包含更新服务器、状态上报或自动回滚。详见[不依赖公共 CA 的发布与设备信任方案](release-signing-without-ca-2026-12-03.md)。
+
+2026-12-03 普通安装强制验签（本段优先于下方同日记录）：`chast-setup` 在普通安装、打开内嵌 payload 和创建安装目录之前，强制按自身文件名读取 `.release-manifest` 与 `.sig`，并用打包时通过 `-ldflags` 编入的固定发布公钥集合验证清单、key id、Ed25519 签名、文件名、size 与 SHA-256。缺失清单、篡改安装器、重命名安装器、无固定公钥的构建都会在解包前拒绝；`--list` 与 `--uninstall` 不走该门槛。发布构建不接受 `--allow-unsigned-install`；只有打包时显式 `-AllowUnsignedInstaller` 的开发构建才允许该开关。`package-windows.ps1 -PublisherKey` 同时把 host 固定的旧钥+新钥集合编入安装器，并在打包末尾直接运行生成的安装器 `--verify-release` 自检。主机自动更新也同步下载同名边车，配置了发布公钥时由更新器先复验，否则由安装器内置公钥复验，缺少边车不会启动安装器。端到端复验：测试包 65,218,196 字节，有效安装到隔离目录成功；由第二把轮换钥重签后普通安装仍成功；缺失清单、翻转字节和重命名均在解包前拒绝且未创建安装根；无公钥构建拒绝安装；在签名构建上传 `--allow-unsigned-install` 被拒绝。Go 全量 `test`/`vet`、PowerShell 语法检查通过。该门槛防止漏带签名清单和普通安装静默绕过，但内置公钥仍不是公共 CA 的 Windows 发布者身份，不能抵御能任意替换整个安装器的攻击者。详见[不依赖公共 CA 的发布与设备信任方案](release-signing-without-ca-2026-12-03.md)。
+
+2026-12-03 验签到执行句柄绑定与发布边车补齐（本段优先于下方同日记录）：修复“先按路径验签、再按路径重新打开”之间的替换窗口。`release.VerifyArtifact(*os.File, ...)` 接受已打开句柄，`VerifyArtifactFile` 打开后立即复用该句柄；`setup.Options.SourceFile`、`OpenPayloadFile`、`OpenSelfFile` 让 `chast-setup` 只打开自身一次，验签、解包 payload 和复制卸载器都读同一句柄。主机自动更新抽出 `stageVerifiedInstaller`：下载、摘要复核、拉取 `.release-manifest`/`.sig`、按固定发布公钥验签全部成功后才返回可启动路径；`HostAgent.launchUpdate` 作为可替换 seam，默认仍调用 `updater.Launch`。服务端使用 `--software-publisher-key` 时现强制要求同名 `.pubsig`，`tools/package-windows.ps1 -SoftwareURL` 自动生成并打印部署参数；`.pubsig` 覆盖更新通告的版本/URL/摘要/大小，安装器清单则覆盖安装器字节，两条签名互不替代。复验：`go test ./...`、`go vet ./...` 全通过；Flutter `analyze --no-pub` 无问题、完整 `test --no-pub` 1155/1155 通过；`TestRunUpdateLaunchesOnlyAfterSignedSidecars` 覆盖正确签名启动一次、缺边车/错公钥/篡改通告启动次数为 0；测试密钥打包生成 65,264,708 字节安装器并通过 `--verify-release`，`release.json`、`.release-manifest`/`.sig` 与 `.pubsig` 均生成。测试密钥与构建产物仅用于隔离验证，不是生产密钥。
+
+2026-12-03 机器可读发布记录补齐（本段优先于下方同日记录）：新增 `chast-release-record-v1` 发布记录（`chast-<version>-release.json` + `.sig`），包含版本、构建标识、发布公钥/key id 及每个产物的文件名、size、SHA-256、清单和签名。记录采用固定字段顺序与缩进，验签要求逐字节规范编码；记录自身由发布私钥签名，防止下载服务器替换公钥或哈希。`chast-publish record` 生成记录，`verify-record` 按固定公钥校验记录签名并逐个复验产物与清单。记录中的路径只允许文件名并相对记录目录解析，拒绝绝对路径与目录穿越。`package-windows.ps1 -PublisherKey` 在安装器清单后自动生成并自检记录。复验：测试打包生成 65,210,004 字节安装器及 `chast-0.0.0-rotationtest-release.json`，`verify-record` 通过；篡改记录字段后签名被拒绝；安装器 `--verify-release` 仍通过且未安装文件。Go 全量 `test`/`vet` 通过。
+
+2026-12-03 最终安装器发布清单补齐（本段优先于下方同日记录）：此前 H01 清单只绑定 `chast-host.exe`，最终 `chast-<version>-setup.exe` 只有打印的 SHA-256，缺少可离线验签的发布记录。现 `chast-publish` 新增 `verify` 子命令（`--file`、默认 `<file>.release-manifest`/`.sig`、可重复 `--publisher-key`），`internal/release.VerifyArtifactFile` 校验清单固定格式、key id 命中固定集合、Ed25519 签名、文件名、size 与 SHA-256。`package-windows.ps1 -PublisherKey` 在生成单文件安装器后追加 `chast-<version>-setup.exe.release-manifest` 与 `.release-manifest.sig`，并立即用 `chast-publish verify` 自检，失败即中止打包。安装器自身也可用 `--verify-release --publisher-key <公钥>` 离线核对且不会开始安装。该清单覆盖安装器全部字节，因此同时绑定内嵌 payload、`chast-host.exe` 与 H01 清单；发布公钥仍需通过独立渠道分发，这是不购买公共 CA 的固有边界。安装器清单不使用 `<exe>.manifest`：Windows 会把该名称当作外部应用程序清单加载，实测会导致参数丢失或 SxS 错误；打包脚本会删除残留的旧 `<exe>.manifest`/`.sig`。未提供密钥时安装器仍可构建，但只保留 SHA-256 记录。
+
+端到端复验：使用双钥测试构建打包出 65,210,004 字节安装器，host 清单与安装器清单均由 `chast-publish verify` 自检通过；`chast-0.0.0-rotationtest-setup.exe --verify-release --publisher-key <旧钥>` 输出 installer verified 且未安装任何文件；错误公钥被拒绝；翻转安装器一个字节后 SHA-256 不匹配被拒绝；把安装器重命名后验签因清单 `name` 不匹配被拒绝。残留 `<exe>.manifest` 场景下重跑打包，脚本先删除旧文件并重新生成清单，随后安装器恢复正常参数解析。Go 全量 `test`/`vet` 通过，PowerShell 语法与 `git diff --check` 通过。
+
+2026-12-03 无 CA 发布密钥轮换补齐（本段优先于下方同日记录）：在不购买公共 CA 的前提下，发布者信任改为可并行固定新旧多把 Ed25519 公钥的集合，避免单钥过期、泄露或丢失时旧客户端无法安全接受新版本。Go 侧新增 `identity.ParsePublisherKeys`（忽略空项，拒绝重复 key id/公钥、拒绝超过 8 把、key id 必须由公钥派生）；`updater.VerifyPublisher` 接受密钥集合并按通告 key id 选择唯一 signer；`chast-tunnel` 与 `chast-tunnel apply-update` 的 `--publisher-pubkey`、`chast-server` 的 `--software-publisher-key` 均可重复，INI/.env/环境变量可用逗号分隔；服务端读取 `.pubsig` 一次后必须命中集合中的一把。查看端新增 `CHAST_PUBLISHER_KEYS`（逗号分隔），保留 `CHAST_PUBLISHER_KEY` 兼容，`CHAST_REQUIRE_PUBLISHER=1` 无集合时在启动 helper 前拒绝。H01 C++ 侧新增 `parse_portable_helper_release_pins`：CMake `CHAST_PORTABLE_HELPER_RELEASE_KEYS` 与旧单 key 参数合并，逐条校验 key id 由公钥派生，任一坏条目整体 fail-closed；清单 key id 命中集合中的一把后只用该把公钥验签。`package-windows.ps1` 逐条复核 key id 派生关系并要求发布私钥属于主机固定集合。推荐轮换顺序：同时固定旧钥+新钥的过渡版本仍由旧钥签名并部署 → 后续版本改由新钥签名 → 旧版本退出后移除旧钥。
+
+轮换补齐后复验：Release 全量构建通过；`reviewed_non_destructive` **96/96 PASS、0 SKIP、352.81 秒**（`host_parity` 318.74 秒）；Go 全量 `go test ./...`、`go vet ./...` 通过；Flutter `tunnel_agent_test` **19/19 PASS**，相关 analyze 无问题；`chast-portable-helper-lifecycle-test` 覆盖双钥集合接受旧/新签名、集合外 signer 拒绝、重复/错配 key id 拒绝及旧单 key 兼容；CMake 有效集合可配置，重复 key id、与旧单 key 冲突的集合被拒绝，带集合宏的 `chast.host.tray` 编译通过。当前工作区构建仍未配置真实发布公钥，H01 正向路径继续 fail-closed；隔离管理员机正向验收、真实 UAC/SCM/SYSTEM/ProgramData、H02、W1/W5 与双机仍未关闭。
+
+2026-12-03 证书前提与 H01 发布信任修正（本段优先于下方同日记录）：项目当前和可预见长期阶段都不购买公共 CA 证书。H01 已从 Authenticode publisher pin 改为项目自管 Ed25519 发布清单：`chast-release.manifest` + `.sig`，CMake 固定 `CHAST_PORTABLE_HELPER_RELEASE_PUBKEY/KEY_ID/NAME`，并可用 `CHAST_PORTABLE_HELPER_RELEASE_KEYS`（最多 8 把 `key_id:public_key`）组成无 CA 轮换集合。源映像必须位于 Windows Known Folder API 解析的 Program Files 根下；映像到根目录的每一级目录和映像本身都拒绝重解析点，写权限只允许 SYSTEM、Administrators、TrustedInstaller。清单按固定字段与 LF 严格解析，Ed25519 签名覆盖原始字节，并校验 key id、名称、size 和 SHA-256；暂存复制后在 ProgramData 硬化并再次验证，lifecycle、service channel、worker 和服务入口使用前重复校验。`chast-publish manifest` 生成清单和签名，`package-windows.ps1 -PublisherKey` 从 CMakeCache 校验发布公钥/key id 属于主机固定的集合，避免签出清单但客户端仍永久 fail-closed。
+
+本轮 Release 全量构建成功；`portable_helper_lifecycle`、`portable_helper_authorization`、`portable_helper_elevation`、`portable_helper_manager_lifecycle`、`machine_state_security` 均通过；`reviewed_non_destructive` 全量 **96/96 PASS、0 SKIP、870.60 秒**（`host_parity` 328.01 秒）。Go `internal/release`、`internal/identity`、`internal/setup`、`cmd/chast-publish` 测试及全量 `go vet` 通过。安装安全复核补充：机器级安装根改由 Windows Known Folder API 解析，拒绝 Program Files 之外的 `--root`、重解析点及非受信写 ACL；卸载器必须从安装根内部运行；发布 key id 必须确由固定 Ed25519 公钥派生。上述修改后的 setup 测试、`chast-host`/`chast-service` 构建及完整 96 项 CTest 均已复验。当前构建的发布公钥/key id 仍为空，因此 H01 正向路径按设计 fail-closed；尚未在隔离管理员机完成真实 Program Files→ProgramData→SCM/SYSTEM→撤权/清理正向链路。不购买 CA 的代价仍包括“未知发布者”、SmartScreen/AppLocker/WDAC/EDR 可能拦截。方案见[不依赖公共 CA 的发布与设备信任方案](release-signing-without-ca-2026-12-03.md)。
+
+2026-12-03 代码审查复核（本段优先于下方同日阶段记录）：当前 HEAD `82d1c02`。工作区显示模式链接层、C03 trace 计数和原生验收失败诊断改动复核通过，未发现新增 P0/P1 缺陷。Flutter 1154/1154、Go 全量、管理台 53/53 通过；重建 `chast-display-installer-test` 后完整 `reviewed_non_destructive` CTest **96/96 PASS、0 SKIP、873.64 秒**（`host_parity` 323.27 秒）。首轮 4 项失败是 `build-review-clean` 陈旧二进制缺少新选择器，不是源码回归。C03 历史退出、H01 发布公钥配置/提权、H02 精确 PnP 恢复以及 W1/W5 外部发布门禁仍未关闭。
+
 2026-12-03 多事务恢复当前状态：CCO1/CCOJ1 持久计划与进度、CCOA1 精确计划哈希管理员批准、只读审阅入口、reservation 驱动计划生成器与 `create-recovery-plan` CLI 已完成；新增 `verify-recovery-plan` 只读执行入口。它只接受已批准且全部为布局/模式验证节点的计划，逐动作复核 source binding，分别持久化两轮相同的只读观察收据与 EffectConfirmed，可从 Intent 或 ObservationReceipt 中断后安全重试；含任何写设备动作的计划在追加进度前拒绝。该能力不调用显示/注册表写入，且不会归档或结束源事务，pending gate 继续有效。
 
 Windows Release `chast-host`、`chast-display-installer-test`、`chast-virtual-display-test` 构建通过；最终关联 CTest **8/8 PASS，100.72 秒**（含 display installer、compensation、全部 coordinator 子项及 virtual display CLI），planner 专项覆盖 **12/12 场景，0.59 秒**。测试使用隔离日志、合成布局和 fake backend，未操作真实显示、驱动、注册表、SCM 或真实 ProgramData。专题见[计划审阅与生成记录](display-recovery-coordinator-review-2026-12-03.md)。
 
 只读 verifier 本轮 Windows Release 构建通过；新增 `display_recovery_coordinator_verify` 与 `virtual_display` **2/2 PASS**，覆盖 Intent/ObservationReceipt 中断续接和写动作拒绝；受影响完整关联 CTest **9/9 PASS，101.22 秒**。下一步继续获批写动作的 helper 交接与设备效果确认。
 
-当前仍未实现获批计划执行器、helper 能力交接、崩溃接班和设备动作效果独立确认；CCOJ1 opaque receipt 不能证明设备动作或效果发生。USBMMIDD 对已删除 PnP 实例的精确重建能力、新 adapter LUID 身份映射、跨启动裁决、实机恢复及 W1/W5 门禁继续待。H01 真实签名验收需要本机当前没有的发布证书和签名映像，不阻断隔离协调器开发。
+当前仍未实现获批计划执行器、helper 能力交接、崩溃接班和设备动作效果独立确认；CCOJ1 opaque receipt 不能证明设备动作或效果发生。USBMMIDD 对已删除 PnP 实例的精确重建能力、新 adapter LUID 身份映射、跨启动裁决、实机恢复及 W1/W5 门禁继续待。H01 正向验收需要先生成并配置项目自管 Ed25519 发布公钥/key id，并为 host 生成清单与签名；不再等待公共 CA 证书，该配置工作不阻断隔离协调器开发。
 
 2026-12-02 CPM1/CVD6 联合只读观察已完成：选中 topology 与 persistent-mode 事务时，reservation 现在读取精确 CDB1 绑定的最新 CVD6 Recovery 帧，并将 CPM1、CVD6 的完整输出集合一同映射到卸载时 CUT2；返回 CUT2/CVD6 身份映射及 CPM1 runtime 候选矩阵。CVD5 明确标为旧格式、不给出伪造交叉映射；无交集单独分类；身份冲突或映射不完整时拒绝整份观察。读前/读后重验两份 journal 链与 CDB1 绑定，结果原子发布，过程不写模式或日志、不选恢复目标、不授权设备动作。Windows Release 两个目标构建成功，`host_display_topology_recovery`、`display_compensation_run`、`display_topology_recovery` **3/3 PASS（101.58 秒）**；测试使用合成拓扑/隔离日志与 fake backend，未操作真实显示、驱动、注册表或 SCM。
 
 下一步实现获批计划的独立 helper 能力交接、死亡接班和设备效果独立确认；先补齐每个 action 的持久 Intent、受监督 worker receipt、独立重采样 Confirmed 及未知结果接班规则，再决定是否开放任何设备动作。完整软件闭环通过隔离故障注入后，才安排可回滚 Windows 真实驱动/显示环境验证重启、权限和身份变化；期间不开放活动多事务恢复。
+2026-12-02 功能审计结论与本轮修复见[Windows 远程控制项目功能审计](functional-audit-2026-12-02.md)：方向仍为 Windows 自有协议远控、企业部署与可靠性，不能宣称 W1 外部验收、H01/H02 完成或通过 W5 发布门禁。修复 CMake 显示模式代码的错误链接层和 C03 trace 断言的旧事件误计；C03 Flutter 多标签关闭失败注入/三轮关闭重连 loopback **60.9 秒通过**，历史查看端退出仍未定位。Release 全量构建通过；审计时 reviewed-nondestructive CTest 将 host_parity 门限升至 480 秒后 **92/92 PASS、0 SKIP，311.89 秒**（host_parity 311.87 秒）。Flutter **1154/1154**、Go 全量及管理台 **53/53** 通过。2026-12-03 前提修正：项目不购买公共 CA，H01 改为自管 Ed25519 发布清单；当前仍缺发布公钥/key id 配置。隔离管理员环境、稳定虚拟屏实例身份、双机/生产验收仍是前置；当前 96/96 复核结果见本页顶部。
 
 2026-12-01 联合恢复 reservation 并发闭环验证：在 `display_compensation_run` 增加竞争者尝试获取 topology lease 与同一依赖集 reservation 的用例，确认原 reservation 持有期间两者都被拒绝；再终止原 owner，确认新 owner 能重新取得完整 reservation，且 CDL3/CDC3、桌面事务和 CDB1 durable 记录仍保持 pending、字节不变。Release `display_compensation_run` 首轮 **1/1 PASS，8.70 秒**，随后三轮重复均通过（**3/3，24.83 秒**）。这只验证现有 RAII/volatile 占用释放及 fail-closed 重取，不验证 helper handoff、CCO1 决策续接或设备恢复。当前代码改动限于隔离测试，真实显示/驱动/注册表/SCM/ProgramData 未操作。后续顺序：先完成 CPM1 与已选 CVD6 的只读交叉映射结果模型；再明确 saved registry mode 的目标和多事务 disposition；这些语义固定后才实现 CCO1 持久决定/进度及 helper 接续，最后在可回滚专用 Windows 环境验收真实设备。完整恢复与 W5 发布门禁仍未完成。
 
@@ -27,6 +50,10 @@ Windows Release `chast-host`、`chast-display-installer-test`、`chast-virtual-d
 2026-11-29 驱动包卸载失败语义补充：生命周期现区分 stop/remove 工具失败与设备效果已确认/仍未知；stop 已确认但 remove 未确认时报告部分卸载并保留 pending，不自动盲目重试或执行未经证明安全的补偿。非零退出但效果已确认、以及最终状态复核失败也给出不同诊断。Release 定向 CTest `display_installer`、`virtual_display` **2/2 PASS，18.24 秒**；仅为替身测试，完整 stop/remove 回滚仍未实现。详见[安装卸载监督记录的后续补充](display-driver-lifecycle-2026-11-28.md#2026-11-29-后续部分卸载状态诊断)。
 
 2026-11-29 卸载两阶段崩溃恢复回归：在隔离进程中先确认 stop，再令 remove 等待超时；验证 stop 终结记录与 remove pending 并存、杀死 helper 后由新进程接手，只有移除效果完整可见才退休日志，恢复不重放命令。并补充 stop 未确认时的错误诊断。Release `display_installer`、`virtual_display` **2/2 PASS，16.95 秒**。目前仍是 stop/remove 两条命令各自的日志，没有共同 operation ID，也未消除阶段间跨会话协调窗口；完整回滚和真实驱动仍待。详见[生命周期后续记录](display-driver-lifecycle-2026-11-28.md#2026-11-29-后续部分卸载状态诊断)。
+
+2026-12-02 审计建议执行跟进（本节覆盖下方较早阶段记录中的优先级排序）：C03 保持为未定位的查看端进程退出风险，不推测修改关闭流程；`tools/test-native-runtime.ps1` 现在只在原生进程验收失败时调用 `tools/capture-native-failure-diagnostics.ps1`，收集验收时间窗内与 `chast_viewer.exe` 匹配的 Application Error/WER 事件，以及 WER 报告/转储的文件元数据，不复制可能含会话画面的 dump。复查 2026-11-22 11:30–12:30 本机事件日志未找到 1000/1001/1002 匹配项，WER/CrashDumps 也没有查看端产物；这与既有“当时没有退出码、堆栈或 dump”的证据一致，不能据此认定已定位或修复。
+
+当前执行顺序：1）继续用新的失败诊断收口 C03；2）H01 保持 fail-closed；项目当前和长期都不购买公共 CA，发布真实性改为项目自管 Ed25519 清单，当前构建尚未配置发布公钥/key id。配置后仍需在隔离管理员环境完成正向 staged launch/UAC/SCM/SYSTEM/ACL 验收，键鼠 grant 继续关闭。3）H02 保留“精确恢复原 PnP 输出”既定目标；在取得可支持的稳定身份/回执后再推进执行器，先解决跨启动人工裁决、saved registry mode 处置与事务 disposition，不能以数量或枚举顺序替代原输出。4）按原门槛完成 W1 外部验收和 W5 发布候选门禁；双机仍按既定决定后置。软件编码器扩展、远程打印、共享密码等产品取舍继续按客户需求排序，不挤占核心可靠性与发布验收。
 
 # 当前完成状态与后续计划
 
@@ -495,7 +522,7 @@ SCM 安装/卸载编排新增快照、逆序回滚及 fake SCM/防火墙事务�
 
 | 任务 | 待实现范围 |
 | --- | --- |
-| H01 | 部分完成：helper/session-worker、service handler、manager runtime、本机 approval receipt、原 viewer 生命周期 owner 与 per-viewer capture 视频路径已接线；授权 viewer 使用独立 CPU BGRA→software VP9 源，兄弟 viewer 保持原 codec，限主显示器/VP9/单路/最高 5 FPS，grant 仅含 capture。撤权立即关闭 Ready gate，在途 RPC 后台排空，再执行 Stop/ACK/进程退出。Capture 失败已有 fake-task 回退回归；manager IPC 使用 request-correlated 泛化结果，失败时 fail-closed、不转发 child 诊断；集成覆盖 cleanup 首拒绝/异常/成功重试、错误 request ID 回执拒绝，并经 `HostServer` 验证 viewer 失败终态、gate 关闭及共享 H264 保持（`portable_helper_elevation` 连续 3/3）。2026-11-27 staging 新增创建目录前 durable root intent；恢复扫描选择支持 intent-only、缺失 record 和 legacy record，冲突失败关闭；intent 临时文件及目录/intent 清理失败可保留重试。隔离回归覆盖候选/临时文件边界与目录删除重试；Release host/service/lifecycle/parity 构建通过，lifecycle 与 manager lifecycle CTest 各重复 3/3。真实 ProgramData 文件扫描/ACL、UAC、SCM/SYSTEM、桌面/安全桌面和崩溃恢复仍未实机验收；Authenticode pin 未配置，正向产品 staged launch 仍 fail-closed。键鼠来源冲突未解决，grant 继续关闭，需 WDK/source-isolated HID。下一步按计划取得真实发布证书 pin，再在隔离管理员环境进行正向产品链路验收。 |
+| H01 | 部分完成：helper/session-worker、service handler、manager runtime、本机 approval receipt、原 viewer 生命周期 owner 与 per-viewer capture 视频路径已接线；授权 viewer 使用独立 CPU BGRA→software VP9 源，兄弟 viewer 保持原 codec，限主显示器/VP9/单路/最高 5 FPS，grant 仅含 capture。撤权立即关闭 Ready gate，在途 RPC 后台排空，再执行 Stop/ACK/进程退出。Capture 失败已有 fake-task 回退回归；manager IPC 使用 request-correlated 泛化结果，失败时 fail-closed、不转发 child 诊断；集成覆盖 cleanup 首拒绝/异常/成功重试、错误 request ID 回执拒绝，并经 `HostServer` 验证 viewer 失败终态、gate 关闭及共享 H264 保持（`portable_helper_elevation` 连续 3/3）。2026-11-27 staging 新增创建目录前 durable root intent；恢复扫描选择支持 intent-only、缺失 record 和 legacy record，冲突失败关闭；intent 临时文件及目录/intent 清理失败可保留重试。隔离回归覆盖候选/临时文件边界与目录删除重试；Release host/service/lifecycle/parity 构建通过，lifecycle 与 manager lifecycle CTest 各重复 3/3。2026-12-03 起发布真实性改为项目自管 Ed25519 清单（不再购买公共 CA）；当前构建未配置发布公钥/key id，正向 staged launch 仍 fail-closed。真实 ProgramData 文件扫描/ACL、UAC、SCM/SYSTEM、桌面/安全桌面和崩溃恢复仍未实机验收。键鼠来源冲突未解决，grant 继续关闭，需 WDK/source-isolated HID。下一步配置发布公钥/key id，再在隔离管理员环境进行正向产品链路验收。 |
 | H02 | 扩展虚拟显示后端、自定义分辨率、驱动签名/分发条件及多 GPU、HDR、热插拔回退 |
 | H03 | 本机集中上传、断点续传和幂等归档已实现并通过真实便携主机 loopback 整链；生产服务/部署与双机验收后置，源 MP4 自动清理/保留策略仍待定义 |
 | O01 | 活动连接与指令已落库，快照 CAS 已修复且有 SQLite 双 Store 回归；仍需 PostgreSQL 双 Store 验证、共享限流、录制存储和跨实例写入协调，以及实际两实例指令投递与故障接管验收 |
@@ -571,3 +598,31 @@ macOS、Linux、Android、iOS 完整产品化，官方 RustDesk hbbs/hbbr 无修
 - [S03 PostgreSQL 验收](postgres-console-acceptance-2026-11-17.md)
 - [S03 角色并发保护验收](role-concurrency-acceptance-2026-11-17.md)
 - [S03 删除、解绑与交互验收](role-actions-acceptance-2026-11-17.md)
+
+## 2026-12-03 证书前提修正
+
+项目当前和长期都不购买公共 CA 证书。H01 不再以 Authenticode 发布证书或
+`CHAST_PORTABLE_HELPER_PUBLISHER_CERT_SHA256` 为前置条件，改为项目自管
+Ed25519 发布清单（`chast-release.manifest` + `.sig`）。公钥/key id 编译进
+tray；源映像必须位于 `%ProgramFiles%` 且不可被普通用户修改；清单签名、
+名称、大小和 SHA-256 在暂存前后及 lifecycle/service/worker 每次使用前校验。
+未配置发布公钥/key id 时继续 fail-closed。
+
+不买 CA 的代价仍然存在：Windows 显示“未知发布者”，SmartScreen、
+AppLocker、WDAC 和部分 EDR 可能拦截。QUIC 继续自签 + 指纹 pin；服务端 TLS
+使用自签证书 + 客户端预置 CA 或企业内部 CA；更新包继续使用项目 Ed25519
+密钥；虚拟显示驱动仍必须依赖厂商/Microsoft 已签名包或 Microsoft 驱动签名
+流程。完整策略见
+[不依赖公共 CA 的发布与设备信任方案](release-signing-without-ca-2026-12-03.md)。
+
+### 2026-12-03 托管更新端到端验收
+
+隔离环境以临时 Ed25519 密钥和真实 `chast-server.exe` 完成托管更新链路：缺失
+或错误 `.pubsig` 时服务拒绝进入运行态；合法签名后服务启动并由 `/v1/server`
+发布与安装器版本、URL、大小、SHA-256 和发布者签名一致的通告。真实主机更新
+测试读取该通告，下载约 65 MB 安装器及 `.release-manifest`/`.sig`，验证服务端
+通告、发布者签名和文件摘要，再把暂存路径交给模拟启动器；未实际执行安装器。
+专项测试、`go vet ./internal/agent`、相关服务端/发布工具测试和 vet，以及本轮
+`go test ./...`、`go vet ./...` 均通过。临时密钥只用于隔离验收，生产发布密钥
+尚未配置；H01 正向链路仍需在隔离管理员机完成 UAC、SCM/SYSTEM、ProgramData ACL
+和真实 helper staged launch 验收。

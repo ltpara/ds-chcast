@@ -10,7 +10,8 @@ import (
 
 // Launch starts the staged installer and detaches it so the agent can exit or
 // be terminated while the installer replaces the running binaries. The caller
-// is responsible for verifying the digest first (see Verify and Fetch).
+// is responsible for verifying the digest and installer release first (see
+// Verify, Fetch and VerifyInstallerRelease).
 func Launch(path string) error {
 	_, err := LaunchEnv(path, nil)
 	return err

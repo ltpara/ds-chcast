@@ -14,6 +14,7 @@
 #include "portable_helper_recovery.h"
 #include "portable_helper_service_channel.h"
 #include "portable_helper_service_worker.h"
+#include "portable_helper_staging.h"
 #include "portable_helper_worker_session.h"
 
 namespace chast::host {
@@ -135,7 +136,15 @@ DWORD run_service_main(DWORD count, LPWSTR* arguments) {
             &spec, &detail);
         if (!valid_spec ||
             _wcsicmp(current.image_path.c_str(), spec.executable_path.c_str()) != 0 ||
-            !chast::machine_state_file_trusted(spec.executable_path, &detail)) {
+            !chast::machine_state_file_trusted(spec.executable_path, &detail) ||
+            !chast::machine_state_file_trusted(
+                portable_helper_release_manifest_path(spec.staging_directory),
+                &detail) ||
+            !chast::machine_state_file_trusted(
+                portable_helper_release_signature_path(spec.staging_directory),
+                &detail) ||
+            !verify_configured_portable_helper_release(spec.executable_path,
+                                                       false, &detail)) {
           exit_code = ERROR_ACCESS_DENIED;
         } else {
           PortableHelperServiceSpec recorded_spec;

@@ -3,6 +3,11 @@
 更新日期：2026-11-28
 分支：`codex/complete-workspace-2026-11-20`
 
+> **2026-12-03 证书前提修正。** 项目当前和长期都不购买公共 CA 证书。
+> 下文中 11 月记录的 Authenticode publisher pin、WinVerifyTrust 和“等待
+> 真实发布证书”均为历史阶段；现行 H01 使用项目自管 Ed25519 发布清单，
+> 见[不依赖公共 CA 的发布与设备信任方案](release-signing-without-ca-2026-12-03.md)。
+
 2026-11-28 H01 Capture RPC failure result、相关性与 cleanup 重试：manager IPC 使用 request-correlated `ManagerCaptureFrameResult`，payload 严格为单字节 success/failure；失败时 parent fail-closed 并开始既有 cleanup，成功后才读取 PNG chunks。callback 原始错误不跨 pipe 传输，parent 映射为稳定通用文案，避免将 elevated child 诊断内容送至远端 viewer。集成 manager child→HostServer 故障回归经 event barrier 确认 callback 进入；Capture 失败后 cleanup 首次拒绝、第二次抛异常、第三次成功，child 内检查尝试次数及最终 revoked 状态，parent 验证 viewer `Failed`、Ready gate 关闭、child 退出及共享 H264 保持。另用认证过的隔离 manager peer 返回错误 request ID 的成功 result，parent 拒绝回执、fail-closed 并撤销 forwarding gate。增强故障路径时修正旧 fake-task 回退测试的偶发 IDR 等待波动：恢复 codec 后显式请求 keyframe，最多等待 8 秒。Release `chast-host-parity-test` 构建通过；`portable_helper_elevation --repeat until-fail:3` **3/3 PASS（总计 153.78 秒，单轮 51.21、51.37、51.20 秒）**。manager child、批准 receipt 和媒体均为隔离 fixture，不是 UAC、签名 SYSTEM/SCM worker、ProgramData ACL 或真实桌面采集验收。
 
 2026-11-28 H01 per-viewer Capture RPC 失败与共享流恢复回归：隔离 helper task 先提供 VP9 帧，再注入一次 capture failure 并返回明确 reason；HostServer 将 `Failed` 与 reason 送给原 viewer，撤销 helper task、停止该 capture 源并将 viewer 恢复到共享 H264/IDR。Release parity-test 重建成功，`portable_helper_elevation` CTest（高完整度 `--elevation` 场景）`--repeat until-fail:3` **3/3 PASS**。这证明 fake helper 场景的 host 状态传播和源回退，不证明真实 manager pipe、签名 worker 或桌面恢复。
@@ -28,7 +33,7 @@
 状态：截至 2026-11-27，H01 的 helper 生命周期、service/worker runtime、授权 IPC、cleanup journal 与 per-viewer capture 链路已接入代码；本机审批 receipt 交后台 elevated manager，WorkerReady 后仅向获批 viewer 提供主显示器 capture，独立 CPU 软件 VP9 源最高 5 FPS。撤权立即关闭 task Ready gate，后台按序完成在途 RPC、Stop ACK 与 manager 进程退出。键鼠 grant 仍 fail-closed；真实发布签名、UAC、SCM/SYSTEM、ProgramData 和桌面验收尚未完成。
 2026-11-27 H01 Capture RPC 撤权竞态修复与验证：发现同步 cancel 会在 viewer 控制循环等待最长 5 秒 Capture RPC，再等待 Stop/manager exit；现改为 Ready gate 立即关闭、后台线程串行清理。隔离 manager 子进程以 1.5 秒 Capture barrier 验证 cancel 小于 500 ms，且先完成在途 RPC 再完成 Stop ACK/进程退出。Release host/service/parity/lifecycle 构建通过；authorization、manager lifecycle、lifecycle 三个 CTest 各重复 3 次，共 9/9 次通过；高完整性 --elevation 套件重复 3/3 通过。该测试使用合成媒体、隔离普通子进程及 Named Pipe，未触发真实 UAC/SCM/SYSTEM/ProgramData/桌面输入。回归日志：build/root/test-env/h01-cancel-repeat-*/elevation.log。
 2026-11-27 H01 异步 cleanup-pending 可观测性：manager task 新增失败 observer；Stop 未获确认时同时将错误保存在 task reason，并由便携 host 的 UI-safe `server_log` 投递到主机日志，使 HostServer 即使已丢弃终态 elevation task，仍能看到后台清理失败。隔离 manager 子进程通过 Stop NACK 注入验证 observer 和 task reason；Release host/parity 构建通过，`portable_helper_manager_lifecycle` CTest **1/1 PASS**。只验证失败报告，不代表清理成功或补齐重试策略；真实产品日志/UI、持久化清理及 manager 存活失败恢复仍待验收。
-当前主要外部依赖与验收缺口：CHAST_PORTABLE_HELPER_PUBLISHER_CERT_SHA256 尚未配置，未取得项目实际 Authenticode 证书，因此真实 staged launch 必须失败关闭；真实 UAC、SCM/SYSTEM worker、ProgramData ACL、桌面/安全桌面与异常恢复仍待隔离管理员环境。键鼠输入还缺 WDK 支持的 generation-scoped source-isolated virtual HID；在设备级输入来源隔离及其清理验收通过前，不开放产品键鼠 grant。查看端已有独立 HelperReady 提示，HostServer 有 Ready/失败/停止日志，暂未提供单独的主机托盘诊断面板。
+当前主要外部依赖与验收缺口：项目当前和长期都不购买公共 CA 证书；H01 使用项目自管 Ed25519 发布清单，当前构建尚未配置发布公钥/key id，因此真实 staged launch 仍失败关闭。真实 UAC、SCM/SYSTEM worker、ProgramData ACL、桌面/安全桌面与异常恢复仍待隔离管理员环境。键鼠输入还缺 WDK 支持的 generation-scoped source-isolated virtual HID；在设备级输入来源隔离及其清理验收通过前，不开放产品键鼠 grant。查看端已有独立 HelperReady 提示，HostServer 有 Ready/失败/停止日志，暂未提供单独的主机托盘诊断面板。
 
 2026-11-27 H01 elevated-manager IPC 与 parent transaction API：新增独立、按 instance 派生的 manager Named Pipe endpoint 和 ManagerStart/Ready/Stop/Stopped typed contract。原 host 消费本机 approval receipt 生成 scoped grant，再经已认证端点发送；manager readiness 携带相关 WorkerReady proof，parent 验证后才开放 Ready gate，停止以成功 ACK 和 manager 进程退出为条件。新增 `PortableHelperElevatedManagerSession`：准备 ACL pipe、构造严格 canonical `--portable-helper-manager` 参数、默认以 `ShellExecuteExW(runas)` 启动同映像 manager，检查精确 PID/image/creation-time/session/user/logon 身份和 elevated token，完成 grant/proof 交换，并拥有 parent capture/input proxy 与 Stop 生命周期。`Start` 必须由后台线程调用，避免在 UI 线程等待 UAC。manager runtime 持有 `StartAuthorizedGrant` session 并经独立 IPC 转发 capture/input。隔离测试使用注入 launcher 启动 parity 子进程，覆盖 receipt→grant、elevation 身份门禁、Ready proof、fake PNG/input proxy、Stop ACK 与 manager 进程退出；Release host/parity 构建通过，授权套件连续 5/5 PASS，`--elevation` 组合回归通过。测试没有触发 `ShellExecuteExW(runas)` UAC 对话框，也未启动真实 SCM/SYSTEM worker 或调用桌面捕获/输入 API；`host/main.cc` 尚未把事务 API 接入审批 UI 与原 viewer，publisher pin 缺失，正向产品 staging 仍 fail-closed。
 
@@ -236,9 +241,47 @@ provider 不能无条件返回成功，也不能在崩溃后盲目发送所有�
 2026-11-28 manager capture result 负面协议补测：认证隔离 peer 对 Capture RPC 分别返回错误 request ID、非法状态字节及双字节 result payload；三种畸形/过期响应均被 parent 拒绝，manager channel 关闭且 forwarding gate 撤销。修正测试 child dispatcher 注册后，Release `chast-host-parity-test` 构建成功，`portable_helper_authorization --repeat until-fail:3` **3/3 PASS（27.18 秒）**。该项仅补足本机 IPC fail-closed 覆盖，不改变实际 publisher pin 缺失、WDK/VHF 不可用、键鼠 grant 关闭及真实 SYSTEM/SCM/桌面验收待办。
 
 1. **per-viewer capture 路径的本机边界已验证，产品运行验收待完成**：本机审批、receipt、后台 manager、原 viewer 生命周期 owner、HelperReady 与授权 viewer 专属 capture→BGRA→软件 VP9 网络帧路径已接线。隔离回归覆盖 H264→VP9 切换、兄弟 viewer 保持原 codec、慢 Capture RPC 时控制请求可处理、权限撤销后恢复本地捕获；fake-task 注入错误原因的失败/回退回归验证 `Failed` 与 reason 到达 viewer、helper task/source 回收及共享 H264/IDR 恢复；authenticated manager IPC 子进程→HostServer 故障回归覆盖显式相关失败状态、稳定通用错误原因（不转发 child 诊断）、cleanup 首拒绝/异常/重试成功，以及错误 request ID result 的拒绝/撤权；共享 H264 保持及 child 退出。in-flight RPC 撤权测试还证明 task Ready gate 立即关闭且后台先排空当前 capture，再等 Stop ACK 和 manager 退出。当前只支持主显示器、VP9、单路、最高 5 FPS，授权仅 capture。`portable_helper_elevation` 集成测试连续 **3/3 PASS（153.78 秒）**；这些是本机合成媒体/隔离进程证据，不是签名产品或真实桌面验收。
-2. **取得实际发布证书并验证正向签名链路**：发布者 pin 机制已定为 CMake 配置 CHAST_PORTABLE_HELPER_PUBLISHER_CERT_SHA256；未配置时 staging 与 Win32 SCM 必须失败关闭。需取得项目真实 Authenticode 证书，配置其 SHA-256，并以签名映像验证整链信任、吊销检查、pin 匹配及 stage→SCM→cleanup 正向流程；不得臆造 pin 或放宽门禁。
+2. **验证自管 Ed25519 发布清单的正向链路**：发布策略使用 CMake 配置
+   `CHAST_PORTABLE_HELPER_RELEASE_PUBKEY`、`CHAST_PORTABLE_HELPER_RELEASE_KEY_ID`
+   和 `CHAST_PORTABLE_HELPER_RELEASE_NAME`，或用
+   `CHAST_PORTABLE_HELPER_RELEASE_KEYS` 固定最多 8 把的
+   `key_id:public_key` 轮换集合；未配置时 staging 与 Win32 SCM 必须
+   失败关闭，集合中任一 key id 不能由其公钥派生时也整体失败关闭。需用发布
+   密钥生成 `chast-release.manifest` 与 `.sig`，验证
+   Program Files ACL、清单签名/名称/size/SHA-256、stage→SCM→cleanup 正向流程；
+   不购买公共 CA，也不得用伪造 thumbprint 或放宽门禁替代。
 3. **真实 helper 产品链路验收**：只有有效签名映像可用后，才在隔离管理员机器验证本机批准/UAC、staging、SCM SYSTEM worker 启停、精确 PID/image/token/session 身份、授权桌面 capture、撤权/Stop、失败回滚和残留清理；同时验收恢复扫描在父/子进程强杀、SCM marked-for-delete、重启和损坏记录时的日志与可重试行为。不得以 fake backend 或普通子进程测试替代。
 4. **键鼠授权前置：source-isolated virtual HID**：当前全局 SendInput 与 dwExtraInfo tag 不能分辨远端合成键和用户物理同键状态；进程内 Raw Input/hook 也不能覆盖 worker 崩溃后的清理。需具备 WDK 与发布签名后，设计 generation-scoped 虚拟键盘/鼠标设备，让 live worker 和 cleanup child 绑定并认证同一设备实例；驱动缺失/更换/卸载时继续 fail-closed。完成设备级同键冲突、强杀、恢复和卸载验收前，键鼠 capability 保持关闭。
 5. **输入清理与持久恢复实机验证**：journal、cleanup-worker、peer 校验、service retry 和 released artifact 回收已有隔离实现；ACK 丢失现有跨进程 generation-scoped Named Pipe + durable test-store 故障注入，验证 tombstone 后断管及新 child 幂等重试。仍需签名 SYSTEM child 在真实目标 session/desktop 执行 release，覆盖真实输入注入后崩溃、API/持久化边界强杀、cleanup child 重启、session/desktop 切换及最终 journal 清理，并证明失败保留 pending、不误释放物理输入。
 6. **授权状态与 Windows session 矩阵**：异步 manager Stop 失败现已通过 cleanup-pending observer 进入便携 host 日志，task reason 保留失败原因；隔离回归覆盖启动 launcher 阻塞期间撤权即时进入 Cancelled、断线后不交付 grant、HostServer shutdown 撤销活跃 task 并等待已开始的 Capture RPC 排空，以及 viewer 撤权/断开。该 shutdown 用例使用 fake task，不证明真实 manager stop ACK、worker/journal 清理或进程退出。真实 UAC 拒绝/取消/超时、shutdown 时实际 manager Stop 失败后的日志/恢复，以及管理员/标准用户、RDP/console、多 session、锁屏/安全桌面仍待隔离管理员验收。远端网络身份仍由原 host 鉴权，不把 per-connection HelperReady 表述为整机已提权。
 7. **升级、回滚与发布候选门禁**：实现新旧 worker 升级切换、失败回滚与重启清理；本机已完成 CMake 全目标 Release 构建、72 项 reviewed-nondestructive CTest（68 PASS、4 项因系统权限/clipboard station 条件 SKIP）、Go `test`/`vet`，以及 Flutter analyze、881 项 tests 和 Windows Release build；H01 Capture RPC 故障回退新增后，其 `portable_helper_elevation` 再单独 3/3 PASS。仍需在发布签名可用后核对无临时服务/进程/staging/journal 残留，完成真实 Windows 功能矩阵、双机/复杂网络（按既定计划后置）、RustDesk 同条件对比及浏览器验收。
+
+## 2026-12-03 证书前提修正
+
+本文上方关于 `CHAST_PORTABLE_HELPER_PUBLISHER_CERT_SHA256`、等待
+Authenticode 发布证书、WinVerifyTrust 正向链路的内容已被本节取代，仅保留为
+历史记录。项目当前和长期都不购买公共 CA 证书。
+
+H01 现改为项目自管 Ed25519 发布清单：`chast-release.manifest` +
+`chast-release.manifest.sig`，公钥和 key id 编译进 tray；需要无 CA 轮换时
+用 `CHAST_PORTABLE_HELPER_RELEASE_KEYS` 固定新旧多把密钥，清单 key id 必须
+命中其中一把并由该把公钥验证签名。暂存时从同一打开句柄校验
+`size`/`SHA-256`，复制到 ProgramData 后再次校验。安装源额外要求
+位于 `%ProgramFiles%`；该根目录通过 Windows Known Folder API 解析，不读取
+可被环境变量覆盖的路径。映像到根目录之间的每一级目录以及映像本身都必须
+不是重解析点，写权限只属于 SYSTEM、Administrators 或 TrustedInstaller。
+未配置任何发布公钥时继续 fail-closed；配置了集合但任一条目与公钥不一致
+时同样 fail-closed。轮换顺序为：同时固定旧钥+新钥的过渡版本仍由旧钥签名；
+部署后后续版本改由新钥签名；确认旧版本退出后再移除旧钥。
+
+2026-12-03 轮换实现复验：`chast-portable-helper-lifecycle-test` 覆盖双钥
+集合接受旧钥/新钥签名的清单、集合外 signer 拒绝、重复 key id、key id 与其
+公钥不匹配以及旧单 key 参数兼容；带 `CHAST_PORTABLE_HELPER_RELEASE_KEYS`
+宏的 `chast.host.tray` Release 编译通过，CMake 在集合重复或与旧单 key 冲突
+时拒绝配置。Release 全量构建与 `reviewed_non_destructive` **96/96 PASS、
+0 SKIP（352.81 秒）**通过。当前工作区仍未配置真实发布密钥，未执行真实
+UAC/SCM/SYSTEM/ProgramData 正向验收。
+
+Windows 仍会显示“未知发布者”，SmartScreen/AppLocker/部分 EDR 仍可能拦截；
+这是不购买 CA 的已知代价。QUIC、服务端 TLS、更新签名和虚拟显示驱动的边界见
+[不依赖公共 CA 的发布与设备信任方案](release-signing-without-ca-2026-12-03.md)。

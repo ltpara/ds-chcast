@@ -13,6 +13,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"github.com/ltpara/ds-chcast/server/internal/release"
 )
 
 const (
@@ -45,12 +48,21 @@ type Options struct {
 	// is overridable so tests never touch a real chast association.
 	Protocol       bool
 	ProtocolScheme string
-	Quiet          bool
-	Logf           func(format string, args ...any)
+	// SourceFile is the already-verified installer handle. When set, the
+	// uninstaller copy is read from it instead of reopening os.Executable(),
+	// so a renamed or replaced installer cannot change what gets installed.
+	SourceFile *os.File
+	Quiet      bool
+	Logf       func(format string, args ...any)
+	// LogPath receives the same progress and the final error that are shown
+	// in the installer. Keeping it outside the install root preserves the
+	// evidence when a failed install rolls back or removes files.
+	LogPath        string
+	AllowDowngrade bool
 }
 
 func (o Options) logf(format string, args ...any) {
-	if !o.Quiet && o.Logf != nil {
+	if o.Logf != nil {
 		o.Logf(format, args...)
 	}
 }
@@ -58,14 +70,38 @@ func (o Options) logf(format string, args ...any) {
 // OpenPayload opens a release zip. A path that ends with an appended payload
 // (a setup executable) is accepted as well.
 func OpenPayload(path string) (*Payload, error) {
-	if payload, err := OpenSelf(path); err == nil {
-		return payload, nil
-	}
-	archive, err := zip.OpenReader(path)
+	file, err := os.Open(path)
 	if err != nil {
+		return nil, err
+	}
+	payload, err := OpenPayloadFile(file)
+	if err != nil {
+		file.Close()
 		return nil, fmt.Errorf("open payload %s: %w", path, err)
 	}
-	return newPayload(&archive.Reader, archive)
+	payload.closer = file
+	return payload, nil
+}
+
+// OpenPayloadFile opens the release archive through an existing handle. The
+// caller keeps ownership of the handle, so the payload stays bound to the
+// bytes that were already verified even if the path is renamed or replaced.
+func OpenPayloadFile(file *os.File) (*Payload, error) {
+	if payload, err := OpenSelfFile(file); err == nil {
+		return payload, nil
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("the payload is not a regular file")
+	}
+	reader, err := zip.NewReader(file, info.Size())
+	if err != nil {
+		return nil, err
+	}
+	return newPayload(reader, nil)
 }
 
 // OpenSelf reads the zip appended by cmd/chast-package. A file without the
@@ -75,41 +111,42 @@ func OpenSelf(path string) (*Payload, error) {
 	if err != nil {
 		return nil, err
 	}
-	info, err := file.Stat()
+	payload, err := OpenSelfFile(file)
 	if err != nil {
 		file.Close()
 		return nil, err
 	}
+	payload.closer = file
+	return payload, nil
+}
+
+// OpenSelfFile reads the appended payload through an existing handle. The
+// caller keeps ownership of the handle.
+func OpenSelfFile(file *os.File) (*Payload, error) {
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
 	if info.Size() < payloadSuffix {
-		file.Close()
 		return nil, errors.New("the setup binary carries no payload")
 	}
 	trailer := make([]byte, payloadSuffix)
 	if _, err := file.ReadAt(trailer, info.Size()-payloadSuffix); err != nil {
-		file.Close()
 		return nil, err
 	}
 	if string(trailer[:8]) != payloadMagic {
-		file.Close()
 		return nil, errors.New("the setup binary carries no payload")
 	}
 	size := int64(binary.LittleEndian.Uint64(trailer[8:]))
 	if size <= 0 || size > info.Size()-payloadSuffix {
-		file.Close()
 		return nil, errors.New("the setup payload is truncated")
 	}
 	section := io.NewSectionReader(file, info.Size()-payloadSuffix-size, size)
 	reader, err := zip.NewReader(section, size)
 	if err != nil {
-		file.Close()
 		return nil, fmt.Errorf("open the appended payload: %w", err)
 	}
-	payload, err := newPayload(reader, file)
-	if err != nil {
-		file.Close()
-		return nil, err
-	}
-	return payload, nil
+	return newPayload(reader, nil)
 }
 
 func newPayload(reader *zip.Reader, closer io.Closer) (*Payload, error) {
@@ -148,18 +185,36 @@ func Install(payload *Payload, opts Options) error {
 	if payload == nil {
 		return errors.New("no install payload")
 	}
-	root, err := absoluteRoot(opts.Root)
+	log, err := openInstallLog(opts, "install")
 	if err != nil {
 		return err
 	}
+	defer log.close()
+	log.write("version=%s root=%s machine=%t service=%t",
+		opts.Version, opts.Root, opts.Machine, opts.Service)
+	attachLog(&opts, log)
+	root, err := absoluteRoot(opts.Root)
+	if err != nil {
+		return log.fail(err)
+	}
 	opts.Root = root
+	log.write("preflight: checking install path, running processes, restart state and installed version")
+	if err := preflightInstall(opts); err != nil {
+		return log.fail(err)
+	}
+	log.write("preflight passed")
 	restart, err := prepareInstall(opts)
 	if err != nil {
-		return err
+		return log.fail(err)
 	}
 	backup, err := snapshotServiceBinaries(opts.Root)
 	if err != nil {
-		return err
+		if restart != nil {
+			if startErr := restart(); startErr != nil {
+				return log.fail(fmt.Errorf("%v (%v)", err, startErr))
+			}
+		}
+		return log.fail(err)
 	}
 	rollback := func(cause error) error {
 		if backup != nil {
@@ -177,30 +232,136 @@ func Install(payload *Payload, opts Options) error {
 		return cause
 	}
 	if err := extract(payload, opts.Root, opts.logf); err != nil {
-		return rollback(err)
+		return log.fail(rollback(err))
 	}
-	if err := copySelf(opts.Root); err != nil {
-		return rollback(err)
+	if err := copySelf(opts.Root, opts.SourceFile); err != nil {
+		return log.fail(rollback(err))
 	}
 	if err := platformInstall(opts, payload.Bytes); err != nil {
-		return rollback(err)
+		return log.fail(rollback(err))
 	}
 	if restart != nil {
 		if err := restart(); err != nil {
-			return rollback(err)
+			return log.fail(rollback(err))
 		}
 	}
 	if backup != nil {
 		_ = os.RemoveAll(backup.dir)
 	}
+	log.write("install completed")
+	opts.logf("installed chast %s to %s", opts.Version, opts.Root)
+	opts.logf("install log: %s", log.path)
 	return nil
+}
+
+// Uninstall removes the platform registration and then the installed tree.
+func Uninstall(opts Options) error {
+	log, err := openInstallLog(opts, "uninstall")
+	if err != nil {
+		return err
+	}
+	defer log.close()
+	log.write("uninstall root=%s machine=%t", opts.Root, opts.Machine)
+	attachLog(&opts, log)
+	root, err := absoluteRoot(opts.Root)
+	if err != nil {
+		return log.fail(err)
+	}
+	opts.Root = root
+	log.write("preflight: checking uninstall path and service state")
+	if err := preflightUninstall(opts); err != nil {
+		return log.fail(err)
+	}
+	log.write("preflight passed")
+	if err := platformUninstall(opts); err != nil {
+		return log.fail(err)
+	}
+	if err := finishUninstall(opts.Root); err != nil {
+		return log.fail(err)
+	}
+	log.write("uninstall completed")
+	opts.logf("removed %s", opts.Root)
+	opts.logf("uninstall log: %s", log.path)
+	return nil
+}
+
+type installLog struct {
+	file *os.File
+	path string
+}
+
+func openInstallLog(opts Options, operation string) (*installLog, error) {
+	path := strings.TrimSpace(opts.LogPath)
+	if path == "" {
+		var err error
+		path, err = defaultLogPath(opts, operation)
+		if err != nil {
+			return nil, fmt.Errorf("resolve the installer log path: %w", err)
+		}
+	}
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve the installer log path %s: %w", path, err)
+	}
+	path = absolute
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, fmt.Errorf("create the installer log directory: %w", err)
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("open the installer log %s: %w", path, err)
+	}
+	log := &installLog{file: file, path: path}
+	log.write("=== chast %s %s ===", operation, time.Now().Format(time.RFC3339))
+	log.write("log=%s", path)
+	return log, nil
+}
+
+func logFileName(operation string) string {
+	return fmt.Sprintf("%s-%s.log", operation,
+		time.Now().Format("20060102-150405.000000000"))
+}
+
+func attachLog(opts *Options, log *installLog) {
+	notify := opts.Logf
+	opts.Logf = func(format string, args ...any) {
+		log.write(format, args...)
+		if !opts.Quiet && notify != nil {
+			notify(format, args...)
+		}
+	}
+}
+
+func (l *installLog) write(format string, args ...any) {
+	if l.file == nil {
+		return
+	}
+	fmt.Fprintf(l.file, format+"\n", args...)
+}
+
+func (l *installLog) fail(err error) error {
+	if err == nil {
+		return nil
+	}
+	l.write("error: %v", err)
+	if l.path == "" {
+		return err
+	}
+	return fmt.Errorf("%w (log: %s)", err, l.path)
+}
+
+func (l *installLog) close() {
+	if l.file != nil {
+		_ = l.file.Close()
+	}
 }
 
 // installBackup keeps the previous service binaries so a failed install can
 // put them back before the service is started again.
 type installBackup struct {
-	dir   string
-	files []backupFile
+	dir    string
+	files  []backupFile
+	absent []string
 }
 
 type backupFile struct {
@@ -208,14 +369,25 @@ type backupFile struct {
 	saved    string
 }
 
-var serviceBinaries = []string{"chast-host.exe", "chast-service.exe"}
+var serviceBinaries = []string{
+	"chast-host.exe",
+	"chast-service.exe",
+	release.ManifestName,
+	release.SignatureName,
+}
 
 func snapshotServiceBinaries(root string) (*installBackup, error) {
 	backup := &installBackup{}
+	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, fmt.Errorf("inspect install root %s: %w", root, err)
+	}
 	for _, name := range serviceBinaries {
 		original := filepath.Join(root, name)
 		info, err := os.Stat(original)
 		if errors.Is(err, os.ErrNotExist) {
+			backup.absent = append(backup.absent, original)
 			continue
 		}
 		if err != nil {
@@ -239,7 +411,7 @@ func snapshotServiceBinaries(root string) (*installBackup, error) {
 		}
 		backup.files = append(backup.files, backupFile{original: original, saved: saved})
 	}
-	if len(backup.files) == 0 {
+	if len(backup.files) == 0 && len(backup.absent) == 0 {
 		return nil, nil
 	}
 	return backup, nil
@@ -253,6 +425,11 @@ func (b *installBackup) restore() error {
 	for _, file := range b.files {
 		if err := copyFile(file.saved, file.original); err != nil && firstErr == nil {
 			firstErr = fmt.Errorf("restore %s: %w", file.original, err)
+		}
+	}
+	for _, path := range b.absent {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+			firstErr = fmt.Errorf("remove newly installed %s: %w", path, err)
 		}
 	}
 	return firstErr
@@ -279,19 +456,6 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	return out.Close()
-}
-
-// Uninstall removes the platform registration and then the installed tree.
-func Uninstall(opts Options) error {
-	root, err := absoluteRoot(opts.Root)
-	if err != nil {
-		return err
-	}
-	opts.Root = root
-	if err := platformUninstall(opts); err != nil {
-		return err
-	}
-	return finishUninstall(opts.Root)
 }
 
 // absoluteRoot canonicalizes the install directory so the registration, the
@@ -449,7 +613,7 @@ func writeEntry(file *zip.File, dst string) error {
 
 // copySelf keeps the uninstaller inside the install root so the Add or Remove
 // Programs entry does not depend on where the setup file was downloaded.
-func copySelf(root string) error {
+func copySelf(root string, source *os.File) error {
 	self, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("locate the installer: %w", err)
@@ -458,11 +622,26 @@ func copySelf(root string) error {
 	if samePath(self, dst) {
 		return nil
 	}
-	src, err := os.Open(self)
-	if err != nil {
-		return fmt.Errorf("read the installer: %w", err)
+	var src io.Reader
+	if source != nil {
+		info, err := source.Stat()
+		if err != nil {
+			return fmt.Errorf("read the installer: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("the installer is not a regular file")
+		}
+		// ReadAt-based section readers share no offset, so the payload can
+		// still be extracted from this handle concurrently.
+		src = io.NewSectionReader(source, 0, info.Size())
+	} else {
+		file, err := os.Open(self)
+		if err != nil {
+			return fmt.Errorf("read the installer: %w", err)
+		}
+		defer file.Close()
+		src = file
 	}
-	defer src.Close()
 	tmp := dst + ".new"
 	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
 	if err != nil {

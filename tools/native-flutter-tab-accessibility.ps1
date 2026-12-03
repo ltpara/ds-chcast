@@ -214,6 +214,25 @@ function Read-HeaderNavigationTrace {
     }
 }
 
+function Wait-ForContentBoundaryTrace([int]$AfterCount, [int]$ExpectedDetail) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(3)
+    do {
+        $trace = @(
+            Read-HeaderNavigationTrace |
+                Where-Object event -eq 'session-content-header-focused'
+        )
+        if ($trace.Count -gt $AfterCount) {
+            $entry = $trace[$AfterCount]
+            if ($entry.detail -ne $ExpectedDetail) {
+                throw "Flutter content boundary trace reported direction $($entry.detail); expected $ExpectedDetail."
+            }
+            return $entry
+        }
+        Start-Sleep -Milliseconds 25
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Runner trace did not confirm Flutter content boundary direction $ExpectedDetail."
+}
+
 function Send-HeaderKey([byte]$Key, [switch]$Shift, [switch]$ExpectContent) {
     if ([FlutterHomeInput]::GetForegroundWindow() -ne $before.Host) {
         throw 'The isolated tab host lost foreground before the header key.'
@@ -490,16 +509,23 @@ try {
     $evidence.content_header_returns = @()
     # Forward entry must choose Flutter's first control, so Shift+Tab returns
     # directly to New connection. Reverse entry chooses its last control.
+    $boundaryStart = @(
+        Read-HeaderNavigationTrace |
+            Where-Object event -eq 'session-content-header-focused'
+    ).Count
     Send-HeaderKey 0x09 -ExpectContent
     Send-ContentBoundaryTab $true $buttonHandle
     Assert-FocusedButton
+    $forwardBoundary = Wait-ForContentBoundaryTrace $boundaryStart 1
+    $boundaryStart++
     $automation = Get-TabAutomation
     $automation.Items[$before.Selected].SetFocus()
     Assert-FocusedTab $before.Selected
     Send-HeaderKey 0x09 -Shift -ExpectContent
     Send-ContentBoundaryTab $false $before.Tabs
     Assert-FocusedTab $before.Selected
-    $boundaryTrace = @(Read-HeaderNavigationTrace | Where-Object event -eq 'session-content-header-focused')
+    $reverseBoundary = Wait-ForContentBoundaryTrace $boundaryStart 0
+    $boundaryTrace = @($forwardBoundary, $reverseBoundary)
     if (($boundaryTrace.detail -join ',') -ne '1,0') {
         throw 'Runner trace did not confirm both Flutter content boundary directions.'
     }

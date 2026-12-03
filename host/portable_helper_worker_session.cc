@@ -605,8 +605,14 @@ bool validate_portable_helper_session_worker_process_identity(
       _wcsicmp(worker.image_path.c_str(), expected_worker_image.c_str()) != 0)
     return fail(error, "portable helper worker image is not staged for this instance");
   if (!chast::machine_state_file_trusted(expected_worker_image, error) ||
-      !verify_configured_portable_helper_publisher_signature(
-          expected_worker_image, error))
+      !chast::machine_state_file_trusted(
+          portable_helper_release_manifest_path(expected_staging_directory),
+          error) ||
+      !chast::machine_state_file_trusted(
+          portable_helper_release_signature_path(expected_staging_directory),
+          error) ||
+      !verify_configured_portable_helper_release(expected_worker_image, false,
+                                                 error))
     return false;
 
   Handle worker_token;
@@ -1288,8 +1294,14 @@ static bool launch_portable_helper_target_session_process(
                                        ? GetLastError()
                                        : process_error));
   if (!chast::machine_state_file_trusted(spec.executable_path, error) ||
-      !verify_configured_portable_helper_publisher_signature(
-          spec.executable_path, error))
+      !chast::machine_state_file_trusted(
+          portable_helper_release_manifest_path(spec.staging_directory),
+          error) ||
+      !chast::machine_state_file_trusted(
+          portable_helper_release_signature_path(spec.staging_directory),
+          error) ||
+      !verify_configured_portable_helper_release(spec.executable_path, false,
+                                                 error))
     return false;
 
   HANDLE primary_token = nullptr;
