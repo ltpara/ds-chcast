@@ -31,6 +31,11 @@ set(CHAST_PORTABLE_HELPER_RELEASE_KEYS "" CACHE STRING
     "Optional rotation set of pinned publishers as comma-separated key_id:public_key entries (at most eight); combined with the legacy single pair above")
 set(CHAST_PORTABLE_HELPER_RELEASE_NAME "chast-host.exe" CACHE STRING
     "Release file name recorded in the portable helper release manifest")
+if(CHAST_PORTABLE_HELPER_RELEASE_PUBKEY OR CHAST_PORTABLE_HELPER_RELEASE_KEYS)
+    set(_chast_release_pins_configured 1)
+else()
+    set(_chast_release_pins_configured 0)
+endif()
 if(CHAST_PORTABLE_HELPER_RELEASE_PUBKEY OR CHAST_PORTABLE_HELPER_RELEASE_KEY_ID)
     if(NOT CHAST_PORTABLE_HELPER_RELEASE_PUBKEY OR
        NOT CHAST_PORTABLE_HELPER_RELEASE_KEY_ID)
@@ -798,6 +803,8 @@ if(CHAST_BUILD_TESTS)
     target_include_directories(chast-service-uninstall-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/host)
     add_executable(chast-portable-helper-lifecycle-test
         tests/portable_helper_lifecycle_test.cc)
+    target_compile_definitions(chast-portable-helper-lifecycle-test PRIVATE
+        CHAST_PORTABLE_HELPER_RELEASE_PINS_CONFIGURED=${_chast_release_pins_configured})
     target_link_libraries(chast-portable-helper-lifecycle-test PRIVATE chast.host.tray)
 
     # Multi-viewer host over loopback QUIC: concurrent admission, the

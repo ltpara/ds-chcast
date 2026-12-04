@@ -366,3 +366,51 @@ key id 确由公钥派生，并复核清单中的名称必须为 `chast-host.exe
 - 生产启用前仍须配置并离线备份正式 Ed25519 发布密钥，并在隔离管理员机
   完成 H01 正向验收。上述临时密钥、测试结果和不依赖公共 CA 的设计均不构成
   生产密钥配置或 Windows 公共发布者身份。
+
+## 2026-12-04 正式发布密钥与双模式回归
+
+本轮配置了项目专用长期 Ed25519 发布密钥，工作区构建不再处于“未配置
+公钥”的开发模式。私钥 seed 保持在仓库外，只记录公开身份：
+
+```text
+public key: 6R6irdomMXUFSCSC6xgN3l6H9PbCd0uG1ywlDvJdEY4
+key id:     90ac8e6837028857
+```
+
+- 私钥目录的继承 ACL 已撤销，seed 只允许当前管理员、Administrators 和
+  SYSTEM 读取；仓库、`dist` 和文档均不包含 seed。仍需按交付要求把 seed
+  离线备份到至少两个受控介质，并限制能访问构建机的账号。
+- `build` 以 `CHAST_PORTABLE_HELPER_RELEASE_PUBKEY/KEY_ID` 重新配置并
+  构建成功；`build-nopin` 作为单独的“无公钥”构建目录，验证未配置公钥时
+  staging 仍在提权、文件系统和 SCM 操作前 fail-closed。
+- `chast-portable-helper-lifecycle-test` 现显式区分两种构建模式：
+  已配置公钥时验证“无签名清单的映像被拒绝、未获批准的 staging 在任何写
+  操作前被拒绝”；未配置公钥时继续验证 `staging is disabled`。两种构建
+  的 lifecycle 均 **1/1 PASS**。
+- 已配置公钥构建的 `portable_helper_lifecycle`、`portable_helper_authorization`、
+  `portable_helper_elevation`、`portable_helper_manager_lifecycle` 四项均
+  PASS（本轮实际耗时约 81 秒）。
+
+发布包 `dist\chast-0.1.0-setup.exe`（65,358,605 字节）已生成并通过：
+
+```text
+sha256  b5e2a498226054e39c949226b56e184828fd996e3fcae8ec0237b173bed355ae
+build   0.1.0-118181c91ada
+host    29,051,392 bytes / sha256 118181c91ada02f71e1fb85c0c3726c6ae9c666a5067a4ea872ac3daa6900173
+```
+
+安装器、host 清单、安装器清单和发布记录均用公开钥验签通过；使用错误公钥
+被拒绝，退出码为 1。临时副本上的负向测试也已通过：缺失清单、缺失签名、
+篡改安装器、篡改清单、篡改签名、错误公钥均被拒绝。重命名安装器时会按
+新文件名寻找同名边车，因此以“缺少边车”拒绝，而不是误装或静默放行。
+普通用户级安装也实际执行并通过内置公钥验签，随后用安装器 `--uninstall`
+移除；程序目录、开始菜单快捷方式和 `chast://` 注册均已清理，测试日志保留
+在 `%LocalAppData%\chast\logs` 供审计。
+
+仍未完成的是 H01 的**真实机器级正向链路**：`Program Files` 安装、
+SCM/SYSTEM 服务身份、`ProgramData` ACL、UAC 接受/拒绝、安全桌面、
+staged launch 的崩溃恢复和撤权清理。当前会话虽以管理员身份运行，但没有
+第二台隔离管理员机，也没有可靠地进行真实 UAC/SCM 桌面演练；本轮不把
+用户级安装或单元/进程回放当成 H01 完成。上述发布公钥仍是项目自管信任，
+不会改变 Windows“未知发布者”和 SmartScreen/AppLocker/WDAC/EDR 的系统
+策略边界。

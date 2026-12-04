@@ -274,7 +274,7 @@ void test_recovery_record_is_versioned_and_instance_bound() {
         "non-canonical service identity cannot be persisted");
 }
 
-void test_release_policy_fails_closed_without_pinned_key() {
+void test_release_policy_rejects_untrusted_or_unconfigured_images() {
   std::string error;
   PortableHelperServiceSpec selected_instance_spec;
   selected_instance_spec.service_name = L"must-be-cleared";
@@ -291,28 +291,60 @@ void test_release_policy_fails_closed_without_pinned_key() {
         "resolve the lifecycle test executable for release pin checks");
   if (image_length != 0 && image_length < std::size(image)) {
     error.clear();
+#if CHAST_PORTABLE_HELPER_RELEASE_PINS_CONFIGURED
+    check(!verify_configured_portable_helper_release(
+              std::wstring(image, image_length), true, &error) &&
+              error.find("OpenFile(release metadata)") != std::string::npos,
+          "a configured release pin rejects an image without signed metadata");
+#else
     check(!verify_configured_portable_helper_release(
               std::wstring(image, image_length), true, &error) &&
               error.find("staging is disabled") != std::string::npos,
           "an unset Ed25519 release pin rejects configured verification");
+#endif
 
     PortableHelperServiceSpec spec;
     spec.service_name = L"must-be-cleared";
     error.clear();
+#if CHAST_PORTABLE_HELPER_RELEASE_PINS_CONFIGURED
+    check(!stage_portable_helper_service_image(&spec, &error) &&
+              spec.service_name.empty() &&
+              (error.find("requires a locally elevated administrator") !=
+                   std::string::npos ||
+               error.find("requires an interactive elevated parent") !=
+                   std::string::npos ||
+               error.find("must live under Program Files") !=
+                   std::string::npos),
+          "configured staging rejects an unapproved caller before filesystem mutation");
+#else
     check(!stage_portable_helper_service_image(&spec, &error) &&
               spec.service_name.empty() &&
               error.find("staging is disabled") != std::string::npos,
           "an unset release pin rejects staging before elevation or filesystem access");
+#endif
 
     PortableHelperInstanceId approved_instance_id{};
     approved_instance_id[0] = 0x7b;
     spec.service_name = L"must-be-cleared";
     error.clear();
+#if CHAST_PORTABLE_HELPER_RELEASE_PINS_CONFIGURED
+    check(!stage_portable_helper_service_image_for_instance(
+              approved_instance_id, &spec, &error) &&
+              spec.service_name.empty() &&
+              (error.find("requires a locally elevated administrator") !=
+                   std::string::npos ||
+               error.find("requires an interactive elevated parent") !=
+                   std::string::npos ||
+               error.find("must live under Program Files") !=
+                   std::string::npos),
+          "instance-bound staging rejects an unapproved caller before filesystem mutation");
+#else
     check(!stage_portable_helper_service_image_for_instance(
               approved_instance_id, &spec, &error) &&
               spec.service_name.empty() &&
               error.find("staging is disabled") != std::string::npos,
           "instance-bound staging preserves fail-closed release policy before filesystem access");
+#endif
   }
 }
 
@@ -1758,7 +1790,7 @@ int main() {
   test_release_manifest_verification();
   test_recovery_root_enumeration_uses_real_isolated_directory_entries();
   test_recovery_file_transaction_persists_and_loads_in_isolated_directory();
-  test_release_policy_fails_closed_without_pinned_key();
+  test_release_policy_rejects_untrusted_or_unconfigured_images();
   test_helper_image_copy_is_validated_and_exclusive();
   test_successful_lifecycle_is_ordered_and_idempotent();
   test_start_failure_attempts_stop_and_delete();
