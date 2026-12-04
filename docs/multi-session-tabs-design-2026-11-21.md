@@ -1,5 +1,7 @@
 # C03 多连接标签页实施拆分
 
+2026-12-04 C03 关闭失败注入复验：Windows Release Flutter loopback **61.0 秒 PASS**。真实 `PostMessageW` 对无效 HWND 返回 `ERROR_INVALID_WINDOW_HANDLE (1400)` 后，关闭状态回滚，两个标签、选中项、唯一可见子窗口不变，查看端进程仍存活；随后 3/3 轮关闭/重连通过，兄弟连接持续 active，最终管理台精确断开通过。生命周期 trace 无 `window-post-quit`、`main-loop-quit/error`、宿主销毁或窗口集归零。证据：`build/native-runtime-20261204-160356-080c757a/acceptance.log`、`run-3793942286/flutter-session-tabs-close-failure.json` 与 `session-tabs.tsv`。这验证当前失败回滚和关闭路径，未复现或解释 2026-11-22 的历史进程退出；当时没有保存退出码或 dump，历史原因仍未定位。没有修改关闭逻辑。
+
 2026-11-28 UIA 前台偶发失败：诊断复现按钮 SetFocus 后短暂成为前台、随后自行恢复，修正验收的立即断言。仅精确目标子控件允许最多 500ms 过渡，最终需两次稳定；其他窗口、普通导航和快捷键期间仍严格检查。模拟 **11/11 PASS**，实际 8 轮/32 次切换及输入法/输入/录制隔离 **47.73 秒 PASS**，证据见[UIA 焦点记录](header-uia-focus-settling-2026-11-28.md)。本轮未修改产品焦点或关闭逻辑，11-22 历史退出根因及屏幕阅读器/双机仍待，未提交/推送。
 
 2026-11-28 C04 输入模式补充：在前轮 physical/local Ctrl+Tab 验收基础上加入 Legacy，实际复现并修复原生 hook 没有发送 `LegacyKey` 的产品缺陷。最终输入综合 **30.68 秒 PASS**，三模式正反 Ctrl+Tab 六项保持本地标签不变；物理/Legacy 持键 B 移到原生标签栏时，在本机松键之前完成远端 dry-run 释放，之后松键没有主机按键；本地栏焦点/导航、held-A 切标签释放、隐藏鼠标拒绝及录制隔离保持通过。证据 `build/native-runtime-20261128-081915-c115cd1b/run-1536460433/`，根因与前后结果见[Legacy 专题](keyboard-legacy-mode-2026-11-10.md)。该补充扩展前轮两模式结果，不代表实际输入法组合文本或双机应用验收。

@@ -12,16 +12,17 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
-
-	"github.com/ltpara/ds-chcast/server/internal/release"
 )
 
 const (
 	payloadMagic  = "CHASTPK1"
 	payloadSuffix = 16
 )
+
+var ErrInstallBusy = errors.New("another install or uninstall is active")
 
 // Payload is an open release archive.
 type Payload struct {
@@ -198,6 +199,11 @@ func Install(payload *Payload, opts Options) error {
 		return log.fail(err)
 	}
 	opts.Root = root
+	lock, err := acquireInstallLock(root)
+	if err != nil {
+		return log.fail(err)
+	}
+	defer lock.close()
 	log.write("preflight: checking install path, running processes, restart state and installed version")
 	if err := preflightInstall(opts); err != nil {
 		return log.fail(err)
@@ -207,7 +213,7 @@ func Install(payload *Payload, opts Options) error {
 	if err != nil {
 		return log.fail(err)
 	}
-	backup, err := snapshotServiceBinaries(opts.Root)
+	backup, err := snapshotInstallFiles(payload, opts.Root)
 	if err != nil {
 		if restart != nil {
 			if startErr := restart(); startErr != nil {
@@ -216,14 +222,31 @@ func Install(payload *Payload, opts Options) error {
 		}
 		return log.fail(err)
 	}
+	registration, err := snapshotInstallRegistration(opts)
+	if err != nil {
+		backup.discard()
+		if restart != nil {
+			err = errors.Join(err, restart())
+		}
+		return log.fail(err)
+	}
+	platformAttempted := false
 	rollback := func(cause error) error {
-		if backup != nil {
-			if restoreErr := backup.restore(); restoreErr != nil {
-				cause = fmt.Errorf("%v (restoring the previous binaries also failed: %v)", cause, restoreErr)
-			} else {
-				_ = os.RemoveAll(backup.dir)
+		if platformAttempted && opts.Machine {
+			if _, stopErr := prepareInstall(opts); stopErr != nil {
+				return fmt.Errorf("%w (cannot stop the service for rollback: %v; backup: %s)", cause, stopErr, backup.dir)
 			}
 		}
+		var restoreErr error
+		if platformAttempted {
+			restoreErr = registration.restore()
+		}
+		restoreErr = errors.Join(restoreErr, backup.restore())
+		if restoreErr != nil {
+			return fmt.Errorf("%w (restoring the previous installation also failed: %v; backup: %s)", cause, restoreErr, backup.dir)
+		}
+		backup.discard()
+		registration.discard()
 		if restart != nil {
 			if startErr := restart(); startErr != nil {
 				cause = fmt.Errorf("%v (%v)", cause, startErr)
@@ -231,23 +254,23 @@ func Install(payload *Payload, opts Options) error {
 		}
 		return cause
 	}
-	if err := extract(payload, opts.Root, opts.logf); err != nil {
+	if err := extractWithBackup(payload, opts.Root, opts.logf, backup); err != nil {
 		return log.fail(rollback(err))
 	}
-	if err := copySelf(opts.Root, opts.SourceFile); err != nil {
+	if err := copySelfWithBackup(opts.Root, opts.SourceFile, backup); err != nil {
 		return log.fail(rollback(err))
 	}
+	platformAttempted = true
 	if err := platformInstall(opts, payload.Bytes); err != nil {
 		return log.fail(rollback(err))
 	}
-	if restart != nil {
+	if restart != nil && !opts.Service {
 		if err := restart(); err != nil {
 			return log.fail(rollback(err))
 		}
 	}
-	if backup != nil {
-		_ = os.RemoveAll(backup.dir)
-	}
+	backup.discard()
+	registration.discard()
 	log.write("install completed")
 	opts.logf("installed chast %s to %s", opts.Version, opts.Root)
 	opts.logf("install log: %s", log.path)
@@ -268,6 +291,11 @@ func Uninstall(opts Options) error {
 		return log.fail(err)
 	}
 	opts.Root = root
+	lock, err := acquireInstallLock(root)
+	if err != nil {
+		return log.fail(err)
+	}
+	defer lock.close()
 	log.write("preflight: checking uninstall path and service state")
 	if err := preflightUninstall(opts); err != nil {
 		return log.fail(err)
@@ -276,7 +304,7 @@ func Uninstall(opts Options) error {
 	if err := platformUninstall(opts); err != nil {
 		return log.fail(err)
 	}
-	if err := finishUninstall(opts.Root); err != nil {
+	if err := finishUninstall(opts.Root, lock); err != nil {
 		return log.fail(err)
 	}
 	log.write("uninstall completed")
@@ -359,33 +387,86 @@ func (l *installLog) close() {
 // installBackup keeps the previous service binaries so a failed install can
 // put them back before the service is started again.
 type installBackup struct {
-	dir    string
-	files  []backupFile
-	absent []string
+	dir     string
+	files   []backupFile
+	absent  []string
+	dirs    []string
+	changed map[string]bool
 }
 
 type backupFile struct {
 	original string
 	saved    string
+	mode     os.FileMode
 }
 
-var serviceBinaries = []string{
-	"chast-host.exe",
-	"chast-service.exe",
-	release.ManifestName,
-	release.SignatureName,
-}
-
-func snapshotServiceBinaries(root string) (*installBackup, error) {
-	backup := &installBackup{}
-	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	} else if err != nil {
-		return nil, fmt.Errorf("inspect install root %s: %w", root, err)
+func snapshotInstallFiles(payload *Payload, root string) (*installBackup, error) {
+	paths := []string{filepath.Join(root, "chast-setup.exe")}
+	directoryPaths := []string{root}
+	for _, file := range payload.reader.File {
+		name := filepath.FromSlash(strings.TrimSuffix(file.Name, "/"))
+		if name == "" {
+			continue
+		}
+		if !filepath.IsLocal(name) {
+			return nil, fmt.Errorf("payload entry %q escapes the install directory", file.Name)
+		}
+		if file.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("payload entry %q is a link", file.Name)
+		}
+		if !file.FileInfo().IsDir() {
+			paths = append(paths, filepath.Join(root, name))
+			directoryPaths = append(directoryPaths, filepath.Dir(filepath.Join(root, name)))
+		} else {
+			directoryPaths = append(directoryPaths, filepath.Join(root, name))
+		}
 	}
-	for _, name := range serviceBinaries {
-		original := filepath.Join(root, name)
-		info, err := os.Stat(original)
+	directories := map[string]bool{}
+	for _, directory := range directoryPaths {
+		for parent := directory; insideInstallRoot(parent, root); parent = filepath.Dir(parent) {
+			if info, err := os.Lstat(parent); errors.Is(err, os.ErrNotExist) {
+				directories[parent] = true
+			} else if err != nil {
+				return nil, err
+			} else if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("install directory %s is not a plain directory", parent)
+			}
+			if samePath(parent, root) {
+				break
+			}
+		}
+	}
+	backup, err := snapshotFilesAt(paths, root)
+	if err != nil {
+		return nil, err
+	}
+	backup.changed = map[string]bool{}
+	for directory := range directories {
+		backup.dirs = append(backup.dirs, directory)
+	}
+	sort.Slice(backup.dirs, func(left, right int) bool { return len(backup.dirs[left]) > len(backup.dirs[right]) })
+	return backup, nil
+}
+
+func insideInstallRoot(path, root string) bool {
+	relative, err := filepath.Rel(root, path)
+	return err == nil && (relative == "." || filepath.IsLocal(relative))
+}
+
+func snapshotFiles(paths []string) (*installBackup, error) {
+	return snapshotFilesAt(paths, "")
+}
+
+func snapshotFilesAt(paths []string, parent string) (*installBackup, error) {
+	backup := &installBackup{}
+	seen := map[string]bool{}
+	for _, original := range paths {
+		key := strings.ToLower(filepath.Clean(original))
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		info, err := os.Lstat(original)
 		if errors.Is(err, os.ErrNotExist) {
 			backup.absent = append(backup.absent, original)
 			continue
@@ -395,24 +476,22 @@ func snapshotServiceBinaries(root string) (*installBackup, error) {
 			return nil, fmt.Errorf("snapshot %s: %w", original, err)
 		}
 		if !info.Mode().IsRegular() {
-			continue
+			backup.discard()
+			return nil, fmt.Errorf("install target %s is not a regular file", original)
 		}
 		if backup.dir == "" {
-			dir, err := os.MkdirTemp("", "chast-install-backup-")
+			dir, err := os.MkdirTemp(parent, ".chast-install-backup-")
 			if err != nil {
 				return nil, fmt.Errorf("create the install backup: %w", err)
 			}
 			backup.dir = dir
 		}
-		saved := filepath.Join(backup.dir, name)
+		saved := filepath.Join(backup.dir, fmt.Sprintf("%06d", len(backup.files)))
 		if err := copyFile(original, saved); err != nil {
 			backup.discard()
 			return nil, fmt.Errorf("snapshot %s: %w", original, err)
 		}
-		backup.files = append(backup.files, backupFile{original: original, saved: saved})
-	}
-	if len(backup.files) == 0 && len(backup.absent) == 0 {
-		return nil, nil
+		backup.files = append(backup.files, backupFile{original: original, saved: saved, mode: info.Mode().Perm()})
 	}
 	return backup, nil
 }
@@ -423,13 +502,29 @@ func (b *installBackup) restore() error {
 	}
 	var firstErr error
 	for _, file := range b.files {
-		if err := copyFile(file.saved, file.original); err != nil && firstErr == nil {
+		if b.changed != nil && !b.changed[strings.ToLower(filepath.Clean(file.original))] {
+			continue
+		}
+		source, err := os.Open(file.saved)
+		if err == nil {
+			err = replaceFile(file.original, source, file.mode, nil)
+			source.Close()
+		}
+		if err != nil && firstErr == nil {
 			firstErr = fmt.Errorf("restore %s: %w", file.original, err)
 		}
 	}
 	for _, path := range b.absent {
+		if b.changed != nil && !b.changed[strings.ToLower(filepath.Clean(path))] {
+			continue
+		}
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
 			firstErr = fmt.Errorf("remove newly installed %s: %w", path, err)
+		}
+	}
+	for _, directory := range b.dirs {
+		if err := os.Remove(directory); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+			firstErr = fmt.Errorf("remove newly created directory %s: %w", directory, err)
 		}
 	}
 	return firstErr
@@ -541,6 +636,10 @@ func AppendPayload(stub, payload, output string) error {
 }
 
 func extract(payload *Payload, root string, logf func(string, ...any)) error {
+	return extractWithBackup(payload, root, logf, nil)
+}
+
+func extractWithBackup(payload *Payload, root string, logf func(string, ...any), backup *installBackup) error {
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return fmt.Errorf("create %s: %w", root, err)
 	}
@@ -566,7 +665,7 @@ func extract(payload *Payload, root string, logf func(string, ...any)) error {
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return fmt.Errorf("create %s: %w", filepath.Dir(dst), err)
 		}
-		if err := writeEntry(file, dst); err != nil {
+		if err := writeEntryWithBackup(file, dst, backup); err != nil {
 			return err
 		}
 		logf("installed %s", dst)
@@ -577,6 +676,10 @@ func extract(payload *Payload, root string, logf func(string, ...any)) error {
 // writeEntry stages the file next to its target and swaps it in so a failed
 // copy never truncates the installed program.
 func writeEntry(file *zip.File, dst string) error {
+	return writeEntryWithBackup(file, dst, nil)
+}
+
+func writeEntryWithBackup(file *zip.File, dst string, backup *installBackup) error {
 	perm := file.Mode().Perm()
 	if perm == 0 {
 		perm = 0o644
@@ -586,10 +689,19 @@ func writeEntry(file *zip.File, dst string) error {
 		return fmt.Errorf("read %s: %w", file.Name, err)
 	}
 	defer src.Close()
-	tmp := dst + ".new"
-	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	return replaceFile(dst, src, perm, backup)
+}
+
+func replaceFile(dst string, src io.Reader, perm os.FileMode, backup *installBackup) error {
+	out, err := os.CreateTemp(filepath.Dir(dst), ".chast-install-*")
 	if err != nil {
-		return fmt.Errorf("create %s: %w", tmp, err)
+		return fmt.Errorf("stage %s: %w", dst, err)
+	}
+	tmp := out.Name()
+	defer os.Remove(tmp)
+	if err := out.Chmod(perm); err != nil {
+		out.Close()
+		return err
 	}
 	if _, err := io.Copy(out, src); err != nil {
 		out.Close()
@@ -604,6 +716,9 @@ func writeEntry(file *zip.File, dst string) error {
 		os.Remove(tmp)
 		return fmt.Errorf("replace %s: %w (close the running program and retry)", dst, err)
 	}
+	if backup != nil && backup.changed != nil {
+		backup.changed[strings.ToLower(filepath.Clean(dst))] = true
+	}
 	if err := os.Rename(tmp, dst); err != nil {
 		os.Remove(tmp)
 		return fmt.Errorf("replace %s: %w", dst, err)
@@ -614,6 +729,10 @@ func writeEntry(file *zip.File, dst string) error {
 // copySelf keeps the uninstaller inside the install root so the Add or Remove
 // Programs entry does not depend on where the setup file was downloaded.
 func copySelf(root string, source *os.File) error {
+	return copySelfWithBackup(root, source, nil)
+}
+
+func copySelfWithBackup(root string, source *os.File, backup *installBackup) error {
 	self, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("locate the installer: %w", err)
@@ -642,26 +761,7 @@ func copySelf(root string, source *os.File) error {
 		defer file.Close()
 		src = file
 	}
-	tmp := dst + ".new"
-	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
-	if err != nil {
-		return fmt.Errorf("create %s: %w", tmp, err)
-	}
-	if _, err := io.Copy(out, src); err != nil {
-		out.Close()
-		os.Remove(tmp)
-		return fmt.Errorf("copy the installer: %w", err)
-	}
-	if err := out.Close(); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("copy the installer: %w", err)
-	}
-	os.Remove(dst)
-	if err := os.Rename(tmp, dst); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("copy the installer: %w", err)
-	}
-	return nil
+	return replaceFile(dst, src, 0o755, backup)
 }
 
 func samePath(a, b string) bool {

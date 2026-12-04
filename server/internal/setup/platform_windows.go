@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
+	"golang.org/x/sys/windows/svc/mgr"
 )
 
 const (
@@ -39,6 +40,7 @@ var (
 	// unit-testable without touching SCM.
 	serviceStatusProbe    = serviceStatus
 	serviceInstalledProbe = serviceInstalled
+	serviceCommandProbe   = serviceCommand
 	startServiceProbe     = func() (string, error) {
 		return runPowerShell("Start-Service -Name 'chast-host' -ErrorAction Stop")
 	}
@@ -96,6 +98,9 @@ func IsElevated() bool {
 func prepareInstall(opts Options) (func() error, error) {
 	if !opts.Machine || !serviceInstalledProbe() {
 		return nil, nil
+	}
+	if err := checkServiceOwnership(opts.Root); err != nil {
+		return nil, err
 	}
 	start := func() error {
 		if serviceStatusProbe() == "Running" {
@@ -168,17 +173,6 @@ func platformInstall(opts Options, payloadBytes int64) error {
 		}
 		opts.logf("virtual display driver installed")
 	}
-	if opts.Service {
-		service := filepath.Join(opts.Root, "chast-service.exe")
-		if _, err := os.Stat(service); err != nil {
-			return fmt.Errorf("--service needs %s in the payload: %w", filepath.Base(service), err)
-		}
-		opts.logf("registering the chast-host service")
-		if out, err := run(service, "--install"); err != nil {
-			return fmt.Errorf("chast-service --install: %w (%s)", err, firstLine(out))
-		}
-		opts.logf("chast-host service installed")
-	}
 	if opts.Register {
 		if err := writeUninstallEntry(opts, payloadBytes); err != nil {
 			return err
@@ -197,6 +191,17 @@ func platformInstall(opts Options, payloadBytes int64) error {
 		}
 		opts.logf("registered the chast:// URL scheme")
 	}
+	if opts.Service {
+		service := filepath.Join(opts.Root, "chast-service.exe")
+		if _, err := os.Stat(service); err != nil {
+			return fmt.Errorf("--service needs %s in the payload: %w", filepath.Base(service), err)
+		}
+		opts.logf("registering the chast-host service")
+		if out, err := run(service, "--install"); err != nil {
+			return fmt.Errorf("chast-service --install: %w (%s)", err, firstLine(out))
+		}
+		opts.logf("chast-host service installed")
+	}
 	return nil
 }
 
@@ -204,8 +209,14 @@ func platformUninstall(opts Options) error {
 	if err := checkElevation(opts); err != nil {
 		return err
 	}
-	service := filepath.Join(opts.Root, "chast-service.exe")
-	if _, err := os.Stat(service); err == nil && serviceInstalled() {
+	if opts.Machine && serviceInstalledProbe() {
+		if err := checkServiceOwnership(opts.Root); err != nil {
+			return err
+		}
+		service := filepath.Join(opts.Root, "chast-service.exe")
+		if _, err := os.Stat(service); err != nil {
+			return fmt.Errorf("service uninstall needs %s: %w", service, err)
+		}
 		opts.logf("removing the chast-host service")
 		if out, err := run(service, "--uninstall"); err != nil {
 			return fmt.Errorf("chast-service --uninstall: %w (%s)", err, firstLine(out))
@@ -241,7 +252,7 @@ func platformUninstall(opts Options) error {
 // finishUninstall removes the tree. When the uninstaller itself runs from the
 // install root Windows keeps its image locked, so everything else is deleted
 // now and a detached PowerShell retries the rest after this process exits.
-func finishUninstall(root string) error {
+func finishUninstall(root string, lock *installLock) error {
 	root, err := safeRoot(root)
 	if err != nil {
 		return err
@@ -264,7 +275,7 @@ func finishUninstall(root string) error {
 	// DETACHED_PROCESS makes PowerShell exit without running the script, so
 	// detach with CREATE_NO_WINDOW and its own process group instead.
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000 | 0x00000200}
-	if err := cmd.Start(); err != nil {
+	if err := lock.startCleanup(cmd); err != nil {
 		return fmt.Errorf("schedule the removal of %s: %w", root, err)
 	}
 	return cmd.Process.Release()
@@ -300,7 +311,12 @@ func preflightInstall(opts Options) error {
 	if err := checkFreeSpace(opts.Root); err != nil {
 		return err
 	}
-	allowServiceProcesses := opts.Machine && serviceInstalled()
+	allowServiceProcesses := opts.Machine && serviceInstalledProbe()
+	if allowServiceProcesses {
+		if err := checkServiceOwnership(opts.Root); err != nil {
+			return err
+		}
+	}
 	if err := checkRunningInstallProcesses(opts.Root, allowServiceProcesses); err != nil {
 		return err
 	}
@@ -325,6 +341,11 @@ func preflightUninstall(opts Options) error {
 	if opts.Machine {
 		if err := validateMachineInstallRoot(opts.Root); err != nil {
 			return err
+		}
+		if serviceInstalledProbe() {
+			if err := checkServiceOwnership(opts.Root); err != nil {
+				return err
+			}
 		}
 		if err := checkServiceStartState(); err != nil {
 			return err
@@ -919,6 +940,7 @@ func writeUninstallEntry(opts Options, payloadBytes int64) error {
 	root := opts.Root
 	target := filepath.Join(root, viewerExe)
 	uninstall := fmt.Sprintf("%s --uninstall --root \"%s\"", quoteForCmd(filepath.Join(root, "chast-setup.exe")), root)
+	uninstall += " --app-id " + windows.EscapeArg(opts.AppID)
 	if opts.Machine {
 		uninstall += " --machine"
 	}
@@ -1031,6 +1053,38 @@ func run(name string, args ...string) (string, error) {
 func serviceInstalled() bool {
 	_, err := run("sc.exe", "query", "chast-host")
 	return err == nil
+}
+
+func serviceCommand() (string, error) {
+	manager, err := mgr.Connect()
+	if err != nil {
+		return "", err
+	}
+	defer manager.Disconnect()
+	service, err := manager.OpenService("chast-host")
+	if err != nil {
+		return "", err
+	}
+	defer service.Close()
+	config, err := service.Config()
+	if err != nil {
+		return "", err
+	}
+	return config.BinaryPathName, nil
+}
+
+func checkServiceOwnership(root string) error {
+	command, err := serviceCommandProbe()
+	if err != nil {
+		return fmt.Errorf("read the chast-host service image: %w", err)
+	}
+	args, err := windows.DecomposeCommandLine(command)
+	expected := filepath.Join(root, "chast-service.exe")
+	if err != nil || len(args) != 2 || args[1] != "--run" ||
+		!filepath.IsAbs(args[0]) || !samePath(args[0], expected) {
+		return fmt.Errorf("the chast-host service does not belong to install root %s (image: %s)", root, command)
+	}
+	return nil
 }
 
 // inside reports whether path is root or below it.

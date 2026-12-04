@@ -118,6 +118,11 @@ PE 加载器解析失败，实测表现为启动时参数丢失或 SxS 配置错
 使用 `.release-manifest` 后缀；H01 的 `chast-release.manifest` 不匹配
 `<exe>.manifest` 规则，也不受影响。
 
+如需同时核对机器级安装与安全基线，使用
+[H01 管理员机正向验收手册](h01-admin-acceptance-runbook-2026-12-04.md)。
+它先独立验签和只读预检，再以显式安全开关进入机器变更阶段；只读预检的
+`PREFLIGHT_PASS` 不是 H01 完成证据。
+
 用户侧离线核对：
 
 ```text
@@ -288,6 +293,23 @@ chast-publish verify-record \
 记录失败会中止打包。记录目前列出安装器一个产物；内嵌的 `chast-host.exe`
 仍由安装器清单和 H01 清单覆盖。
 
+### `build_id` 的实际语义
+
+未显式传 `-BuildId` 时，`chast-publish manifest` 默认把每个文件分别算出的
+`<version>-<该文件 SHA-256 前 12 位>` 作为清单的 `build_id`；`chast-publish
+record` 默认取首个产物的清单 `build_id`。打包脚本先给 host 生成清单，再
+给安装器生成清单，最后以安装器为唯一产物生成记录。因此默认情况会出现：
+
+- host 清单的 `build_id` 由 host 字节决定；
+- 安装器清单的 `build_id` 由安装器字节决定；
+- release record 的 `build_id` 等于安装器清单的 `build_id`。
+
+二者不同是正常现象，**不是同一个构建标识的两个写法**，也不能用安装器
+`build_id` 反推或声明 host 的 `build_id`。跨产物统一追踪时必须在打包命令
+中显式传入同一个 `-BuildId`；此时打包脚本把该字符串同时传给 host 清单、
+安装器清单和 release record。单看安装器或记录时，默认生成的两个标识仍然
+不具备关联性，审计应以各自文件的 size/SHA-256 和清单为准。
+
 ## 其他证书类别
 
 - QUIC 设备身份继续使用自签 `CN=chast-device`，客户端按 SHA-256 指纹
@@ -394,10 +416,16 @@ key id:     90ac8e6837028857
 发布包 `dist\chast-0.1.0-setup.exe`（65,358,605 字节）已生成并通过：
 
 ```text
-sha256  b5e2a498226054e39c949226b56e184828fd996e3fcae8ec0237b173bed355ae
-build   0.1.0-118181c91ada
-host    29,051,392 bytes / sha256 118181c91ada02f71e1fb85c0c3726c6ae9c666a5067a4ea872ac3daa6900173
+installer sha256  b5e2a498226054e39c949226b56e184828fd996e3fcae8ec0237b173bed355ae
+installer build   0.1.0-b5e2a4982260
+host size         29,051,392 bytes
+host sha256       118181c91ada02f71e1fb85c0c3726c6ae9c666a5067a4ea872ac3daa6900173
+host build        0.1.0-118181c91ada
 ```
+
+这里的 `installer build` 与 `host build` 是两个不同文件的默认构建标识，
+不能互相替换；发行记录的 `build_id` 与安装器清单相同。统一标识需在打包时
+显式传入 `-BuildId`，详见上文“`build_id` 的实际语义”。
 
 安装器、host 清单、安装器清单和发布记录均用公开钥验签通过；使用错误公钥
 被拒绝，退出码为 1。临时副本上的负向测试也已通过：缺失清单、缺失签名、

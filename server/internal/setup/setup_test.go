@@ -272,6 +272,14 @@ func TestAbsoluteRoot(t *testing.T) {
 	}
 }
 
+func snapshotReleaseFixture(root string) (*installBackup, error) {
+	var paths []string
+	for _, name := range []string{"chast-host.exe", "chast-service.exe", release.ManifestName, release.SignatureName} {
+		paths = append(paths, filepath.Join(root, name))
+	}
+	return snapshotFiles(paths)
+}
+
 func TestSnapshotServiceBinariesRestoresPreviousRelease(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "chast")
 	if err := os.MkdirAll(root, 0o755); err != nil {
@@ -289,7 +297,7 @@ func TestSnapshotServiceBinariesRestoresPreviousRelease(t *testing.T) {
 	write(release.SignatureName, "old signature")
 	write("chast_viewer.exe", "viewer")
 
-	backup, err := snapshotServiceBinaries(root)
+	backup, err := snapshotReleaseFixture(root)
 	if err != nil || backup == nil {
 		t.Fatalf("snapshotServiceBinaries = %v, %v", backup, err)
 	}
@@ -326,8 +334,8 @@ func TestSnapshotServiceBinariesRestoresPreviousRelease(t *testing.T) {
 }
 
 func TestSnapshotServiceBinariesWithoutInstalledTree(t *testing.T) {
-	backup, err := snapshotServiceBinaries(filepath.Join(t.TempDir(), "missing"))
-	if err != nil || backup != nil {
+	backup, err := snapshotReleaseFixture(filepath.Join(t.TempDir(), "missing"))
+	if err != nil || backup == nil || len(backup.absent) != 4 {
 		t.Fatalf("missing tree = %v, %v", backup, err)
 	}
 }
@@ -346,7 +354,7 @@ func TestSnapshotServiceBinariesRemovesNewReleaseMetadataOnRollback(t *testing.T
 		}
 	}
 
-	backup, err := snapshotServiceBinaries(root)
+	backup, err := snapshotReleaseFixture(root)
 	if err != nil || backup == nil {
 		t.Fatalf("snapshotServiceBinaries = %v, %v", backup, err)
 	}

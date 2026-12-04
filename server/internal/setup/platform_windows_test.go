@@ -3,12 +3,14 @@
 package setup
 
 import (
+	"flag"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 func stubKnownFolder(t *testing.T, id *windows.KNOWNFOLDERID, path string) {
@@ -233,15 +235,18 @@ func TestStoppedServiceStillBlocksLeftoverProcesses(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "chast")
 	previousStatus := serviceStatusProbe
 	previousInstalled := serviceInstalledProbe
+	previousCommand := serviceCommandProbe
 	previousProcesses := probeProcesses
 	previousStart := startServiceProbe
 	t.Cleanup(func() {
 		serviceStatusProbe = previousStatus
 		serviceInstalledProbe = previousInstalled
+		serviceCommandProbe = previousCommand
 		probeProcesses = previousProcesses
 		startServiceProbe = previousStart
 	})
 	serviceInstalledProbe = func() bool { return true }
+	serviceCommandProbe = func() (string, error) { return quoteForCmd(filepath.Join(root, "chast-service.exe")) + " --run", nil }
 	serviceStatusProbe = func() string { return "Stopped" }
 	probeProcesses = func() ([]string, error) {
 		return []string{filepath.Join(root, hostExe)}, nil
@@ -264,11 +269,14 @@ func TestStoppedServiceWithUnreadableStateFailsClosed(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "chast")
 	previousStatus := serviceStatusProbe
 	previousInstalled := serviceInstalledProbe
+	previousCommand := serviceCommandProbe
 	t.Cleanup(func() {
 		serviceStatusProbe = previousStatus
 		serviceInstalledProbe = previousInstalled
+		serviceCommandProbe = previousCommand
 	})
 	serviceInstalledProbe = func() bool { return true }
+	serviceCommandProbe = func() (string, error) { return quoteForCmd(filepath.Join(root, "chast-service.exe")) + " --run", nil }
 	serviceStatusProbe = func() string { return "" }
 	_, err := prepareInstall(Options{Machine: true, Root: root})
 	if err == nil || !strings.Contains(err.Error(), "state could not be read") {
@@ -483,6 +491,29 @@ func TestUninstallEntryAndShortcutRoundtrip(t *testing.T) {
 	}
 	if out := query("QuietUninstallString"); !strings.Contains(out, "--quiet") {
 		t.Fatalf("QuietUninstallString: %s", out)
+	}
+	registration, err := registry.OpenKey(registry.CURRENT_USER, key[5:], registry.READ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer registration.Close()
+	for _, value := range []string{"UninstallString", "QuietUninstallString"} {
+		command, _, err := registration.GetStringValue(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		args, err := windows.DecomposeCommandLine(command)
+		if err != nil {
+			t.Fatal(err)
+		}
+		flags := flag.NewFlagSet("uninstall", flag.ContinueOnError)
+		appID := flags.String("app-id", "chast", "")
+		installRoot := flags.String("root", "", "")
+		flags.Bool("uninstall", false, "")
+		quiet := flags.Bool("quiet", false, "")
+		if err := flags.Parse(args[1:]); err != nil || *appID != opts.AppID || *installRoot != root || *quiet != (value == "QuietUninstallString") {
+			t.Fatalf("%s does not restore the original install options: %s, %v", value, command, err)
+		}
 	}
 	if out := query("EstimatedSize"); !strings.Contains(out, "0x2") {
 		t.Fatalf("EstimatedSize: %s", out)

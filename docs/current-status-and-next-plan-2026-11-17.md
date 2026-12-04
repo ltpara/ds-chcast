@@ -16,6 +16,21 @@
 
 2026-12-03 证书前提与 H01 发布信任修正（本段优先于下方同日记录）：项目当前和可预见长期阶段都不购买公共 CA 证书。H01 已从 Authenticode publisher pin 改为项目自管 Ed25519 发布清单：`chast-release.manifest` + `.sig`，CMake 固定 `CHAST_PORTABLE_HELPER_RELEASE_PUBKEY/KEY_ID/NAME`，并可用 `CHAST_PORTABLE_HELPER_RELEASE_KEYS`（最多 8 把 `key_id:public_key`）组成无 CA 轮换集合。源映像必须位于 Windows Known Folder API 解析的 Program Files 根下；映像到根目录的每一级目录和映像本身都拒绝重解析点，写权限只允许 SYSTEM、Administrators、TrustedInstaller。清单按固定字段与 LF 严格解析，Ed25519 签名覆盖原始字节，并校验 key id、名称、size 和 SHA-256；暂存复制后在 ProgramData 硬化并再次验证，lifecycle、service channel、worker 和服务入口使用前重复校验。`chast-publish manifest` 生成清单和签名，`package-windows.ps1 -PublisherKey` 从 CMakeCache 校验发布公钥/key id 属于主机固定的集合，避免签出清单但客户端仍永久 fail-closed。
 
+2026-12-04 H01 管理员验收收尾（本段优先）：新增
+[H01 管理员机正向验收手册](h01-admin-acceptance-runbook-2026-12-04.md)
+与只读预检/机器变更脚本 `tools/h01-admin-acceptance.ps1`。脚本在真实安装器
+`dist/chast-0.1.0-setup.exe` 上完成只读预检：安装器 SHA-256
+`b5e2a498...355ae`，安装器清单与发行记录 `build_id` 均为
+`0.1.0-b5e2a4982260`，`Result = PREFLIGHT_PASS`，预检未安装、未创建服务、
+未写 ProgramData/防火墙；证据 `build/h01-admin-preflight/h01-admin-preflight-20261204-035257.json`。
+该证据文件 SHA-256 为 `c69c7946...7d211`（2026-12-04 04:00 UTC 复跑）。
+独立 `chast-publish verify-record` 也通过，key id `90ac8e6837028857`。机器
+变更阶段仍须在独立隔离管理员机的交互会话执行 `-Execute
+-AllowMachineChanges`，并单独提供 UAC、安全桌面和 staged launch 证据；本机
+管理员会话不构成 H01 完成。脚本将前置拒绝、安装后失败和清理失败分别写为
+`PRE_EXECUTION_FAIL`、`EXECUTION_FAIL` 和 `Cleanup.Passed=false`，不会把
+`PREFLIGHT_PASS` 当成机器验收通过。
+
 本轮 Release 全量构建成功；`portable_helper_lifecycle`、`portable_helper_authorization`、`portable_helper_elevation`、`portable_helper_manager_lifecycle`、`machine_state_security` 均通过；`reviewed_non_destructive` 全量 **96/96 PASS、0 SKIP、870.60 秒**（`host_parity` 328.01 秒）。Go `internal/release`、`internal/identity`、`internal/setup`、`cmd/chast-publish` 测试及全量 `go vet` 通过。安装安全复核补充：机器级安装根改由 Windows Known Folder API 解析，拒绝 Program Files 之外的 `--root`、重解析点及非受信写 ACL；卸载器必须从安装根内部运行；发布 key id 必须确由固定 Ed25519 公钥派生。上述修改后的 setup 测试、`chast-host`/`chast-service` 构建及完整 96 项 CTest 均已复验。2026-12-04 已配置正式发布公钥/key id（`90ac8e6837028857`），安装器与 host 清单验签通过，有/无公钥双模式 lifecycle 回归均通过；尚未在隔离管理员机完成真实 Program Files→ProgramData→SCM/SYSTEM→撤权/清理正向链路。不购买 CA 的代价仍包括“未知发布者”、SmartScreen/AppLocker/WDAC/EDR 可能拦截。方案见[不依赖公共 CA 的发布与设备信任方案](release-signing-without-ca-2026-12-03.md)。
 
 2026-12-03 代码审查复核（本段优先于下方同日阶段记录）：当前 HEAD `82d1c02`。工作区显示模式链接层、C03 trace 计数和原生验收失败诊断改动复核通过，未发现新增 P0/P1 缺陷。Flutter 1154/1154、Go 全量、管理台 53/53 通过；重建 `chast-display-installer-test` 后完整 `reviewed_non_destructive` CTest **96/96 PASS、0 SKIP、873.64 秒**（`host_parity` 323.27 秒）。首轮 4 项失败是 `build-review-clean` 陈旧二进制缺少新选择器，不是源码回归。C03 历史退出、H01 发布公钥配置/提权、H02 精确 PnP 恢复以及 W1/W5 外部发布门禁仍未关闭。
