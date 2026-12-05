@@ -3,10 +3,13 @@
 // memory and never writes it.
 
 #include <cstdio>
+#include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -828,14 +831,17 @@ ticket_test::Seed ticket_client_seed() {
 // ticket_client_seed(), so the test can also produce the possession proof.
 std::vector<uint8_t> minted_ticket(const std::string& kid = kTicketKid,
                                    const std::string& jti = "jti-0001",
-                                   uint8_t issuer_seed = 0x00) {
+                                   uint8_t issuer_seed = 0x00,
+                                   const std::array<uint8_t,32>& role_revision = {},
+                                   const std::string& subject = "alice") {
     chast::AccessTicket ticket;
     ticket.issuer = kTicketIssuer;
     ticket.audience = std::string("device:") + kTicketHostID;
     ticket.key_id = kid;
     ticket.host_id = kTicketHostID;
     ticket.host_public_key_fingerprint = kTicketFingerprint;
-    ticket.subject = "alice";
+    ticket.subject = subject;
+    ticket.control_role_revision=role_revision;
     ticket.permissions = kTicketPermissions;
     ticket.policy_version = 2;
     ticket.issued_at = kTicketIssuedAt;
@@ -1092,6 +1098,125 @@ void test_signature_message() {
     check(layout, "the signed message is fingerprint || nonce || little-endian time");
 }
 
+void test_control_role_admission_and_renewal() {
+    const auto directory=std::filesystem::temp_directory_path()/
+        ("chast-control-role-security-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code ec;
+    if (!std::filesystem::create_directory(directory,ec)) {check(false,"create an isolated role-policy directory");return;}
+    const auto path=directory/"policy.json";
+    chast::ControlPolicy policy;
+    policy.issuer=kTicketIssuer;policy.key_id=kTicketKid;policy.host_id=kTicketHostID;
+    policy.serial=7;policy.issued_at=kTicketIssuedAt;
+    chast::ControlPolicyScope alice;alice.subject="alice";alice.disabled=1;alice.enabled=4;alice.permission_ceiling=6;
+    for(size_t i=0;i<alice.revision.size();++i) alice.revision[i]=static_cast<uint8_t>(0x80+i);
+    policy.scopes.push_back(alice);
+    const auto write_marker=[&](const std::vector<uint8_t>& signed_policy, bool journal=true) {
+        std::ostringstream body;
+        body<<"{\"managed\":true,\"mode\":\"open\",\"policy_version\":2,\"permission_ceiling\":"<<chast::kPermissionAll;
+        if(!signed_policy.empty()) body<<",\"control_policy\":\""<<chast::encode_ticket_base64url(signed_policy)<<"\"";
+        body<<"}\n";
+        if(journal && !signed_policy.empty()) {
+            std::ofstream high_water(path.string()+".control-policy",std::ios::binary|std::ios::trunc);
+            high_water<<body.str();
+        }
+        std::ofstream out(path,std::ios::binary|std::ios::trunc);
+        out<<body.str();
+    };
+    write_marker({});
+    chast::HostSecurity::Config config;
+    config.mode=chast::HostAuthMode::Password;config.password_hash=test_password_hash();
+    config.policy_state=path.string();config.device_id=kTicketHostID;config.host_fingerprint=kTicketFingerprintHex;
+    config.access_issuer=kTicketIssuer;config.access_kid=kTicketKid;config.access_public_key=kTicketPublicKey;
+    chast::HostSecurity security(config);
+    auto hello=hello_with(test_password());hello.nonce[0]=17;
+    const auto nonce=host_challenge();
+    auto signed_ticket=minted_ticket(kTicketKid,"role-ticket-1",0,alice.revision);
+    auto request=ticket_request(hello,signed_ticket,kTicketHostID,kTicketFingerprintHex,nonce);
+    auto result=security.evaluate(hello,"192.0.2.9:5000",kTicketIssuedAt,&request);
+    check(result.decision==Decision::Deny,"a v2 ticket is refused until its subject policy arrives");
+    const auto original_policy=ticket_test::sign_control_policy(ticket_test::sequential_seed(0),policy);
+    write_marker(original_policy);
+    result=security.evaluate(hello,"192.0.2.9:5000",kTicketIssuedAt,&request);
+    check(result.decision==Decision::Allow && result.permissions==6 && result.ticket_control_role_revision==alice.revision,
+          "native admission enforces the verified role ceiling and records its revision");
+    auto legacy=ticket_request(hello,minted_ticket(kTicketKid,"role-legacy"),kTicketHostID,kTicketFingerprintHex,nonce);
+    check(security.evaluate(hello,"192.0.2.9:5000",kTicketIssuedAt,&legacy).decision==Decision::Deny,
+          "a known role-bound subject cannot bypass policy with a v1 ticket");
+    auto wrong_hello=hello;wrong_hello.password="wrong";
+    auto wrong=ticket_request(wrong_hello,minted_ticket(kTicketKid,"role-wrong-password",0,alice.revision),kTicketHostID,kTicketFingerprintHex,nonce);
+    check(security.evaluate(wrong_hello,"192.0.2.10:5000",kTicketIssuedAt,&wrong).decision==Decision::Deny,
+          "a valid role policy cannot bypass local password authentication");
+    auto unrelated=ticket_request(hello,minted_ticket(kTicketKid,"role-unrelated",0,{},"bob"),kTicketHostID,kTicketFingerprintHex,nonce);
+    check(security.evaluate(hello,"192.0.2.11:5000",kTicketIssuedAt,&unrelated).decision==Decision::Allow,
+          "an unrelated v1 subject keeps its normal managed admission");
+    policy.serial=8;policy.scopes[0].revision[0]^=1;policy.scopes[0].permission_ceiling=4;
+    auto changed_policy=ticket_test::sign_control_policy(ticket_test::sequential_seed(0),policy);
+    std::string apply_error;
+    check(!security.apply_control_policy(changed_policy,&apply_error),
+          "an event cannot apply a role policy before that exact state is persisted");
+    write_marker(changed_policy);
+    check(security.apply_control_policy(changed_policy,&apply_error),
+          "the exact persisted signed role policy can be applied");
+    auto renewal_signed=minted_ticket(kTicketKid,"role-old-renewal",0,alice.revision);
+    auto renewal_request=ticket_request(hello,renewal_signed,kTicketHostID,kTicketFingerprintHex,nonce);
+    chast::HostSecurity::TicketRenewal renewal{renewal_signed,renewal_request.proof};
+    std::vector<uint8_t> client_key;ticket_test::ed25519_public_key(ticket_client_seed(),&client_key);
+    std::array<uint8_t,32> key{};std::copy(client_key.begin(),client_key.end(),key.begin());
+    std::vector<uint8_t> client_nonce(hello.nonce.begin(),hello.nonce.end());
+    check(!security.renew_ticket(renewal,"192.0.2.9:5000",nonce,client_nonce,key,"alice",kTicketIssuedAt+1).accepted,
+          "renewal cannot reuse a revoked role revision");
+    auto fresh_signed=minted_ticket(kTicketKid,"role-new-renewal",0,policy.scopes[0].revision);
+    auto fresh_request=ticket_request(hello,fresh_signed,kTicketHostID,kTicketFingerprintHex,nonce);
+    auto fresh=security.renew_ticket({fresh_signed,fresh_request.proof},"192.0.2.9:5000",nonce,client_nonce,key,"alice",kTicketIssuedAt+1);
+    check(fresh.accepted && fresh.permissions==4 && fresh.control_role_revision==policy.scopes[0].revision,
+          "a current renewal carries the new narrower role context");
+    write_marker(original_policy,false);
+    chast::HostSecurity restarted(config);
+    auto old_after_restart=ticket_request(hello,minted_ticket(kTicketKid,"role-after-restart-old",0,alice.revision),kTicketHostID,kTicketFingerprintHex,nonce);
+    check(restarted.evaluate(hello,"192.0.2.15:5000",kTicketIssuedAt,&old_after_restart).decision==Decision::Deny,
+          "a fresh HostSecurity loads the signed journal and rejects a rolled-back marker");
+    write_marker(changed_policy,false);
+    auto new_after_restart=ticket_request(hello,minted_ticket(kTicketKid,"role-after-restart-new",0,policy.scopes[0].revision),kTicketHostID,kTicketFingerprintHex,nonce);
+    check(restarted.evaluate(hello,"192.0.2.15:5000",kTicketIssuedAt,&new_after_restart).decision==Decision::Allow,
+          "repairing the marker to its journal admits only the current role revision");
+    {
+        std::ofstream out(path,std::ios::binary|std::ios::trunc);
+        out<<"{\"managed\":false}\n";
+    }
+    chast::HostSecurity unmanaged_restart(config);
+    check(unmanaged_restart.evaluate(hello,"192.0.2.16:5000",kTicketIssuedAt).decision==Decision::Deny,
+          "a known signed journal prevents local-auth fallback after a managed=false marker and restart");
+    write_marker(changed_policy,false);
+    std::filesystem::remove(path.string()+".control-policy",ec);
+    chast::HostSecurity missing_journal(config);
+    check(missing_journal.evaluate(hello,"192.0.2.17:5000",kTicketIssuedAt,&new_after_restart).decision==Decision::Deny,
+          "a role marker without its durable journal is refused after restart");
+    write_marker(changed_policy);
+    {
+        std::ofstream journal(path.string()+".control-policy",std::ios::binary|std::ios::trunc);
+        journal<<"{\"managed\":true,\"mode\":\"open\",\"policy_version\":2,\"serial\":9223372036854775807,\"control_policy\":\""
+               <<chast::encode_ticket_base64url(changed_policy)<<"\"}\n";
+    }
+    chast::HostSecurity metadata_only(config);
+    auto metadata_ticket=ticket_request(hello,minted_ticket(kTicketKid,"role-journal-metadata",0,policy.scopes[0].revision),kTicketHostID,kTicketFingerprintHex,nonce);
+    check(metadata_only.evaluate(hello,"192.0.2.18:5000",kTicketIssuedAt,&metadata_ticket).decision==Decision::Allow,
+          "untrusted JSON serial metadata cannot advance the native journal high water");
+    auto forged_journal=changed_policy;forged_journal.back()^=1;
+    write_marker(forged_journal);
+    // Keep the main statement valid: the refusal must come from the journal.
+    write_marker(changed_policy,false);
+    chast::HostSecurity corrupt_journal(config);
+    auto corrupt_result=corrupt_journal.evaluate(hello,"192.0.2.19:5000",kTicketIssuedAt,&metadata_ticket);
+    check(corrupt_result.decision==Decision::Deny && corrupt_result.reason.find("signature")!=std::string::npos,
+          "a forged signed journal is refused before native admission");
+    write_marker(changed_policy);
+    write_marker({});
+    auto missing=ticket_request(hello,minted_ticket(kTicketKid,"role-missing-marker",0,policy.scopes[0].revision),kTicketHostID,kTicketFingerprintHex,nonce);
+    check(security.evaluate(hello,"192.0.2.9:5000",kTicketIssuedAt,&missing).decision==Decision::Deny,
+          "removing a known control-policy marker does not restore wider permissions");
+    std::filesystem::remove_all(directory,ec);
+}
+
 }  // namespace
 
 int main() {
@@ -1111,6 +1236,7 @@ int main() {
     test_password_rehash();
     test_file_transfer_mode();
     test_managed_ticket();
+    test_control_role_admission_and_renewal();
     test_signature_message();
     if (failures != 0) {
         std::printf("host security checks FAILED (%d)\n", failures);

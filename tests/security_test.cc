@@ -105,6 +105,15 @@ void test_random() {
 }
 
 void test_password_hashing() {
+    chast::Sha256 incremental;
+    std::array<uint8_t, 32> digest{};
+    check(incremental.update("abc", 3) && incremental.finish(digest) && incremental.close() && incremental.close() &&
+              !incremental.ready() && chast::hex_encode(digest.data(), digest.size()) ==
+                  "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+          "incremental SHA-256 matches its vector and explicitly closes both provider handles");
+    incremental.reset();
+    check(incremental.ready() && incremental.update("abc", 3) && incremental.finish(digest) && incremental.close(),
+          "a closed SHA-256 provider can be recreated for a fresh digest");
     const std::vector<uint8_t> salt = bytes_of("salt");
     const std::string one =
         chast::hash_password_with_salt("password", salt, 1);

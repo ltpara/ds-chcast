@@ -2,12 +2,17 @@
 
 #include <windows.h>
 
+#include <atomic>
+#include <cstdint>
+#include <cstring>
 #include <cstdio>
 #include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "chast/audit_spool.h"
 #include "chast/host_server.h"
@@ -1299,6 +1304,93 @@ void test_managed_policy_ack(const std::filesystem::path& dir) {
           "a managed marker without a version is unreadable");
 }
 
+// Replaces `to` with `from` using POSIX rename semantics, which succeed while
+// other handles to `to` are open as long as they all share delete access.
+bool posix_replace(const std::filesystem::path& from, const std::filesystem::path& to) {
+    HANDLE file = CreateFileW(from.c_str(), DELETE | SYNCHRONIZE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    const std::wstring name = to.wstring();
+    struct RenameInfoEx {
+        DWORD flags;
+        HANDLE root;
+        DWORD length;
+        WCHAR name[1];
+    };
+    std::vector<uint8_t> buffer(sizeof(RenameInfoEx) + name.size() * sizeof(WCHAR));
+    auto* info = reinterpret_cast<RenameInfoEx*>(buffer.data());
+    constexpr DWORD kReplaceIfExists = 0x1;  // FILE_RENAME_FLAG_REPLACE_IF_EXISTS
+    constexpr DWORD kPosixSemantics = 0x2;   // FILE_RENAME_FLAG_POSIX_SEMANTICS
+    info->flags = kReplaceIfExists | kPosixSemantics;
+    info->root = nullptr;
+    info->length = static_cast<DWORD>(name.size() * sizeof(WCHAR));
+    std::memcpy(info->name, name.c_str(), (name.size() + 1) * sizeof(WCHAR));
+    constexpr auto kFileRenameInfoEx = static_cast<FILE_INFO_BY_HANDLE_CLASS>(22);
+    const BOOL ok = SetFileInformationByHandle(file, kFileRenameInfoEx, info,
+                                               static_cast<DWORD>(buffer.size()));
+    const DWORD code = GetLastError();
+    CloseHandle(file);
+    SetLastError(code);
+    return ok != FALSE;
+}
+
+// The agent replaces the managed policy state and its `.control-policy`
+// journal with a temp file and an atomic rename while the host keeps reading
+// them for every admission. The host's reads must never make a POSIX-semantics
+// replace fail (a std::ifstream reader, which denies delete sharing, does),
+// and must always see either the old or the new complete file. A plain
+// MoveFileEx replace, which Go's os.Rename uses, still fails while any handle
+// to the target is open, however it is shared; that writer has to retry or
+// replace with POSIX semantics.
+void test_managed_policy_atomic_replace(const std::filesystem::path& dir) {
+    const std::filesystem::path folder = dir / L"policy-replace";
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    const std::filesystem::path target = folder / L"host.policy.json.control-policy";
+    const std::filesystem::path temp = folder / L"host.policy.json.control-policy.tmp";
+    const auto body = [](int version) {
+        return "{\"managed\":true,\"mode\":\"restricted\",\"policy_version\":" +
+               std::to_string(version) + ",\"control_policy\":\"" + std::string(4096, 'A') + "\"}";
+    };
+    write_text(target, body(1));
+    std::atomic<bool> done{false};
+    std::atomic<unsigned> reads{0};
+    std::atomic<unsigned> bad_reads{0};
+    std::thread reader([&] {
+        while (!done.load()) {
+            const chast::ManagedPolicyState state =
+                chast::read_managed_policy_state(narrow_utf8(target.wstring()));
+            ++reads;
+            if (!state.readable || !state.managed) ++bad_reads;
+        }
+    });
+    unsigned rename_failures = 0;
+    DWORD last_error = ERROR_SUCCESS;
+    int last_version = 1;
+    for (int version = 2; version < 300; ++version) {
+        write_text(temp, body(version));
+        if (!posix_replace(temp, target)) {
+            ++rename_failures;
+            last_error = GetLastError();
+            std::filesystem::remove(temp, ec);
+        } else {
+            last_version = version;
+        }
+    }
+    done = true;
+    reader.join();
+    if (rename_failures != 0)
+        std::printf("     %u rename failures, last error %lu\n", rename_failures, last_error);
+    check(rename_failures == 0, "reading the policy state never blocks the agent's atomic replace");
+    check(reads.load() > 0 && bad_reads.load() == 0,
+          "a concurrent reader always sees a complete old or new policy state");
+    const chast::ManagedPolicyState final_state =
+        chast::read_managed_policy_state(narrow_utf8(target.wstring()));
+    check(final_state.readable && final_state.policy_version == static_cast<uint32_t>(last_version),
+          "the last replacement is what the host reads afterwards");
+}
+
 void test_unicode_path(const std::filesystem::path& dir) {
     // Windows profiles are often non-ASCII; the config path goes through
     // UTF-8, so a Chinese folder name has to survive both directions.
@@ -1422,6 +1514,7 @@ int main() {
     test_identity_defaults();
     test_audit_spool(dir);
     test_managed_policy_ack(dir);
+    test_managed_policy_atomic_replace(dir);
     test_unicode_path(dir);
     test_memory_snapshot(dir);
     test_managed_default_preferences();

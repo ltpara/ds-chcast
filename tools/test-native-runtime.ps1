@@ -1,9 +1,12 @@
 # Opt-in, loopback-only Windows tray/tunnel acceptance. Requires an existing
 # CMake build tree and Go. Does not install a service or alter host profiles.
 [CmdletBinding()]
-param([string]$BuildDirectory = 'build', [switch]$Browser, [switch]$Flutter, [switch]$DualFlutter, [switch]$MultiWindow, [switch]$MultiWindowInput, [switch]$MultiWindowAudio, [switch]$MultiWindowDisplay, [switch]$MultiWindowCloseFailure, [switch]$FileTransfer, [switch]$ViewerStrategy, [switch]$InputInjection, [switch]$KeyboardShortcuts, [switch]$LocalIme, [switch]$SendText, [switch]$SpecialKeys)
+param([string]$BuildDirectory = 'build', [switch]$Browser, [switch]$Flutter, [switch]$DualFlutter, [switch]$MultiWindow, [switch]$MultiWindowInput, [switch]$MultiWindowAudio, [switch]$MultiWindowDisplay, [switch]$MultiWindowCloseFailure, [switch]$FileTransfer, [switch]$ViewerStrategy, [switch]$InputInjection, [switch]$KeyboardShortcuts, [switch]$LocalIme, [switch]$SendText, [switch]$SpecialKeys, [switch]$ViewerCrashDiagnostics, [switch]$ViewerCrashDumps)
 
 $ErrorActionPreference = 'Stop'
+if (($ViewerCrashDiagnostics -or $ViewerCrashDumps) -and -not $Flutter) {
+    throw 'Viewer crash diagnostics require -Flutter.'
+}
 if ($Flutter -and -not $Browser -and -not $MultiWindow -and -not $MultiWindowAudio -and -not $MultiWindowDisplay -and -not $FileTransfer -and -not $ViewerStrategy -and -not $InputInjection -and -not $KeyboardShortcuts) {
     throw '-Flutter requires a browser, multi-window, multi-window-audio/display, file-transfer, viewer-strategy, input-injection, or keyboard-shortcut acceptance mode.'
 }
@@ -90,12 +93,22 @@ $oldMultiWindowAudio = [Environment]::GetEnvironmentVariable('CHAST_NATIVE_MULTI
 $oldMultiWindowDisplay = [Environment]::GetEnvironmentVariable('CHAST_NATIVE_MULTIWINDOW_DISPLAY', 'Process')
 $oldClosePostFailure = [Environment]::GetEnvironmentVariable('CHAST_NATIVE_TEST_FAIL_TAB_CLOSE_POST_ONCE', 'Process')
 $oldLifecycleTrace = [Environment]::GetEnvironmentVariable('CHAST_NATIVE_TEST_LIFECYCLE_TRACE', 'Process')
+$oldCrashDiagnostics = [Environment]::GetEnvironmentVariable('CHAST_NATIVE_VIEWER_CRASH_DIAGNOSTICS', 'Process')
+$oldCrashDumps = [Environment]::GetEnvironmentVariable('CHAST_NATIVE_VIEWER_CRASH_DUMPS', 'Process')
 $oldFileTransfer = [Environment]::GetEnvironmentVariable('CHAST_NATIVE_FILE_TRANSFER', 'Process')
 $oldViewerStrategy = [Environment]::GetEnvironmentVariable('CHAST_NATIVE_VIEWER_STRATEGY', 'Process')
 $oldInputInjection = [Environment]::GetEnvironmentVariable('CHAST_NATIVE_INPUT_INJECTION', 'Process')
 $oldKeyboardShortcuts = [Environment]::GetEnvironmentVariable('CHAST_NATIVE_KEYBOARD_SHORTCUTS', 'Process')
 Push-Location $repoRoot
 try {
+    if ($ViewerCrashDiagnostics -or $ViewerCrashDumps) { $env:CHAST_NATIVE_VIEWER_CRASH_DIAGNOSTICS = '1' }
+    else { Remove-Item Env:CHAST_NATIVE_VIEWER_CRASH_DIAGNOSTICS -ErrorAction SilentlyContinue }
+    # While the observer is attached Windows skips WER/LocalDumps, so the Go
+    # test writes second-chance dumps whenever diagnostics are on.
+    # -ViewerCrashDumps is kept as a synonym; CHAST_NATIVE_VIEWER_CRASH_DUMPS=0
+    # in the Go test environment opts out.
+    if ($ViewerCrashDumps) { $env:CHAST_NATIVE_VIEWER_CRASH_DUMPS = '1' }
+    else { Remove-Item Env:CHAST_NATIVE_VIEWER_CRASH_DUMPS -ErrorAction SilentlyContinue }
     if ($LocalIme) { $env:CHAST_NATIVE_LOCAL_IME = '1' }
     else { Remove-Item Env:CHAST_NATIVE_LOCAL_IME -ErrorAction SilentlyContinue }
     if ($SendText) { $env:CHAST_NATIVE_SEND_TEXT = '1' }
@@ -243,6 +256,8 @@ try {
     [Environment]::SetEnvironmentVariable('CHAST_NATIVE_MULTIWINDOW_DISPLAY', $oldMultiWindowDisplay, 'Process')
     [Environment]::SetEnvironmentVariable('CHAST_NATIVE_TEST_FAIL_TAB_CLOSE_POST_ONCE', $oldClosePostFailure, 'Process')
     [Environment]::SetEnvironmentVariable('CHAST_NATIVE_TEST_LIFECYCLE_TRACE', $oldLifecycleTrace, 'Process')
+    [Environment]::SetEnvironmentVariable('CHAST_NATIVE_VIEWER_CRASH_DIAGNOSTICS', $oldCrashDiagnostics, 'Process')
+    [Environment]::SetEnvironmentVariable('CHAST_NATIVE_VIEWER_CRASH_DUMPS', $oldCrashDumps, 'Process')
     [Environment]::SetEnvironmentVariable('CHAST_NATIVE_FILE_TRANSFER', $oldFileTransfer, 'Process')
     [Environment]::SetEnvironmentVariable('CHAST_NATIVE_VIEWER_STRATEGY', $oldViewerStrategy, 'Process')
     [Environment]::SetEnvironmentVariable('CHAST_NATIVE_INPUT_INJECTION', $oldInputInjection, 'Process')

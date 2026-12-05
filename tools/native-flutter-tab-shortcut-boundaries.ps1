@@ -50,6 +50,21 @@ function Assert-BoundaryKeyDispatch($Trace, [bool]$Reverse, [bool]$IncludeInitia
     }
 }
 
+function Wait-ShortcutBoundaryFocus([IntPtr]$HostWindow) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(3)
+    do {
+        $focus = [FlutterHomeInput]::FocusedWindow($HostWindow)
+        $foreground = [FlutterHomeInput]::GetForegroundWindow()
+        if ($foreground -eq $HostWindow -and $focus -ne [IntPtr]::Zero -and
+            ($focus -eq $HostWindow -or [FlutterHomeInput]::IsChild($HostWindow, $focus)) -and
+            [FlutterHomeInput]::IsWindowVisible($focus)) {
+            return [ordered]@{ foreground = $foreground.ToInt64(); focus = $focus.ToInt64() }
+        }
+        Start-Sleep -Milliseconds 20
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "The shortcut fixture has no visible owned keyboard focus: foreground=$foreground, host=$HostWindow, focus=$focus."
+}
+
 $before = Get-SessionTabState
 $previousForeground = [FlutterHomeInput]::GetForegroundWindow()
 try {
@@ -61,13 +76,17 @@ try {
         throw 'Could not foreground the isolated session host.'
     }
     foreach ($reverse in @($false, $true)) {
+        # Foreground activation can precede the first Flutter content focus.
+        # Observe the actual HWND before injecting physical keyboard events;
+        # a targeted PostMessage alone does not prove those events arrived.
+        $focusBefore = Wait-ShortcutBoundaryFocus $before.Host
         $traceStart = @(Read-ShortcutBoundaryTrace).Count
         if ($SingleTab) {
             Send-SessionTabShortcut $reverse
             Start-Sleep -Milliseconds 120
             $after = Wait-ForSelectedSessionTab $before.Selected $before.Count
             $trace = @(Read-ShortcutBoundaryTrace | Select-Object -Skip $traceStart)
-            $evidence.steps += [ordered]@{ reverse = $reverse; after = $after; trace = $trace }
+            $evidence.steps += [ordered]@{ reverse = $reverse; focus_before = $focusBefore; after = $after; trace = $trace }
             Assert-BoundaryKeyDispatch $trace $reverse $true
             continue
         }
@@ -97,7 +116,7 @@ try {
         Start-Sleep -Milliseconds 120
         $after = Wait-ForSelectedSessionTab $nextIndex $before.Count
         $trace = @(Read-ShortcutBoundaryTrace | Select-Object -Skip $traceStart)
-        $evidence.steps += [ordered]@{ reverse = $reverse; after = $after; trace = $trace }
+        $evidence.steps += [ordered]@{ reverse = $reverse; focus_before = $focusBefore; after = $after; trace = $trace }
         Assert-BoundaryKeyDispatch $trace $reverse $false
         $cancelled = @($trace | Where-Object event -eq 'session-tab-shortcut-cancelled')
         $expectedMask = if ($reverse) { 7 } else { 3 }

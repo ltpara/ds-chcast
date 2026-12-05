@@ -64,6 +64,9 @@ func startMeet(t *testing.T, opts ...Option) (*Server, *registry.Registry, *net.
 		t.Fatalf("register: %v", err)
 	}
 	reg.SetRelay("devbox", 41000, "")
+	// A UDP ephemeral port can already be occupied in the TCP port space.
+	// Allocate the test's TCP listener independently; explicit options still win.
+	opts = append([]Option{WithTCPPunchListen("127.0.0.1:0")}, opts...)
 	meet, err := New("127.0.0.1:0", reg, func(port int) string { return "192.0.2.1:41000" },
 		slog.New(slog.NewTextHandler(io.Discard, nil)), opts...)
 	if err != nil {

@@ -133,6 +133,61 @@ void main() {
       );
     },
   );
+
+  test(
+    'completed rollover segments are skipped after a worker restart',
+    () async {
+      final File base = File('${directory.path}/rollover.mp4')
+        ..writeAsBytesSync(_testMp4());
+      File('${directory.path}/rollover-2.mp4').writeAsBytesSync(_testMp4());
+      final File incomplete = File('${directory.path}/rollover-3.mp4')
+        ..writeAsBytesSync(_box('ftyp', <int>[1, 2, 3, 4]));
+      await queue.persistIntent(
+        RecordingUploadIntent(
+          id: '8123456789abcdef0123456789abcdef',
+          path: base.absolute.path,
+          server: account.server,
+          username: account.username,
+          hostId: '',
+          peerId: 'direct-peer',
+          startedAtMs: 1000,
+        ),
+      );
+      final List<String> uploaded = <String>[];
+      Future<RecordingUploadDrainResult> drain() =>
+          RecordingUploadWorker(queue: queue).drain(
+            accountResolver: () async => account,
+            authorize: (AccountSession _, String _) async => true,
+            upload: (AccountSession _, RecordingUploadJob job, File _) async {
+              uploaded.add(job.name);
+            },
+            enabled: () => true,
+            shouldStop: () => false,
+          );
+      expect((await drain()).uploadedCount, 2);
+      expect(await queue.load(), isEmpty);
+      expect(
+        (await queue.loadIntents()).single.completedSegmentIds,
+        hasLength(2),
+      );
+      queue = RecordingUploadQueueStore(
+        file: File('${directory.path}/recording-uploads.json'),
+      );
+      expect((await drain()).uploadedCount, 0);
+      expect(uploaded, hasLength(2));
+      expect(await queue.loadIntents(), hasLength(1));
+      incomplete.writeAsBytesSync(_testMp4());
+      expect((await drain()).uploadedCount, 1);
+      expect(uploaded.toSet(), <String>{
+        'rollover.mp4',
+        'rollover-2.mp4',
+        'rollover-3.mp4',
+      });
+      expect(uploaded, hasLength(3));
+      expect(await queue.loadIntents(), isEmpty);
+      expect(await queue.load(), isEmpty);
+    },
+  );
 }
 
 RecordingUploadJob _job(

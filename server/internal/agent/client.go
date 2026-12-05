@@ -142,7 +142,9 @@ type registerResult struct {
 	RendezvousServers []string      `json:"rendezvous_servers"`
 	// DevicePolicy is the managed-device statement. Nil keeps the unmanaged
 	// local-authentication behavior.
-	DevicePolicy *DevicePolicy `json:"device_policy"`
+	DevicePolicy         *DevicePolicy `json:"device_policy"`
+	ControlPolicy        string        `json:"control_policy"`
+	ControlEventsVersion uint32        `json:"control_events_version"`
 	// Wake carries cross-subnet Wake-on-LAN jobs queued since the previous
 	// registration. Only agents started with the relay enabled act on them.
 	Wake []wake.Job `json:"wake"`
@@ -325,20 +327,28 @@ type hostEvent struct {
 }
 
 type hostEventsResult struct {
-	Events []hostEvent `json:"events"`
-	Cursor uint64      `json:"cursor"`
+	Events                   []hostEvent   `json:"events"`
+	Cursor                   uint64        `json:"cursor"`
+	DevicePolicy             *DevicePolicy `json:"device_policy"`
+	ControlPolicy            string        `json:"control_policy"`
+	ControlPolicyUnavailable bool          `json:"control_policy_unavailable"`
 }
 
 // hostEvents long-polls the server for policy and key-revocation statements.
 // The cursor and timestamp are signed with the device key, so a shared host
 // credential cannot read another machine's stream.
-func (c *apiClient) hostEvents(ctx context.Context, id string, after uint64, priv ed25519.PrivateKey) (hostEventsResult, error) {
+func (c *apiClient) hostEvents(ctx context.Context, id string, after uint64, priv ed25519.PrivateKey, controlSerial *uint64) (hostEventsResult, error) {
 	timestamp := time.Now().Unix()
 	query := url.Values{}
 	query.Set("after", strconv.FormatUint(after, 10))
 	query.Set("wait_ms", strconv.FormatInt(hostEventPollWait.Milliseconds(), 10))
 	query.Set("timestamp", strconv.FormatInt(timestamp, 10))
-	query.Set("signature", identity.Sign(priv, identity.HostEventsSubscribeMessage(id, after, timestamp)))
+	message := identity.HostEventsSubscribeMessage(id, after, timestamp)
+	if controlSerial != nil {
+		query.Set("control_serial", strconv.FormatUint(*controlSerial, 10))
+		message = identity.HostEventsControlSubscribeMessage(id, after, *controlSerial, timestamp)
+	}
+	query.Set("signature", identity.Sign(priv, message))
 	var out hostEventsResult
 	path := "/v1/hosts/" + url.PathEscape(id) + "/events?" + query.Encode()
 	if err := c.doWith(ctx, c.poll, http.MethodGet, path, nil, &out); err != nil {

@@ -69,11 +69,25 @@ const (
 	AuditGroupDeviceAdd    = "group_device_add"
 	AuditGroupDeviceRemove = "group_device_remove"
 
-	AuditRoleCreate = "role_create"
-	AuditRoleUpdate = "role_update"
-	AuditRoleDelete = "role_delete"
-	AuditRoleBind   = "role_bind"
-	AuditRoleUnbind = "role_unbind"
+	AuditRoleCreate        = "role_create"
+	AuditRoleUpdate        = "role_update"
+	AuditRoleDelete        = "role_delete"
+	AuditRoleBind          = "role_bind"
+	AuditRoleUnbind        = "role_unbind"
+	AuditControlRoleCreate = "control_role_create"
+	AuditControlRoleUpdate = "control_role_update"
+	AuditControlRoleDelete = "control_role_delete"
+	AuditControlRoleBind   = "control_role_bind"
+	AuditControlRoleUnbind = "control_role_unbind"
+	// AuditControlRolePolicyDeferred records a committed narrowing security
+	// action whose host role-policy refresh failed and is retried later.
+	AuditControlRolePolicyDeferred = "control_role_policy_deferred"
+	// AuditControlRolePolicyUnavailable records a host registration answered
+	// with its base policy but without the signed role snapshot (no issuer,
+	// retired key or unreadable row). It is rate limited per host.
+	AuditControlRolePolicyUnavailable = "control_role_policy_unavailable"
+	// A verified host cursor proved that persisted authorization regressed.
+	AuditControlRoleRecoveryRequired = "control_role_recovery_required"
 
 	AuditDevicePolicyUpdate  = "device_policy_update"
 	AuditDevicePolicyDelete  = "device_policy_delete"
@@ -152,6 +166,30 @@ func (s *Store) AppendAudit(event AuditEvent) error {
 // non-nil only when this call created a new alarm; callers can enqueue it for
 // delivery after the transaction commits.
 func (s *Store) AppendAuditWithAlarm(event AuditEvent) (*AlarmEvent, error) {
+	if strings.TrimSpace(event.Action) == "" {
+		return nil, fmt.Errorf("account store %s: append audit: action is empty", s.path)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("account store %s: begin audit write: %w", s.path, err)
+	}
+	defer tx.Rollback()
+	alarm, err := s.appendAuditTx(tx, event)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("account store %s: commit audit write: %w", s.path, err)
+	}
+	return alarm, nil
+}
+
+// appendAuditTx writes one audit row and its classified alarm inside the
+// caller's transaction, so a store mutation and its success record commit or
+// roll back together.
+func (s *Store) appendAuditTx(tx *sql.Tx, event AuditEvent) (*AlarmEvent, error) {
 	action := strings.TrimSpace(event.Action)
 	if action == "" {
 		return nil, fmt.Errorf("account store %s: append audit: action is empty", s.path)
@@ -164,18 +202,11 @@ func (s *Store) AppendAuditWithAlarm(event AuditEvent) (*AlarmEvent, error) {
 	if at.IsZero() {
 		at = s.now().UTC()
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	key := strings.TrimSpace(event.EventKey)
-	tx, err := s.db.Begin()
-	if err != nil {
-		return nil, fmt.Errorf("account store %s: begin audit write: %w", s.path, err)
-	}
-	defer tx.Rollback()
 	// The SELECT avoids advancing the sequence for routine retries; the
 	// unique index also handles simultaneous writers on different servers.
 	var id int64
-	err = tx.QueryRow(
+	err := tx.QueryRow(
 		`INSERT INTO audit_events (created_at, username, action, detail, client_ip, location, success, host_id, event_key)
 		 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
 		 WHERE ? = '' OR NOT EXISTS (SELECT 1 FROM audit_events WHERE event_key = ?)
@@ -205,9 +236,6 @@ func (s *Store) AppendAuditWithAlarm(event AuditEvent) (*AlarmEvent, error) {
 		auditRetention-1,
 	); err != nil {
 		return nil, fmt.Errorf("account store %s: trim audit: %w", s.path, err)
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("account store %s: commit audit write: %w", s.path, err)
 	}
 	return alarm, nil
 }

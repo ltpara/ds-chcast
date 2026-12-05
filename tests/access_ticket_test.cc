@@ -3,6 +3,7 @@
 // all deterministic.
 
 #include <array>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include "access_ticket_vector.h"
+#include "control_policy_vector.h"
 #include "chast/access_ticket.h"
 
 namespace {
@@ -453,7 +455,7 @@ void test_malformed() {
 void test_unsupported_and_fields() {
     {
         std::vector<uint8_t> envelope = golden_envelope();
-        envelope[0] = 2;
+        envelope[0] = 3;
         chast::AccessTicket ticket;
         check_error(chast::TicketError::Unsupported,
                     chast::decode_access_ticket(envelope, &ticket),
@@ -640,6 +642,59 @@ void test_base64url_and_pins() {
                 "a trimmed pin admits the golden ticket");
 }
 
+void test_control_role_wire() {
+    auto verifier=golden_verifier();
+    const auto signed_ticket=from_hex(control_policy_test::kTicketV2Hex);
+    chast::AccessTicket ticket;
+    check_error(chast::TicketError::None,verifier->inspect(signed_ticket,kHostID,kFingerprint,kIssuedAt,&ticket),
+                "the frozen Go v2 ticket verifies in C++");
+    check(ticket.control_role_revision[0]==0x80 && ticket.control_role_revision[31]==0x9f,
+          "the v2 ticket carries the signed role revision");
+    check(ticket_test::sign_ticket(ticket_test::sequential_seed(0),ticket_test::encode(ticket))==signed_ticket,
+          "C++ reproduces the frozen Go v2 envelope and signature");
+    const auto signed_policy=from_hex(control_policy_test::kPolicyHex);
+    chast::ControlPolicy policy;
+    check_error(chast::TicketError::None,verifier->inspect_control_policy(signed_policy,kHostID,&policy),
+                "the frozen Go CRP1 policy verifies in C++");
+    check(policy.serial==7 && policy.scopes.size()==2 && policy.scopes[0].permission_ceiling==6,
+          "the signed per-account policy fields are decoded");
+    check(ticket_test::sign_control_policy(ticket_test::sequential_seed(0),policy)==signed_policy,
+          "C++ reproduces the frozen Go CRP1 envelope and signature");
+    chast::ControlPolicy unused;
+    check_error(chast::TicketError::Host,verifier->inspect_control_policy(signed_policy,"other-host",&unused),
+                "a control policy cannot cross host boundaries");
+    auto corrupt=signed_policy;corrupt.back()^=1;
+    check_error(chast::TicketError::Signature,verifier->inspect_control_policy(corrupt,kHostID,&unused),
+                "a tampered control policy signature is rejected");
+    chast::AccessTicket wrong;
+    check(verifier->inspect(signed_policy,kHostID,kFingerprint,kIssuedAt,&wrong)!=chast::TicketError::None,
+          "a policy signature is not an access-ticket signature");
+    chast::ControlPolicyGuard guard;
+    uint32_t ceiling=0;std::string error;
+    check(!guard.allows(ticket,&ceiling,&error),"a v2 ticket is denied without its policy");
+    check(guard.apply(policy,&error),"the verified initial role policy is installed");
+    check(guard.allows(ticket,&ceiling,&error) && ceiling==6,"the role policy narrows the account's permissions");
+    auto legacy=ticket;legacy.control_role_revision.fill(0);
+    check(!guard.allows(legacy,&ceiling,&error),"a known role-bound account cannot use a v1 ticket");
+    auto bob=ticket;bob.subject="bob";bob.control_role_revision=policy.scopes[1].revision;
+    check(guard.allows(bob,&ceiling,&error),"another account uses its own role revision");
+    auto changed=policy;changed.serial=8;changed.scopes[0].revision[0]^=1;
+    check(guard.apply(changed,&error),"a newer subject policy is installed");
+    check(!guard.allows(ticket,&ceiling,&error),"the old subject revision is revoked");
+    check(guard.allows(bob,&ceiling,&error),"another account survives the global serial change");
+    check(!guard.apply(policy,&error),"an old signed snapshot cannot rewind the role policy");
+    auto conflict=changed;conflict.scopes[0].permission_ceiling=4;
+    check(!guard.apply(conflict,&error),"different policies cannot share a serial");
+    auto omitted=changed;omitted.serial=9;omitted.scopes.erase(omitted.scopes.begin());
+    check(!guard.apply(omitted,&error),"a complete snapshot cannot omit a known subject tombstone");
+    auto refreshed=changed;refreshed.issued_at+=100;
+    check(guard.apply(refreshed,&error),"re-signing unchanged policy data does not revoke accounts");
+    auto zero=ticket_test::encode(ticket);
+    std::fill(zero.begin()+175,zero.begin()+207,0);
+    check_error(chast::TicketError::Field,chast::decode_access_ticket(zero,&wrong),
+                "a v2 envelope cannot disguise an empty role revision");
+}
+
 }  // namespace
 
 int main() {
@@ -658,6 +713,7 @@ int main() {
     test_replay_guard();
     test_client_key_helpers();
     test_base64url_and_pins();
+    test_control_role_wire();
     if (failures != 0) {
         std::printf("%d access-ticket checks failed\n", failures);
         return 1;

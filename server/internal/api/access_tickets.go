@@ -3,7 +3,9 @@ package api
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -11,38 +13,77 @@ import (
 
 	"github.com/ltpara/ds-chcast/server/internal/account"
 	"github.com/ltpara/ds-chcast/server/internal/acl"
+	"github.com/ltpara/ds-chcast/server/internal/controlrole"
 	"github.com/ltpara/ds-chcast/server/internal/registry"
 )
 
 const accessTicketLifetime = 60 * time.Second
 
 var (
-	errTicketNotConfigured = errors.New("access tickets are not configured")
-	errTicketReplayFull    = errors.New("access ticket replay cache is full")
+	errTicketNotConfigured    = errors.New("access tickets are not configured")
+	errTicketReplayFull       = errors.New("access ticket replay cache is full")
+	errTicketAdmissionDenied  = errors.New("access ticket admission denied")
+	errTicketRoleNeedsManaged = errors.New("control roles require a centrally managed device")
 )
 
 // accessTicketGrant is one signed ticket plus everything a caller needs to
 // report it on the wire.
 type accessTicketGrant struct {
-	signed        []byte
-	issuedAt      time.Time
-	expiresAt     time.Time
-	policyVersion uint32
-	permissions   uint32
-	subject       string
+	signed              []byte
+	issuedAt            time.Time
+	expiresAt           time.Time
+	policyVersion       uint32
+	permissions         uint32
+	subject             string
+	controlRoleRevision [32]byte
 }
 
 // mintAccessTicket signs the credential shared by the exchange endpoint and
 // lookup. The caller has already resolved the account subject, device record
-// and admission; this function only enforces the replay cache and the wire
-// format. A nil issuer is a configuration error, not an admission decision.
+// and admission. Normal account issuance rechecks admission and roles in one
+// database snapshot before signing; emergency override keeps its separate gate.
 func (s *server) mintAccessTicket(peerID, subject, fingerprint string, clientKey []byte,
 	requested uint32, admission account.DeviceAdmission, now time.Time) (accessTicketGrant, error) {
 	if s.accessIssuer == nil {
 		return accessTicketGrant{}, errTicketNotConfigured
 	}
+	var roleRevision [32]byte
+	roleCeiling := ^uint32(0)
+	// Emergency access is break-glass and deliberately skips Control Roles
+	// (see docs/control-role-design-2026-12-05.md); its audit marks the bypass.
+	if s.cfg.Accounts != nil && !strings.HasPrefix(subject, "emergency:") {
+		// This full-known request derives a role ceiling only. It is never
+		// substituted for the viewer's actual request or local approval.
+		snapshot, err := s.cfg.Accounts.ResolveControlRoles(subject, peerID, controlrole.KnownMask,
+			controlrole.Limits{Host: controlrole.KnownMask, Consent: controlrole.KnownMask})
+		if err != nil {
+			return accessTicketGrant{}, err
+		}
+		admission = snapshot.Admission
+		if !admission.Allowed {
+			if record, ok := s.cfg.Registry.Identity(peerID); ok && record.Owner != "" && record.Owner == snapshot.Username {
+				admission.Allowed = true
+				admission.Reason = "device owner"
+			}
+		}
+		if !admission.Allowed {
+			return accessTicketGrant{}, fmt.Errorf("%w: %s", errTicketAdmissionDenied, admission.Reason)
+		}
+		if snapshot.Revision != "" {
+			if !admission.Managed {
+				return accessTicketGrant{}, errTicketRoleNeedsManaged
+			}
+			raw, err := hex.DecodeString(snapshot.Revision)
+			if err != nil || len(raw) != len(roleRevision) {
+				return accessTicketGrant{}, errors.New("invalid control role snapshot digest")
+			}
+			copy(roleRevision[:], raw)
+			roleCeiling = snapshot.RolePermissionCeiling
+		}
+	}
 	permissions := requested
-	if admission.PermissionCeiling != 0 {
+	permissions &= roleCeiling
+	if admission.PermissionCeilingSet || admission.PermissionCeiling != 0 {
 		permissions &= admission.PermissionCeiling
 	}
 	expires := now.Add(accessTicketLifetime)
@@ -57,6 +98,7 @@ func (s *server) mintAccessTicket(peerID, subject, fingerprint string, clientKey
 		Subject:                  subject,
 		Permissions:              permissions,
 		PolicyVersion:            admission.PolicyVersion,
+		ControlRoleRevision:      roleRevision,
 		IssuedAt:                 now.Unix(),
 		NotBefore:                now.Unix(),
 		ExpiresAt:                expires.Unix(),
@@ -73,12 +115,13 @@ func (s *server) mintAccessTicket(peerID, subject, fingerprint string, clientKey
 		return accessTicketGrant{}, err
 	}
 	return accessTicketGrant{
-		signed:        signed,
-		issuedAt:      now,
-		expiresAt:     expires,
-		policyVersion: admission.PolicyVersion,
-		permissions:   permissions,
-		subject:       subject,
+		signed:              signed,
+		issuedAt:            now,
+		expiresAt:           expires,
+		policyVersion:       admission.PolicyVersion,
+		permissions:         permissions,
+		subject:             subject,
+		controlRoleRevision: roleRevision,
 	}, nil
 }
 
@@ -114,12 +157,14 @@ type accessTicketRequest struct {
 }
 
 type accessTicketResponse struct {
-	Ticket        string `json:"ticket"`
-	ExpiresAtMS   int64  `json:"expires_at_ms"`
-	IssuedAtMS    int64  `json:"issued_at_ms"`
-	PolicyVersion uint32 `json:"policy_version"`
-	Issuer        string `json:"issuer"`
-	KeyID         string `json:"kid"`
+	Ticket              string `json:"ticket"`
+	ExpiresAtMS         int64  `json:"expires_at_ms"`
+	IssuedAtMS          int64  `json:"issued_at_ms"`
+	PolicyVersion       uint32 `json:"policy_version"`
+	Issuer              string `json:"issuer"`
+	KeyID               string `json:"kid"`
+	Permissions         uint32 `json:"permissions"`
+	ControlRoleRevision string `json:"control_role_revision,omitempty"`
 }
 
 // issueAccessTicket mints the short-lived credential a managed viewer presents
@@ -181,6 +226,15 @@ func (s *server) issueAccessTicket(w http.ResponseWriter, r *http.Request) {
 	grant, err := s.mintAccessTicket(peerID, user.ID, record.Fingerprint, clientKey,
 		permissions, admission, now)
 	switch {
+	case errors.Is(err, errTicketAdmissionDenied), errors.Is(err, account.ErrAccountBanned), errors.Is(err, account.ErrUnknownUser):
+		writeError(w, http.StatusForbidden, "account is not admitted to this device")
+		return
+	case errors.Is(err, errTicketRoleNeedsManaged):
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	case errors.Is(err, account.ErrControlRoleRecoveryRequired):
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
 	case errors.Is(err, errTicketNotConfigured):
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
@@ -196,12 +250,14 @@ func (s *server) issueAccessTicket(w http.ResponseWriter, r *http.Request) {
 		"issued ticket for "+peerID+" policy "+strconv.FormatUint(uint64(grant.policyVersion), 10)+
 			" permissions "+strconv.FormatUint(uint64(grant.permissions), 10), true)
 	writeJSON(w, http.StatusCreated, accessTicketResponse{
-		Ticket:        base64.RawURLEncoding.EncodeToString(grant.signed),
-		ExpiresAtMS:   grant.expiresAt.UnixMilli(),
-		IssuedAtMS:    grant.issuedAt.UnixMilli(),
-		PolicyVersion: grant.policyVersion,
-		Issuer:        s.accessIssuer.Name(),
-		KeyID:         s.accessIssuer.KeyID(),
+		Ticket:              base64.RawURLEncoding.EncodeToString(grant.signed),
+		ExpiresAtMS:         grant.expiresAt.UnixMilli(),
+		IssuedAtMS:          grant.issuedAt.UnixMilli(),
+		PolicyVersion:       grant.policyVersion,
+		Issuer:              s.accessIssuer.Name(),
+		KeyID:               s.accessIssuer.KeyID(),
+		Permissions:         grant.permissions,
+		ControlRoleRevision: controlRoleRevisionText(grant.controlRoleRevision),
 	})
 }
 
@@ -216,29 +272,38 @@ func randomTicketID() (string, error) {
 // lookupAccessTicket is the short-lived credential a viewer presents on the
 // connection it is about to open.
 type lookupAccessTicket struct {
-	Ticket        string `json:"ticket"`
-	IssuedAtMS    int64  `json:"issued_at_ms"`
-	ExpiresAtMS   int64  `json:"expires_at_ms"`
-	ExpiresInMS   int64  `json:"expires_in_ms"`
-	PolicyVersion uint32 `json:"policy_version"`
-	Permissions   uint32 `json:"permissions"`
-	Issuer        string `json:"issuer"`
-	KeyID         string `json:"kid"`
-	Subject       string `json:"subject"`
+	Ticket              string `json:"ticket"`
+	IssuedAtMS          int64  `json:"issued_at_ms"`
+	ExpiresAtMS         int64  `json:"expires_at_ms"`
+	ExpiresInMS         int64  `json:"expires_in_ms"`
+	PolicyVersion       uint32 `json:"policy_version"`
+	Permissions         uint32 `json:"permissions"`
+	Issuer              string `json:"issuer"`
+	KeyID               string `json:"kid"`
+	Subject             string `json:"subject"`
+	ControlRoleRevision string `json:"control_role_revision,omitempty"`
 }
 
 func (s *server) accessTicketView(grant accessTicketGrant) *lookupAccessTicket {
 	return &lookupAccessTicket{
-		Ticket:        base64.RawURLEncoding.EncodeToString(grant.signed),
-		IssuedAtMS:    grant.issuedAt.UnixMilli(),
-		ExpiresAtMS:   grant.expiresAt.UnixMilli(),
-		ExpiresInMS:   grant.expiresAt.Sub(grant.issuedAt).Milliseconds(),
-		PolicyVersion: grant.policyVersion,
-		Permissions:   grant.permissions,
-		Issuer:        s.accessIssuer.Name(),
-		KeyID:         s.accessIssuer.KeyID(),
-		Subject:       grant.subject,
+		Ticket:              base64.RawURLEncoding.EncodeToString(grant.signed),
+		IssuedAtMS:          grant.issuedAt.UnixMilli(),
+		ExpiresAtMS:         grant.expiresAt.UnixMilli(),
+		ExpiresInMS:         grant.expiresAt.Sub(grant.issuedAt).Milliseconds(),
+		PolicyVersion:       grant.policyVersion,
+		Permissions:         grant.permissions,
+		Issuer:              s.accessIssuer.Name(),
+		KeyID:               s.accessIssuer.KeyID(),
+		Subject:             grant.subject,
+		ControlRoleRevision: controlRoleRevisionText(grant.controlRoleRevision),
 	}
+}
+
+func controlRoleRevisionText(revision [32]byte) string {
+	if revision == [32]byte{} {
+		return ""
+	}
+	return hex.EncodeToString(revision[:])
 }
 
 // attachLookupTicket fills resp.AccessTicket when the lookup carries the
@@ -301,6 +366,15 @@ func (s *server) attachLookupTicket(w http.ResponseWriter, r *http.Request,
 	grant, err := s.mintAccessTicket(peerID, subject.UserID, fingerprint, clientKey,
 		requested, admission, time.Now().UTC())
 	switch {
+	case errors.Is(err, errTicketAdmissionDenied), errors.Is(err, account.ErrAccountBanned), errors.Is(err, account.ErrUnknownUser):
+		writeError(w, http.StatusForbidden, "account is not admitted to this device")
+		return false
+	case errors.Is(err, errTicketRoleNeedsManaged):
+		writeError(w, http.StatusConflict, err.Error())
+		return false
+	case errors.Is(err, account.ErrControlRoleRecoveryRequired):
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return false
 	case errors.Is(err, errTicketNotConfigured):
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return false

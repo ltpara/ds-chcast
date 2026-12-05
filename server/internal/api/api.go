@@ -250,6 +250,8 @@ type server struct {
 	accessIssuer *acl.Issuer
 	ticketReplay *acl.ReplayGuard
 	eventHub     *hostEventHub
+	// controlPolicies caches signed CRP1 snapshots by host and serial.
+	controlPolicies controlPolicyCache
 
 	wake *wake.Broker
 }
@@ -291,6 +293,11 @@ func New(cfg Config) http.Handler {
 	if cfg.AccessIssuer != nil {
 		s.accessIssuer = cfg.AccessIssuer
 		s.ticketReplay = acl.NewReplayGuard(4096)
+	}
+	if cfg.Accounts != nil {
+		// Committed role-policy changes wake only the affected hosts' v2 long
+		// polls. Other servers sharing the database are covered by the probe.
+		cfg.Accounts.OnControlRolePolicyChange(s.eventHub.wakeControl)
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/hosts", s.register)
@@ -409,6 +416,11 @@ func New(cfg Config) http.Handler {
 	mux.HandleFunc("POST /v1/api-tokens", s.createAPIToken)
 	mux.HandleFunc("DELETE /v1/api-tokens/{id}", s.revokeAPIToken)
 	mux.HandleFunc("GET /v1/admin-roles", s.listAdminRoles)
+	mux.HandleFunc("GET /v1/control-roles", s.listControlRoles)
+	mux.HandleFunc("POST /v1/control-roles", s.createControlRole)
+	mux.HandleFunc("GET /v1/control-roles/{id}", s.getControlRole)
+	mux.HandleFunc("PUT /v1/control-roles/{id}", s.updateControlRole)
+	mux.HandleFunc("DELETE /v1/control-roles/{id}", s.deleteControlRole)
 	mux.HandleFunc("POST /v1/admin-roles", s.createAdminRole)
 	mux.HandleFunc("GET /v1/admin-roles/{id}", s.getAdminRole)
 	mux.HandleFunc("PUT /v1/admin-roles/{id}", s.updateAdminRole)
@@ -546,6 +558,10 @@ type registerResponse struct {
 	// The account allow list is applied at ticket issuance and deliberately not
 	// sent: a host only enforces "managed" and the signed ticket.
 	DevicePolicy *hostDevicePolicy `json:"device_policy,omitempty"`
+	// ControlPolicy is a complete independently signed CRP1 snapshot, including
+	// known unbound/deleted subjects. It is not a host application receipt.
+	ControlPolicy        string `json:"control_policy,omitempty"`
+	ControlEventsVersion uint32 `json:"control_events_version,omitempty"`
 }
 
 // hostDevicePolicy is the server's policy statement for one managed host.
@@ -782,14 +798,21 @@ func (s *server) register(w http.ResponseWriter, r *http.Request) {
 	// Resolve the current policy before leasing a relay slot: a standalone
 	// node learns the managed flag from the lease, so a stale registry value
 	// would let the legacy carrier token survive one renewal.
-	policy, err := s.hostDevicePolicy(req.ID)
+	policies, err := s.hostPolicies(req.ID)
 	if err != nil {
 		// Returning no policy would make a managed host treat itself as
-		// unmanaged, so an unreadable policy refuses the renewal instead.
+		// unmanaged, so an unreadable base policy refuses the renewal instead.
 		s.cfg.Logger.Error("read device policy for registration", "id", req.ID, "error", err)
 		writeError(w, http.StatusServiceUnavailable, "device policy is unavailable")
 		return
 	}
+	if policies.controlErr != nil {
+		// The registration still carries the exact base policy. A missing role
+		// snapshot cannot widen access: the agent keeps its last verified one
+		// and a host without one refuses role-scoped tickets.
+		s.reportControlPolicyUnavailable(r, req.ID, policies.controlErr)
+	}
+	policy, controlPolicy := policies.device, policies.control
 	if policy == nil {
 		s.cfg.Registry.SetPolicy(req.ID, false, 0)
 		host.Managed, host.PolicyVersion = false, 0
@@ -825,21 +848,23 @@ func (s *server) register(w http.ResponseWriter, r *http.Request) {
 		relayEndpoint, relays, carrier = s.localRelayForHost(lease, relayEndpoint, relays, carrier)
 	}
 	resp := registerResponse{
-		ID:              req.ID,
-		Relay:           relayEndpoint,
-		Relays:          relays,
-		Punch:           s.cfg.PunchAddr,
-		PunchV6:         s.punchV6(r),
-		TCPPunch:        s.cfg.TCPPunchAddr,
-		ExpiresInSec:    int64(s.cfg.TTL / time.Second),
-		PublicKey:       host.PublicKey,
-		ServerPublicKey: s.cfg.Identity.PublicKeyText(),
-		Carrier:         carrier,
-		CarrierV6:       carrierV6,
-		CarrierToken:    host.CarrierToken,
-		DevicePolicy:    policy,
-		MigratedFrom:    req.OldID,
-		Software:        s.software(),
+		ID:                   req.ID,
+		Relay:                relayEndpoint,
+		Relays:               relays,
+		Punch:                s.cfg.PunchAddr,
+		PunchV6:              s.punchV6(r),
+		TCPPunch:             s.cfg.TCPPunchAddr,
+		ExpiresInSec:         int64(s.cfg.TTL / time.Second),
+		PublicKey:            host.PublicKey,
+		ServerPublicKey:      s.cfg.Identity.PublicKeyText(),
+		Carrier:              carrier,
+		CarrierV6:            carrierV6,
+		CarrierToken:         host.CarrierToken,
+		DevicePolicy:         policy,
+		ControlPolicy:        controlPolicy,
+		ControlEventsVersion: 2,
+		MigratedFrom:         req.OldID,
+		Software:             s.software(),
 	}
 	resp.ConfigSerial, resp.RendezvousServers = s.rendezvousConfig()
 	// Match jobs against the persisted report so a relay agent that omits the

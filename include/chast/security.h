@@ -58,6 +58,8 @@ public:
     bool finish(std::array<uint8_t, 32>& digest);
     void reset();
     bool ready() const;
+    // Releases both BCrypt handles. A failed close retains the handle for retry.
+    bool close();
 
 private:
     struct Impl;

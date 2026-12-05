@@ -4,6 +4,7 @@ import (
 	"net"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // TestApplyHostEvent covers the statements a host receives over its event
@@ -73,4 +74,39 @@ func TestApplyHostEvent(t *testing.T) {
 
 func boolPointer(value bool) *bool {
 	return &value
+}
+
+func TestHostEventRetryBackoffGrowsCapsAndResets(t *testing.T) {
+	for name, jitter := range map[string]func(time.Duration) time.Duration{
+		"upper": func(span time.Duration) time.Duration { return span },
+		"lower": func(time.Duration) time.Duration { return 0 },
+	} {
+		retry := newRetryBackoff(time.Second, 30*time.Second)
+		retry.jitter = jitter
+		var got []time.Duration
+		for range 7 {
+			got = append(got, retry.Next())
+		}
+		want := []time.Duration{1, 2, 4, 8, 16, 30, 30}
+		for index, seconds := range want {
+			full := seconds * time.Second
+			expected := full
+			if name == "lower" {
+				expected = full - full/2
+			}
+			if got[index] != expected {
+				t.Fatalf("%s delay %d = %v, want %v (all %v)", name, index, got[index], expected, got)
+			}
+		}
+		retry.Reset()
+		if first := retry.Next(); first != got[0] {
+			t.Fatalf("%s: reset did not restart at the minimum: %v", name, first)
+		}
+	}
+	retry := newRetryBackoff(time.Second, 30*time.Second)
+	for range 50 {
+		if delay := retry.Next(); delay < 500*time.Millisecond || delay > 30*time.Second {
+			t.Fatalf("jittered delay %v is outside [min/2, max]", delay)
+		}
+	}
 }

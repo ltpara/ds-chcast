@@ -201,6 +201,7 @@ struct ManagerProcessExitWatch final {
   HANDLE process = nullptr;
   DWORD process_id = 0;
   PortableHelperManagerProcessNotice notice;
+  std::shared_ptr<PortableHelperManagerLifecycle> lifecycle;
 };
 
 unsigned __stdcall watch_manager_process_exit(void* raw_context) noexcept {
@@ -212,6 +213,11 @@ unsigned __stdcall watch_manager_process_exit(void* raw_context) noexcept {
       GetExitCodeProcess(context->process, &exit_code) != FALSE;
   CloseHandle(context->process);
   context->process = nullptr;
+  if (context->lifecycle) {
+    std::lock_guard lock(context->lifecycle->mutex);
+    context->lifecycle->process_exited = waited == WAIT_OBJECT_0;
+    if (waited != WAIT_OBJECT_0) context->lifecycle->error = "manager exit monitor failed";
+  }
 
   if (context->notice) {
     try {
@@ -239,7 +245,8 @@ unsigned __stdcall watch_manager_process_exit(void* raw_context) noexcept {
 
 bool monitor_portable_helper_manager_process_until_exit(
     HANDLE process, DWORD process_id,
-    const PortableHelperManagerProcessNotice& notice, std::string* error) {
+    const PortableHelperManagerProcessNotice& notice, std::string* error,
+    std::shared_ptr<PortableHelperManagerLifecycle> lifecycle) {
   if (error != nullptr) error->clear();
   if (process == nullptr || process == INVALID_HANDLE_VALUE || process_id == 0 ||
       GetProcessId(process) != process_id)
@@ -248,7 +255,7 @@ bool monitor_portable_helper_manager_process_until_exit(
   ManagerProcessExitWatch* context = nullptr;
   try {
     context = new (std::nothrow) ManagerProcessExitWatch{
-        process, process_id, notice};
+        process, process_id, notice, std::move(lifecycle)};
   } catch (...) {
     return fail(error, "cannot copy manager process exit observer");
   }
@@ -267,7 +274,8 @@ bool monitor_portable_helper_manager_process_until_exit(
 bool supervise_aborted_portable_helper_manager(
     HANDLE* process, bool grant_was_sent, uint32_t timeout_ms,
     const PortableHelperManagerProcessNotice& notice,
-    std::string* diagnostic, std::string* error) {
+    std::string* diagnostic, std::string* error,
+    std::shared_ptr<PortableHelperManagerLifecycle> lifecycle) {
   if (error != nullptr) error->clear();
   if (diagnostic != nullptr) diagnostic->clear();
   if (process == nullptr)
@@ -288,6 +296,7 @@ bool supervise_aborted_portable_helper_manager(
   if (waited == WAIT_OBJECT_0) {
     CloseHandle(*process);
     *process = nullptr;
+    if (lifecycle) { std::lock_guard lock(lifecycle->mutex); lifecycle->process_exited = true; }
     return true;
   }
 
@@ -308,7 +317,7 @@ bool supervise_aborted_portable_helper_manager(
 
   std::string monitor_error;
   if (monitor_portable_helper_manager_process_until_exit(
-          *process, process_id, notice, &monitor_error)) {
+          *process, process_id, notice, &monitor_error, lifecycle)) {
     *process = nullptr;
     return true;
   }
@@ -796,7 +805,8 @@ bool PortableHelperElevatedManagerSession::Start(
     PortableHelperLocalApprovalReceipt&& approval, uint32_t timeout_ms,
     Revalidate revalidate,
     std::unique_ptr<PortableHelperElevatedManagerSession>* session,
-    std::string* error, Launcher launcher, ProcessNotice process_notice) {
+    std::string* error, Launcher launcher, ProcessNotice process_notice,
+    std::shared_ptr<PortableHelperManagerLifecycle> lifecycle) {
   if (error != nullptr) error->clear();
   if (session == nullptr)
     return fail(error, "missing elevated-manager session output");
@@ -805,6 +815,7 @@ bool PortableHelperElevatedManagerSession::Start(
     return fail(error, "elevated-manager timeout or connection revalidation is missing");
   auto created = std::unique_ptr<PortableHelperElevatedManagerSession>(
       new PortableHelperElevatedManagerSession());
+  if (lifecycle) created->lifecycle_ = std::move(lifecycle);
   if (!created->start(std::move(approval), timeout_ms, std::move(revalidate),
                       launcher, process_notice, error))
     return false;
@@ -848,10 +859,14 @@ bool PortableHelperElevatedManagerSession::start(
       std::to_wstring(parent_identity.process_id) + L" " +
       std::to_wstring(parent_identity.creation_time);
   DWORD launch_error = ERROR_SUCCESS;
+  { std::lock_guard lock(lifecycle_->mutex); lifecycle_->launch_attempted = true; }
   try {
     manager_process_ = launcher ? launcher(parameters, launch_error)
                                 : launch_elevated_manager(parameters,
                                                           launch_error);
+    { std::lock_guard lock(lifecycle_->mutex);
+      lifecycle_->launch_returned = true;
+      lifecycle_->manager_launched = manager_process_ != nullptr && manager_process_ != INVALID_HANDLE_VALUE; }
   } catch (const std::exception& failure) {
     if (error != nullptr) *error = failure.what();
     pipe_->Close();
@@ -890,7 +905,7 @@ bool PortableHelperElevatedManagerSession::start(
         if (!detail::supervise_aborted_portable_helper_manager(
                 &manager_process_, grant_was_sent, timeout_ms,
                 process_notice, &manager_supervision_notice,
-                &manager_supervision_error) && process_notice) {
+                &manager_supervision_error, lifecycle_) && process_notice) {
           try {
             process_notice("manager process exit supervision failed: " +
                            manager_supervision_error);
@@ -959,10 +974,14 @@ bool PortableHelperElevatedManagerSession::start(
   if (!random_manager_request_id(&start_request_id, error))
     return abort_start(error != nullptr ? *error
         : "cannot create an elevated-manager start request ID", false);
+  // A failed write may already have delivered bytes. After this boundary
+  // the manager must finish its own scoped cleanup rather than be killed as
+  // though no grant could have reached it.
+  { std::lock_guard lock(lifecycle_->mutex); lifecycle_->grant_delivery_attempted = true; }
   if (!send_portable_helper_manager_start(*pipe_, grant_, start_request_id,
                                          timeout_ms, error))
     return abort_start(error != nullptr && !error->empty()
-        ? *error : "cannot send the approved grant to the manager", false);
+        ? *error : "cannot send the approved grant to the manager", true);
 
   PortableHelperSecret proof{};
   const bool ready = receive_portable_helper_manager_ready(
@@ -980,6 +999,19 @@ bool PortableHelperElevatedManagerSession::start(
     return abort_start("cannot create the parent manager RPC proxy", true);
   }
   ready_ = true;
+  // Keep an independent exit observer even if Stop loses its correlated ACK.
+  // The session still owns its original handle for Stop and scoped recovery.
+  HANDLE observed_process = nullptr;
+  if (!DuplicateHandle(GetCurrentProcess(), manager_process_, GetCurrentProcess(),
+                       &observed_process,
+                       SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                       FALSE, 0))
+    return fail(error, "cannot retain the ready manager process exit observer");
+  if (!detail::monitor_portable_helper_manager_process_until_exit(
+          observed_process, manager_pid, {}, error, lifecycle_)) {
+    CloseHandle(observed_process);
+    return false;
+  }
   if (!connection_is_live(&revalidation_error)) {
     const std::string reason = revalidation_error.empty()
         ? "the approved viewer disconnected before WorkerReady completed"
@@ -1015,7 +1047,7 @@ PortableHelperElevatedManagerSession::~PortableHelperElevatedManagerSession() {
     try {
       supervised = detail::supervise_aborted_portable_helper_manager(
           &manager_process_, true, 5000, process_notice_, &diagnostic,
-          &supervision_error);
+          &supervision_error, lifecycle_);
     } catch (...) {
       supervision_error = "manager process exit supervision raised an exception";
     }
@@ -1085,6 +1117,7 @@ bool PortableHelperElevatedManagerSession::Stop(uint64_t request_id,
       return false;
     }
     stop_acknowledged_ = true;
+    { std::lock_guard lock(lifecycle_->mutex); lifecycle_->stop_acknowledged = true; }
     ready_ = false;
     rpc_.reset();
   }
@@ -1094,13 +1127,18 @@ bool PortableHelperElevatedManagerSession::Stop(uint64_t request_id,
       return fail(error, "manager acknowledged cleanup but did not exit before the deadline");
     DWORD exit_code = ERROR_GEN_FAILURE;
     if (!GetExitCodeProcess(manager_process_, &exit_code) ||
-        exit_code != ERROR_SUCCESS)
+        exit_code != ERROR_SUCCESS) {
+      { std::lock_guard lock(lifecycle_->mutex);
+        lifecycle_->process_exited = true;
+        lifecycle_->error = "manager exited unsuccessfully after its cleanup acknowledgement"; }
       return fail(error, "manager exited unsuccessfully after its cleanup acknowledgement");
+    }
     CloseHandle(manager_process_);
     manager_process_ = nullptr;
   }
   pipe_.reset();
   stopped_ = true;
+  { std::lock_guard lock(lifecycle_->mutex); lifecycle_->process_exited = true; lifecycle_->error.clear(); }
   return true;
 }
 

@@ -57,7 +57,16 @@ constexpr std::chrono::milliseconds kFrameWaitSlice{5};
 // synchronously, so a single raw wait for a whole low-FPS interval would hold
 // input and audio behind it.
 constexpr std::chrono::milliseconds kCaptureSlice{8};
+using SubscriptionCleanup = detail::MediaSubscriptionCleanup;
+using SourceCleanup = detail::MediaSourceCleanup;
 struct Subscription {
+    std::shared_ptr<SubscriptionCleanup> cleanup = std::make_shared<SubscriptionCleanup>();
+    ~Subscription() {
+        current.reset();
+        queue.clear();
+        cursor_sink = {};
+        cleanup->released = true;
+    }
     // Only the owning connection reads/replaces current. The service changes
     // queues on its thread, not metadata a connection might be inspecting.
     std::shared_ptr<const Picture> current;
@@ -90,6 +99,7 @@ struct Subscription {
 } // namespace
 
 struct DesktopStreamPool::Source {
+    std::shared_ptr<SourceCleanup> cleanup = std::make_shared<SourceCleanup>();
     // The queue mutex protects only command dispatch. No capture, driver or
     // encoder call runs with it held. Commands are synchronous to their caller
     // but run between capture ticks on the one GPU-owning service thread.
@@ -215,6 +225,7 @@ struct DesktopStreamPool::Source {
         wake.notify_one();
         worker.join();
         if (qos) qos->remove_display(reinterpret_cast<uintptr_t>(this));
+        { std::lock_guard lock(cleanup->mutex); cleanup->joined = true; }
     }
     bool copy_screenshot(std::vector<uint8_t>& bgra, uint32_t& width,
                          uint32_t& height, std::string* failure) {
@@ -396,8 +407,14 @@ struct DesktopStreamPool::Source {
         prepared = {};
         encoder.reset();
         capture.reset();
-        if (recorder) recorder->finish(static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count()));
+        if (recorder) {
+            recorder->finish(static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count()));
+            const auto result = recorder->cleanup_status();
+            { std::lock_guard lock(cleanup->mutex);
+              cleanup->recording_finalized = result.complete(); cleanup->error = result.error; }
+            recorder.reset();
+        }
         timeEndPeriod(1);
         if (SUCCEEDED(initialized)) CoUninitialize();
     }
@@ -1203,6 +1220,7 @@ public:
         source->subscribers.push_back(sub);
         { std::lock_guard lock(source->pointer_mutex); source->pointer_subscribers.push_back(sub); }
         source->request_shared_keyframe(now_ms());
+        ++source->cleanup->subscribers;
     }
     ~Capture() override;
     CaptureResult read_once() {
@@ -1570,6 +1588,23 @@ struct DesktopStreamPool::CodecGroup {
 
 DesktopStreamPool::Capture::~Capture() {
     if (peer) peer->group_->detach(peer->id_, reinterpret_cast<uintptr_t>(sub.get()));
+    // Remove the retired subscription from both dispatch lists. In-flight
+    // pointer and screenshot work may still own it; its result state does
+    // not report released until those owners return and drop their buffers.
+    { std::lock_guard lock(source->pointer_mutex);
+      std::erase_if(source->pointer_subscribers, [&](const auto& weak) { return weak.lock() == sub; }); }
+    source->call([&] {
+        std::erase_if(source->subscribers, [&](const auto& weak) { return weak.lock() == sub; });
+        sub->queue.clear(); sub->queued_bytes = 0;
+    });
+    sub->cleanup->detached = true;
+    --source->cleanup->subscribers;
+}
+
+MediaCleanupObservation DesktopStreamPool::observe_cleanup(const IDxgiCapturer& capture) {
+    const auto* shared = dynamic_cast<const Capture*>(&capture);
+    if (!shared) return {};
+    return detail::observe_media_cleanup(shared->sub->cleanup, shared->source->cleanup, "video");
 }
 
 DesktopStreamPool::CodecPeer::CodecPeer(std::shared_ptr<CodecGroup> group, uint64_t id,
@@ -1629,8 +1664,11 @@ std::unique_ptr<IDxgiCapturer> DesktopStreamPool::subscribe(const std::wstring& 
             if (!source->follow(error)) return false;
             source->capture = capture(error);
             source->factory = std::move(encoder);
-            if (source->capture && recording.enabled)
+            if (source->capture && recording.enabled) {
+                { std::lock_guard lock(source->cleanup->mutex);
+                  source->cleanup->recording_required = true; source->cleanup->recording_finalized = false; }
                 source->recorder = std::make_unique<StreamRecorder>(std::move(recording), key);
+            }
             return source->capture != nullptr;
         });
         if (!ready) { sources_.erase(key); return nullptr; }
@@ -1776,10 +1814,12 @@ DesktopStreamPool::QueueStats DesktopStreamPool::queue_stats(const IDxgiCapturer
 }
 
 std::future<DesktopStreamPool::Screenshot> DesktopStreamPool::screenshot_async(IDxgiCapturer& capturer) {
-    auto source = dynamic_cast<Capture&>(capturer).source;
+    auto& capture = dynamic_cast<Capture&>(capturer);
+    auto source = capture.source;
+    auto subscription = capture.sub;
     // Keep the source alive on this helper thread, never in a command whose
     // destruction on the source thread could attempt to join itself.
-    return std::async(std::launch::async, [source] {
+    return std::async(std::launch::async, [source, subscription] {
         Screenshot result;
         source->call([&] {
             source->copy_screenshot(result.bgra, result.width, result.height, &result.error);

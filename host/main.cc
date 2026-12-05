@@ -707,6 +707,19 @@ class PortableHelperLocalApprovalTask final : public IElevationTask {
         }
         if (gate_) gate_->CancelConnection(helper_connection_id_);
         if (manager) manager->cancel();
+        { std::lock_guard lock(mutex_); cancellation_completed_ = true; }
+    }
+
+    ElevationCleanupStatus cleanup_status() const override {
+        std::shared_ptr<chast::host::PortableHelperElevatedManagerTask> manager;
+        bool cancelled;
+        { std::lock_guard lock(mutex_); manager = manager_; cancelled = cancellation_completed_; }
+        if (manager) return manager->cleanup_status();
+        ElevationCleanupStatus result;
+        result.supported = true;
+        result.cancellation_requested = result.startup_finished = result.calls_drained =
+            result.no_external_effects = cancelled;
+        return result;
     }
 
     bool capture_ready() const override {
@@ -878,6 +891,7 @@ class PortableHelperLocalApprovalTask final : public IElevationTask {
     chast::host::PortableHelperPendingApproval pending_;
     std::shared_ptr<chast::host::PortableHelperElevatedManagerTask> manager_;
     Phase phase_ = Phase::AwaitingApproval;
+    bool cancellation_completed_ = false;
     std::string reason_;
 };
 
@@ -2474,6 +2488,16 @@ void apply_tunnel_event(const TunnelEvent& event) {
             g_app->server->revoke_managed_sessions(
                 event.reason.empty() ? std::string("issuer key revoked") : event.reason, 0,
                 event.kid);
+        }
+    }
+    if (g_app->server && event.has_policy && !event.policy.control_policy.empty() && event.event != "viewer") {
+        std::vector<uint8_t> signed_policy;
+        std::string error;
+        if(!chast::decode_ticket_base64url(event.policy.control_policy,&signed_policy) ||
+           !g_app->server->apply_control_policy(signed_policy,&error)) {
+            append_log_line(tr(L"受管角色策略应用失败：") + widen(error));
+        } else {
+            g_app->server->revoke_managed_sessions("device policy changed",event.policy.policy_version);
         }
     }
     if (event.has_policy && event.event != "viewer") {

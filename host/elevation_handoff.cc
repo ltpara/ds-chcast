@@ -154,6 +154,8 @@ struct ElevationHandoff::Impl {
     Handle stop{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     Handle supplied{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     bool committed = false, finished = false, has_snapshot = false;
+    bool async_finished = false, cleanup_cancel_requested = false;
+    bool no_child_known = false, child_exit_observed = false;
     std::chrono::steady_clock::time_point committed_at{};
     Wire snapshot;
     std::string fingerprint;
@@ -163,6 +165,7 @@ struct ElevationHandoff::Impl {
     }
     void run(const Launcher& launch, bool require_elevated) {
         Handle child;
+        bool launch_attempted = false, launch_returned = false;
         try {
             need(bool(stop) && bool(supplied), "cannot create elevation events");
             Handle token, original;
@@ -181,7 +184,9 @@ struct ElevationHandoff::Impl {
             const auto birth = created(GetCurrentProcess()); need(birth != 0, "cannot identify the original process");
             need(WaitForSingleObject(stop.value, 0) == WAIT_TIMEOUT, "elevation was cancelled before launch");
             DWORD error = ERROR_SUCCESS;
+            launch_attempted = true;
             child.value = launch(L"--elevated-handoff " + id + L" " + std::to_wstring(GetCurrentProcessId()) + L" " + std::to_wstring(birth), error);
+            launch_returned = true;
             if (!child) {
                 result(error == ERROR_CANCELLED ? ElevationCode::Cancelled : ElevationCode::Failed,
                        error == ERROR_CANCELLED ? "the local UAC prompt was cancelled" : "cannot launch UAC (" + std::to_string(error) + ")");
@@ -226,7 +231,11 @@ struct ElevationHandoff::Impl {
             }
             result(cancelled ? ElevationCode::Cancelled : ElevationCode::Failed, e.what());
         }
-        std::lock_guard lock(mutex); finished = true;
+        const bool exited = child && WaitForSingleObject(child.value, 0) == WAIT_OBJECT_0;
+        const bool no_child = !child && (!launch_attempted || launch_returned);
+        if (child) { CloseHandle(child.value); child.value = nullptr; }
+        std::lock_guard lock(mutex);
+        child_exit_observed = exited; no_child_known = no_child; finished = true;
     }
 };
 
@@ -238,6 +247,7 @@ std::shared_ptr<ElevationHandoff> ElevationHandoff::start(Launcher launch, bool 
         const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         task->impl_->run(launch, require_elevated);
         if (SUCCEEDED(com)) CoUninitialize();
+        { std::lock_guard lock(task->impl_->mutex); task->impl_->async_finished = true; }
     }).detach();
     return task;
 }
@@ -249,7 +259,21 @@ void ElevationHandoff::commit() {
 }
 void ElevationHandoff::cancel() {
     std::lock_guard lock(impl_->mutex);
+    impl_->cleanup_cancel_requested = true;
     if (!impl_->committed && impl_->stop) SetEvent(impl_->stop.value);
+}
+ElevationCleanupStatus ElevationHandoff::cleanup_status() const {
+    std::lock_guard lock(impl_->mutex);
+    ElevationCleanupStatus result;
+    result.supported = true;
+    result.cancellation_requested = impl_->cleanup_cancel_requested;
+    result.startup_finished = result.calls_drained = impl_->async_finished;
+    result.process_exit_observed = impl_->child_exit_observed;
+    result.handoff_completed = impl_->async_finished && impl_->state.code == ElevationCode::Elevated;
+    result.no_external_effects = impl_->no_child_known || (impl_->child_exit_observed && !impl_->has_snapshot);
+    if (result.startup_finished && !result.handoff_completed && !result.no_external_effects)
+        result.error = "partial elevation handoff has no confirmed cleanup";
+    return result;
 }
 void ElevationHandoff::shutdown() {
     std::lock_guard lock(impl_->mutex);
@@ -302,6 +326,7 @@ struct LocalElevationApprovalTask::Impl {
     Starter starter;
     std::shared_ptr<IElevationTask> started;
     Decision decision = Decision::Pending;
+    bool cleanup_cancel_requested = false, cleanup_cancel_finished = false;
     std::string reason;
     std::chrono::steady_clock::time_point deadline =
         std::chrono::steady_clock::now() + std::chrono::minutes(3);
@@ -465,6 +490,7 @@ void LocalElevationApprovalTask::cancel() {
     std::shared_ptr<IElevationTask> started;
     {
         std::lock_guard lock(impl_->mutex);
+        impl_->cleanup_cancel_requested = true;
         if (impl_->decision == Impl::Decision::Pending ||
             impl_->decision == Impl::Decision::Started) {
             impl_->decision = Impl::Decision::Cancelled;
@@ -473,6 +499,19 @@ void LocalElevationApprovalTask::cancel() {
         started = impl_->started;
     }
     if (started) started->cancel();
+    { std::lock_guard lock(impl_->mutex); impl_->cleanup_cancel_finished = true; }
+}
+
+ElevationCleanupStatus LocalElevationApprovalTask::cleanup_status() const {
+    std::shared_ptr<IElevationTask> started;
+    ElevationCleanupStatus result;
+    { std::lock_guard lock(impl_->mutex);
+      started = impl_->started;
+      result.supported = true;
+      result.cancellation_requested = impl_->cleanup_cancel_requested;
+      result.startup_finished = result.calls_drained = impl_->cleanup_cancel_finished;
+      result.no_external_effects = !started && impl_->cleanup_cancel_finished; }
+    return started ? started->cleanup_status() : result;
 }
 
 const ElevationRequestContext& LocalElevationApprovalTask::context() const {

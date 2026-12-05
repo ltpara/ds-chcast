@@ -73,6 +73,30 @@ struct InputStats {
     uint64_t lock_toggles = 0;  // temporary lock adjustments and restoration
 };
 
+struct InputCleanupStatus {
+    bool thread_joined = false;
+    bool effects_known = true;
+    size_t held_keys = 0;
+    uint16_t held_buttons = 0;
+    size_t touch_contacts = 0;
+    bool pen_down = false;
+    bool fallback_pointer = false;
+    // Desktops whose held input was left behind by a desktop switch and has
+    // not been released there yet. Held input belongs to the desktop it was
+    // pressed on, so the current desktop being clean proves nothing about it;
+    // it is released when injection is back on that desktop.
+    uint64_t abandoned_desktop_states = 0;
+    // Abandoned desktop states later released on their own desktop.
+    uint64_t recovered_desktop_states = 0;
+    uint64_t release_attempts = 0;
+    uint64_t failed_release_attempts = 0;
+
+    bool complete() const {
+        return thread_joined && effects_known && held_keys == 0 && held_buttons == 0 &&
+            touch_contacts == 0 && !pen_down && !fallback_pointer && abandoned_desktop_states == 0;
+    }
+};
+
 // A concrete OS input call, captured before crossing the API boundary. A
 // safety-sensitive observer can persist this intent before allowing injection
 // and later reconcile its result. The vectors contain exactly the payload
@@ -128,6 +152,13 @@ struct DryRunInputApiResult {
 using DryRunInputApiResultProvider =
     std::function<DryRunInputApiResult(const InputSideEffectIntent&)>;
 
+// Test seam used only with dry_run=true: returns the name of the desktop that
+// currently receives input, replacing the real OpenInputDesktop/
+// SetThreadDesktop follow. Lets tests drive desktop switches (UAC, lock
+// screen) without touching the real desktop. Called on the injection thread
+// or on the short-lived retry thread of retry_abandoned_release().
+using DryRunInputDesktopProvider = std::function<std::string()>;
+
 class InputInjector {
 public:
     // Starts the injection thread. Fails only when the thread cannot start.
@@ -144,7 +175,8 @@ public:
         std::function<bool()> ime_open_provider = {},
         std::function<void(const char*)> release_trace_observer = {},
         InputSideEffectObserver side_effect_observer = {},
-        DryRunInputApiResultProvider dry_run_api_result_provider = {});
+        DryRunInputApiResultProvider dry_run_api_result_provider = {},
+        DryRunInputDesktopProvider dry_run_desktop_provider = {});
 
     ~InputInjector();
     InputInjector(const InputInjector&) = delete;
@@ -180,6 +212,19 @@ public:
     void stop();
 
     InputStats stats() const;
+    // A joined thread alone does not prove that the OS released its effects.
+    // Failed releases and unacknowledged side effects remain visible here.
+    InputCleanupStatus cleanup_status() const;
+
+    // After stop(): retries input a desktop switch left on another desktop.
+    // A short-lived thread attaches to the current input desktop and, when
+    // that is a desktop with abandoned state, releases it there with the same
+    // side-effect observer and API checks as the injection thread. Nothing is
+    // released on any other desktop, and nothing is attempted while the
+    // injector runs (its own thread retries on the switch back), after an
+    // unknown observer result, or when no desktop state was abandoned.
+    // Serialized with stop() and other retries. Returns the resulting status.
+    InputCleanupStatus retry_abandoned_release();
 
 private:
     InputInjector() = default;
@@ -225,6 +270,9 @@ private:
     uint8_t fallback_contact_ = 0;
     void release_fallback_pointer();
     void release_all();
+    bool has_held_input() const;
+    void release_for_cleanup();
+    void publish_cleanup();
     UINT send(const INPUT& input);
     // Returns false if the observer rejected the intent or threw. In that
     // case the OS API was not called. A failed completion acknowledgement is
@@ -237,9 +285,20 @@ private:
     bool keyboard_ime_open() const;
     // Moves the injection thread onto the desktop that currently receives
     // input, at most every 250 ms or immediately after SendInput rejected an
-    // event. An actual switch forgets held keys and buttons: they do not
-    // travel between desktops.
+    // event. Held keys and buttons do not travel between desktops: an actual
+    // switch sets them aside for the desktop they were pressed on (see
+    // enter_desktop()).
     void follow_input_desktop_if_due();
+    // Attaches the calling thread to the input desktop (or asks the dry-run
+    // provider) and reports its name; false when it cannot be followed.
+    bool attach_input_desktop(std::string& name, bool& switched);
+    // Records that the calling thread now injects into `name`. A change sets
+    // the held state aside for the previous desktop, and releases state set
+    // aside earlier for `name`, which is the only desktop it can be lifted on.
+    void enter_desktop(const std::string& name, bool switched, bool stopped_retry = false);
+    void abandon_current_desktop_state();
+    void recover_desktop_state(const std::string& name, bool stopped_retry = false);
+    void retry_on_input_desktop();
 
     bool dry_run_ = false;
     std::function<void(const INPUT&)> dry_run_observer_;
@@ -265,6 +324,7 @@ private:
     };
     std::deque<Pending> queue_;
     bool stopping_ = false;
+    std::mutex stop_mutex_;
     std::thread thread_;
 
     // Owned by the injection thread.
@@ -279,6 +339,10 @@ private:
     // Keys currently down, in press order, so release_all lifts them in
     // reverse. HID usage distinguishes left/right keys and Pause's fallback.
     std::deque<HeldKey> held_keys_;
+    uint64_t recovered_desktop_states_ = 0;
+    uint64_t cleanup_release_attempts_ = 0;
+    uint64_t cleanup_failed_release_attempts_ = 0;
+    InputCleanupStatus cleanup_status_; // protected by stats_mutex_
 
     enum class DeviceState : uint8_t { Unknown, Ready, Unavailable };
     DeviceState touch_state_ = DeviceState::Unknown;
@@ -299,6 +363,30 @@ private:
     uint8_t pen_flags_ = 0;
     int16_t pen_tilt_x_ = 0;
     int16_t pen_tilt_y_ = 0;
+
+    // Held input a desktop switch left on another desktop, keyed by the
+    // desktop name. At most one entry per desktop; an empty name (unreadable
+    // desktop) is never matched, so its state stays unresolved.
+    struct DesktopState {
+        std::string desktop;
+        uint16_t buttons = 0;
+        std::deque<HeldKey> keys;
+        std::array<TouchSlot, kMaxTouchContacts> touch{};
+        bool pen_down = false;
+        int32_t pen_x = 0;
+        int32_t pen_y = 0;
+        uint16_t pen_pressure = 0;
+        uint8_t pen_flags = 0;
+        int16_t pen_tilt_x = 0;
+        int16_t pen_tilt_y = 0;
+        FallbackPointer fallback = FallbackPointer::None;
+        uint8_t fallback_contact = 0;
+    };
+    std::vector<DesktopState> abandoned_;
+    // The desktop the owning thread injects into; set on the first follow.
+    std::string attached_desktop_;
+    bool desktop_known_ = false;
+    DryRunInputDesktopProvider dry_run_desktop_provider_;
 
     // CreateSyntheticPointerDevice and friends appeared in Windows 10 1809,
     // so they are resolved at runtime instead of becoming a load-time

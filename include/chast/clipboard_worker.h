@@ -31,6 +31,7 @@ struct ClipboardSnapshot {
 // owns its callbacks independently of that endpoint; cancellation discards
 // queued work/results without joining an uninterruptible Windows read.
 class ClipboardWorker {
+    struct State;
 public:
     enum class Operation { Read, Write, WriteFiles, WriteVirtualFiles };
     struct Result {
@@ -38,6 +39,17 @@ public:
         uint64_t epoch = 0;
         ClipboardSnapshot snapshot;
         bool written = false;
+    };
+    // Observes the backend call cancelled by one generation. It survives the
+    // endpoint and never joins an uninterruptible clipboard callback. A new
+    // generation's work cannot make an old cancellation pending again.
+    class Cancellation {
+    public:
+        bool complete() const;
+    private:
+        friend class ClipboardWorker;
+        std::weak_ptr<State> state_;
+        uint64_t generation_ = 0;
     };
     explicit ClipboardWorker(ClipboardBackend backend);
     ~ClipboardWorker();
@@ -49,10 +61,10 @@ public:
     bool WriteVirtualFiles(uint64_t epoch, std::shared_ptr<ClipboardVirtualFiles> files);
     bool Take(Result& result);
     void Cancel();
+    Cancellation CancelAndObserve();
     void SetBackend(ClipboardBackend backend);
 
 private:
-    struct State;
     std::shared_ptr<State> state_;
     bool Submit(Operation operation, uint64_t epoch, const ClipboardContent& content,
                 const std::vector<std::string>& paths, std::shared_ptr<ClipboardVirtualFiles> files = {});

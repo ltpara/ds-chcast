@@ -19,9 +19,10 @@ namespace chast {
 
 namespace {
 
-constexpr uint8_t kSidecarVersion = 1;
+constexpr uint8_t kSidecarVersion = 2;
 constexpr char kSidecarMagic[9] = {'C', 'H', 'A', 'S', 'P', 'A', 'R', 'T', '1'};
-constexpr size_t kSidecarBytes = sizeof(kSidecarMagic) + 1 + 8 + 32;
+constexpr size_t kLegacySidecarBytes = sizeof(kSidecarMagic) + 1 + 8 + 32;
+constexpr size_t kSidecarBytes = kLegacySidecarBytes + 16;
 constexpr size_t kIoChunk = 1024u * 1024u;
 // Intermediates live in a reserved directory with hashed names, so they can
 // never collide with a user file such as "backup.zip.part".
@@ -115,6 +116,79 @@ bool plain_handle(HANDLE handle, bool directory) {
     return GetFileInformationByHandle(handle, &info) != FALSE &&
            (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
            ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) == directory;
+}
+
+struct FileIdentity {
+    DWORD volume = 0, high = 0, low = 0;
+    bool known = false;
+};
+bool file_identity(HANDLE file, FileIdentity& identity) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(file, &info)) return false;
+    identity = {info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow, true};
+    return true;
+}
+bool same_identity(const FileIdentity& left, const FileIdentity& right) {
+    return left.known && right.known && left.volume == right.volume && left.high == right.high && left.low == right.low;
+}
+struct FileArtifact {
+    FileIdentity identity;
+    bool owned = false, removed = false, delete_requested = false;
+    HANDLE deleting = INVALID_HANDLE_VALUE;
+};
+bool confirm_owned_removal(const std::wstring& path, FileArtifact& artifact, std::string& error) {
+    const DWORD attributes = GetFileAttributesW(long_path(path).c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const auto code = GetLastError();
+        if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) { artifact.removed = true; return true; }
+    } else {
+        HANDLE current = CreateFileW(long_path(path).c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (current != INVALID_HANDLE_VALUE) {
+            FileIdentity identity;
+            const bool replaced = file_identity(current, identity) && !same_identity(identity, artifact.identity);
+            CloseHandle(current);
+            if (replaced) { artifact.removed = true; return true; } // Never delete the replacement.
+        }
+    }
+    error = "the owned temporary file is awaiting confirmed filesystem deletion";
+    return false;
+}
+bool remove_owned_artifact(const std::wstring& path, FileArtifact& artifact, std::string& error, bool& retryable) {
+    if (!artifact.owned || artifact.removed) return true;
+    if (!artifact.identity.known) { error = "temporary file ownership is unknown"; retryable = false; return false; }
+    if (artifact.delete_requested && artifact.deleting == INVALID_HANDLE_VALUE)
+        return confirm_owned_removal(path, artifact, error);
+    if (artifact.deleting == INVALID_HANDLE_VALUE) {
+        HANDLE file = CreateFileW(long_path(path).c_str(), DELETE | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            const auto code = GetLastError();
+            if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) { artifact.removed = true; return true; }
+            error = "cannot open the owned temporary file for cleanup (error " + std::to_string(code) + ")";
+            return false;
+        }
+        FileIdentity current;
+        if (!plain_handle(file, false) || !file_identity(file, current) || !same_identity(current, artifact.identity)) {
+            CloseHandle(file);
+            error = "the temporary path no longer names this transfer's owned file";
+            retryable = false;
+            return false;
+        }
+        FILE_DISPOSITION_INFO disposition{TRUE};
+        if (!SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition))) {
+            const auto code = GetLastError(); CloseHandle(file);
+            error = "cannot remove the owned temporary file (error " + std::to_string(code) + ")";
+            return false;
+        }
+        artifact.deleting = file;
+        artifact.delete_requested = true;
+    }
+    if (!CloseHandle(artifact.deleting)) { error = "cannot close the temporary file cleanup handle"; return false; }
+    artifact.deleting = INVALID_HANDLE_VALUE;
+    return confirm_owned_removal(path, artifact, error);
 }
 
 bool ensure_partial_directory(const std::wstring& parent, std::wstring& directory,
@@ -315,9 +389,10 @@ bool ensure_subdirectory_chain(const std::wstring& root, const std::wstring& rel
 struct Sidecar {
     uint64_t size = 0;
     std::array<uint8_t, 32> digest{};
+    std::array<uint8_t, 16> generation{};
 };
 
-bool read_sidecar(const std::wstring& path, Sidecar& sidecar) {
+bool read_sidecar(const std::wstring& path, Sidecar& sidecar, FileIdentity* identity = nullptr) {
     HANDLE file = CreateFileW(long_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                               OPEN_EXISTING,
                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -330,12 +405,15 @@ bool read_sidecar(const std::wstring& path, Sidecar& sidecar) {
     }
     std::array<uint8_t, kSidecarBytes> bytes{};
     DWORD read = 0;
-    const bool ok = ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &read,
+    const bool identified = !identity || file_identity(file, *identity);
+    const bool ok = identified && ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &read,
                              nullptr) != FALSE &&
-                    read == bytes.size();
+                    (read == bytes.size() || read == kLegacySidecarBytes);
     CloseHandle(file);
     if (!ok || std::memcmp(bytes.data(), kSidecarMagic, sizeof(kSidecarMagic)) != 0 ||
-        bytes[sizeof(kSidecarMagic)] != kSidecarVersion) {
+        (bytes[sizeof(kSidecarMagic)] != 1 && bytes[sizeof(kSidecarMagic)] != kSidecarVersion) ||
+        (bytes[sizeof(kSidecarMagic)] == 1 && read != kLegacySidecarBytes) ||
+        (bytes[sizeof(kSidecarMagic)] == kSidecarVersion && read != kSidecarBytes)) {
         return false;
     }
     size_t cursor = sizeof(kSidecarMagic) + 1;
@@ -345,11 +423,13 @@ bool read_sidecar(const std::wstring& path, Sidecar& sidecar) {
     }
     cursor += 8;
     std::memcpy(sidecar.digest.data(), bytes.data() + cursor, sidecar.digest.size());
+    if (read == kSidecarBytes) std::memcpy(sidecar.generation.data(), bytes.data() + kLegacySidecarBytes, sidecar.generation.size());
     return true;
 }
 
 bool write_sidecar(const std::wstring& path, uint64_t size,
-                   const std::array<uint8_t, 32>& digest) {
+                   const std::array<uint8_t, 32>& digest, const std::array<uint8_t, 16>& generation,
+                   FileIdentity* identity = nullptr, bool* owned = nullptr) {
     HANDLE file = CreateFileW(long_path(path).c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                               CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -360,6 +440,8 @@ bool write_sidecar(const std::wstring& path, uint64_t size,
         CloseHandle(file);
         return false;
     }
+    if (owned) *owned = true;
+    if (identity && !file_identity(file, *identity)) { CloseHandle(file); return false; }
     std::array<uint8_t, kSidecarBytes> bytes{};
     std::memcpy(bytes.data(), kSidecarMagic, sizeof(kSidecarMagic));
     size_t cursor = sizeof(kSidecarMagic);
@@ -368,10 +450,11 @@ bool write_sidecar(const std::wstring& path, uint64_t size,
         bytes[cursor++] = static_cast<uint8_t>(size >> (8 * i));
     }
     std::memcpy(bytes.data() + cursor, digest.data(), digest.size());
+    std::memcpy(bytes.data() + kLegacySidecarBytes, generation.data(), generation.size());
     DWORD written = 0;
     const bool ok = WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written,
                               nullptr) != FALSE &&
-                    written == bytes.size();
+                    written == bytes.size() && FlushFileBuffers(file) != FALSE;
     CloseHandle(file);
     return ok;
 }
@@ -471,90 +554,168 @@ std::string default_receive_directory() {
     return {};
 }
 
-bool sha256_file(const std::string& utf8_path, uint64_t& size,
-                 std::array<uint8_t, 32>& digest, std::string* error) {
-    size = 0;
-    digest.fill(0);
-    const std::wstring path = absolute_path(utf8_to_wide(utf8_path));
-    if (path.empty()) {
-        if (error) {
-            *error = "the file path is not usable";
+namespace {
+bool read_cancelled(const std::function<bool()>& cancelled, std::string* error) {
+    if (!cancelled) return false;
+    try { if (!cancelled()) return false; }
+    catch (...) { if (error) *error = "file read cancellation check failed"; return true; }
+    if (error) *error = "file reading was cancelled";
+    return true;
+}
+}
+
+struct FileReader::Impl {
+    HANDLE file = INVALID_HANDLE_VALUE;
+    std::unique_ptr<Sha256> hash;
+    std::mutex operation;
+    bool retired = false;
+    std::shared_ptr<detail::FileCleanupResult> result = std::make_shared<detail::FileCleanupResult>();
+    struct Call {
+        Impl& state;
+        explicit Call(Impl& value) : state(value) {
+            std::lock_guard lock(state.result->mutex);
+            state.result->status.in_progress = true; state.result->status.calls_drained = false;
         }
+        ~Call() {
+            std::lock_guard lock(state.result->mutex);
+            state.result->status.in_progress = false; state.result->status.calls_drained = true;
+        }
+    };
+    ~Impl() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); }
+    bool close(std::string* error = nullptr, bool only_if_needed = false) {
+        std::lock_guard lock(operation);
+        if (only_if_needed && retired) return false;
+        { std::lock_guard result_lock(result->mutex); if (result->status.complete()) { if (error) error->clear(); return true; } }
+        Call call(*this); retired = true;
+        std::string detail;
+        if (file != INVALID_HANDLE_VALUE) {
+            if (CloseHandle(file)) file = INVALID_HANDLE_VALUE;
+            else detail = "cannot close the source file";
+        }
+        const bool hash_closed = !hash || hash->close();
+        if (!hash_closed && detail.empty()) detail = "cannot close the source hash provider";
+        std::lock_guard result_lock(result->mutex);
+        auto& status = result->status;
+        status.cleanup_requested = true; ++status.cleanup_attempts;
+        status.file_closed = file == INVALID_HANDLE_VALUE; status.hash_closed = hash_closed;
+        status.artifacts_resolved = true; status.disposition = FileCleanupDisposition::NoFiles;
+        status.error = detail;
+        if (error) *error = detail;
+        return status.file_closed && hash_closed && detail.empty();
+    }
+};
+FileReader::FileReader() : impl_(std::make_shared<Impl>()) {}
+FileReader::~FileReader() { (void)impl_->close(nullptr, true); }
+FileCleanupObservation FileReader::observe_cleanup() const {
+    return FileCleanupObservation(impl_->result, [state = impl_] { return state->close(); });
+}
+std::unique_ptr<FileReader> FileReader::open(const std::string& path, std::string* error,
+    FileCleanupObservation* cleanup, uint32_t transfer_id, bool hashing, const std::function<bool()>& cancelled) {
+    auto reader = std::unique_ptr<FileReader>(new FileReader());
+    auto& state = *reader->impl_;
+    state.result->status.observed = true;
+    state.result->status.resource = hashing ? "file_hash" : "file_source";
+    state.result->status.transfer_id = transfer_id;
+    state.result->status.name = sanitize_received_name(path);
+    if (cleanup) *cleanup = reader->observe_cleanup();
+    std::lock_guard operation(state.operation); Impl::Call call(state);
+    if (read_cancelled(cancelled, error)) return {};
+    const auto resolved = absolute_path(utf8_to_wide(path));
+    if (resolved.empty()) { if (error) *error = "the file path is not usable"; return {}; }
+    state.file = CreateFileW(long_path(resolved).c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (state.file == INVALID_HANDLE_VALUE) {
+        if (error) *error = "cannot open " + path + " (error " + std::to_string(GetLastError()) + ")";
+        return {};
+    }
+    if (!plain_handle(state.file, false)) { if (error) *error = "the source is not a regular file"; return {}; }
+    return reader;
+}
+bool FileReader::read(uint8_t* bytes, size_t capacity, size_t& received, std::string* error,
+    const std::function<bool()>& cancelled) {
+    received = 0;
+    std::lock_guard operation(impl_->operation);
+    if (impl_->retired || impl_->file == INVALID_HANDLE_VALUE) { if (error) *error = "the source file is closed"; return false; }
+    Impl::Call call(*impl_);
+    if (read_cancelled(cancelled, error)) return false;
+    DWORD got = 0;
+    const auto bounded = static_cast<DWORD>(std::min<size_t>(capacity, kIoChunk));
+    if ((bounded && !bytes) || !ReadFile(impl_->file, bytes, bounded, &got, nullptr)) {
+        if (error) *error = "cannot read the source file (error " + std::to_string(GetLastError()) + ")";
         return false;
     }
-    HANDLE file = CreateFileW(long_path(path).c_str(), GENERIC_READ,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
-                              nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        if (error) {
-            *error = "cannot open " + utf8_path + " (error " +
-                     std::to_string(GetLastError()) + ")";
-        }
-        return false;
+    if (read_cancelled(cancelled, error)) return false;
+    received = got;
+    return true;
+}
+bool FileReader::seek(uint64_t offset, std::string* error) {
+    std::lock_guard operation(impl_->operation);
+    if (impl_->retired || impl_->file == INVALID_HANDLE_VALUE || offset > kMaxFileTransferBytes) {
+        if (error) *error = "the source file cannot seek to that offset"; return false;
     }
+    Impl::Call call(*impl_);
+    LARGE_INTEGER position{}; position.QuadPart = static_cast<LONGLONG>(offset);
+    if (!SetFilePointerEx(impl_->file, position, nullptr, FILE_BEGIN)) {
+        if (error) *error = "cannot seek in the source file"; return false;
+    }
+    return true;
+}
+bool FileReader::hash(uint64_t& size, std::array<uint8_t, 32>& digest, std::string* error,
+    const std::function<bool()>& cancelled) {
+    size = 0; digest.fill(0);
+    std::lock_guard operation(impl_->operation);
+    if (impl_->retired || impl_->file == INVALID_HANDLE_VALUE) { if (error) *error = "the source file is closed"; return false; }
+    Impl::Call call(*impl_);
+    if (read_cancelled(cancelled, error)) return false;
     LARGE_INTEGER total{};
-    if (!GetFileSizeEx(file, &total) || total.QuadPart < 0) {
-        CloseHandle(file);
-        if (error) {
-            *error = "cannot read the size of " + utf8_path;
-        }
+    if (!GetFileSizeEx(impl_->file, &total) || total.QuadPart < 0 || static_cast<uint64_t>(total.QuadPart) > kMaxFileTransferBytes) {
+        if (error) *error = "the source size is unavailable or past the protocol limit"; return false;
+    }
+    if (impl_->hash && !impl_->hash->close()) {
+        if (error) *error = "cannot close the previous source hash provider";
         return false;
     }
-    if (static_cast<uint64_t>(total.QuadPart) > kMaxFileTransferBytes) {
-        CloseHandle(file);
-        if (error) {
-            *error = "the file is past the protocol limit";
-        }
+    LARGE_INTEGER beginning{};
+    if (!SetFilePointerEx(impl_->file, beginning, nullptr, FILE_BEGIN)) {
+        if (error) *error = "cannot seek to the beginning of the source file";
         return false;
     }
-    Sha256 hash;
-    if (!hash.ready()) {
-        CloseHandle(file);
-        if (error) {
-            *error = "SHA-256 is unavailable";
-        }
-        return false;
-    }
-    std::vector<uint8_t> buffer(kIoChunk);
-    uint64_t read_total = 0;
+    impl_->hash = std::make_unique<Sha256>();
+    if (!impl_->hash->ready()) { if (error) *error = "SHA-256 is unavailable"; return false; }
+    std::vector<uint8_t> bytes(kIoChunk);
+    uint64_t count = 0;
     for (;;) {
-        DWORD read = 0;
-        if (!ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr)) {
-            CloseHandle(file);
-            if (error) {
-                *error = "cannot read " + utf8_path + " (error " +
-                         std::to_string(GetLastError()) + ")";
-            }
-            return false;
+        if (read_cancelled(cancelled, error)) return false;
+        DWORD got = 0;
+        if (!ReadFile(impl_->file, bytes.data(), static_cast<DWORD>(bytes.size()), &got, nullptr)) {
+            if (error) *error = "cannot read the source file"; return false;
         }
-        if (read == 0) {
-            break;
-        }
-        if (!hash.update(buffer.data(), read)) {
-            CloseHandle(file);
-            if (error) {
-                *error = "SHA-256 failed";
-            }
-            return false;
-        }
-        read_total += read;
-        if (read_total > kMaxFileTransferBytes) {
-            CloseHandle(file);
-            if (error) {
-                *error = "the file grew past the protocol limit while it was read";
-            }
-            return false;
-        }
+        if (!got) break;
+        if (!impl_->hash->update(bytes.data(), got)) { if (error) *error = "SHA-256 failed"; return false; }
+        count += got;
+        if (count > kMaxFileTransferBytes) { if (error) *error = "the source grew past the protocol limit"; return false; }
     }
-    CloseHandle(file);
-    if (!hash.finish(digest)) {
-        if (error) {
-            *error = "SHA-256 failed";
-        }
-        return false;
-    }
-    size = read_total;
+    if (read_cancelled(cancelled, error)) return false;
+    std::array<uint8_t, 32> completed{};
+    if (!impl_->hash->finish(completed)) { if (error) *error = "SHA-256 failed"; return false; }
+    digest = completed; size = count;
+    return true;
+}
+bool FileReader::close(std::string* error) { return impl_->close(error); }
+
+bool sha256_file(const std::string& path, uint64_t& size, std::array<uint8_t, 32>& digest, std::string* error,
+    const std::function<bool()>& cancelled, FileCleanupObservation* cleanup, uint32_t transfer_id) {
+    size = 0; digest.fill(0);
+    auto reader = FileReader::open(path, error, cleanup, transfer_id, true, cancelled);
+    if (!reader) return false;
+    uint64_t completed_size = 0; std::array<uint8_t, 32> completed{};
+    const bool hashed = reader->hash(completed_size, completed, error, cancelled);
+    std::string close_error;
+    const bool closed = reader->close(&close_error);
+    if (!closed) { if (error) *error = close_error; return false; }
+    if (!hashed || read_cancelled(cancelled, error)) return false;
+    size = completed_size; digest = completed;
     return true;
 }
 
@@ -569,8 +730,145 @@ struct FileReceiver::Impl {
     uint64_t received = 0;
     bool overwrite = false;
     std::array<uint8_t, 32> digest{};
+    std::array<uint8_t, 16> generation{};
     HANDLE file = INVALID_HANDLE_VALUE;
-    Sha256 hash;
+    std::unique_ptr<Sha256> hash = std::make_unique<Sha256>();
+    FileArtifact part, sidecar;
+    bool keep_on_destroy = false, cleanup_requested = false, preserve = false;
+    bool published = false, discard_required = false;
+    std::function<bool()> cancelled;
+    std::mutex operation;
+    std::shared_ptr<detail::FileCleanupResult> result = std::make_shared<detail::FileCleanupResult>();
+    struct Call {
+        Impl& impl;
+        explicit Call(Impl& value) : impl(value) {
+            std::lock_guard lock(impl.result->mutex);
+            impl.result->status.calls_drained = false; impl.result->status.in_progress = true;
+        }
+        ~Call() {
+            std::lock_guard lock(impl.result->mutex);
+            impl.result->status.calls_drained = true; impl.result->status.in_progress = false;
+        }
+    };
+    ~Impl() {
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        if (part.deleting != INVALID_HANDLE_VALUE) CloseHandle(part.deleting);
+        if (sidecar.deleting != INVALID_HANDLE_VALUE) CloseHandle(sidecar.deleting);
+    }
+    bool is_cancelled() const { return cancelled && cancelled(); }
+    bool valid_resume(std::string& error, bool& retryable) {
+        HANDLE opened = CreateFileW(long_path(part_path).c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (opened == INVALID_HANDLE_VALUE) { error = "cannot verify the preserved partial file"; return false; }
+        FileIdentity identity; LARGE_INTEGER length{};
+        const bool valid = plain_handle(opened, false) && file_identity(opened, identity) &&
+            same_identity(identity, part.identity) && GetFileSizeEx(opened, &length) &&
+            length.QuadPart >= 0 && static_cast<uint64_t>(length.QuadPart) <= size;
+        CloseHandle(opened);
+        if (!valid) { error = "the preserved partial file no longer matches its owned resume state"; retryable = false; return false; }
+        Sidecar metadata; FileIdentity metadata_identity;
+        if (!read_sidecar(sidecar_path, metadata, &metadata_identity)) { error = "cannot verify the preserved resume sidecar"; return false; }
+        if (!same_identity(metadata_identity, sidecar.identity) || metadata.size != size || metadata.digest != digest ||
+            metadata.generation != generation) {
+            error = "the resume sidecar no longer belongs to this transfer"; retryable = false; return false;
+        }
+        return true;
+    }
+    bool remove_pair(std::string& error, bool& retryable) {
+        if (sidecar.deleting != INVALID_HANDLE_VALUE || sidecar.delete_requested) {
+            return remove_owned_artifact(sidecar_path, sidecar, error, retryable);
+        }
+        if (!sidecar.owned || sidecar.removed) {
+            if (part.owned && !part.removed) { error = "the partial file has no verified cleanup claim"; retryable = false; return false; }
+            return true;
+        }
+        // Hold the sidecar against replacement or a new generation's write
+        // throughout both deletions. A restarted transfer changes this nonce
+        // even when CREATE_ALWAYS preserves the same filesystem file ID.
+        HANDLE claim = CreateFileW(long_path(sidecar_path).c_str(), GENERIC_READ | DELETE,
+            FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (claim == INVALID_HANDLE_VALUE) {
+            const auto code = GetLastError();
+            if ((code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) && (part.removed || !path_exists(part_path))) {
+                part.removed = sidecar.removed = true; return true;
+            }
+            error = "cannot lock the transfer cleanup claim (error " + std::to_string(code) + ")";
+            return false;
+        }
+        FileIdentity identity;
+        std::array<uint8_t, kSidecarBytes> bytes{}; DWORD read = 0;
+        const bool owned = plain_handle(claim, false) && file_identity(claim, identity) && same_identity(identity, sidecar.identity) &&
+            ReadFile(claim, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr) && read == bytes.size() &&
+            std::memcmp(bytes.data(), kSidecarMagic, sizeof(kSidecarMagic)) == 0 && bytes[sizeof(kSidecarMagic)] == kSidecarVersion &&
+            std::memcmp(bytes.data() + kLegacySidecarBytes, generation.data(), generation.size()) == 0;
+        if (!owned) {
+            CloseHandle(claim);
+            error = "the cleanup claim belongs to another transfer generation or is unverified";
+            retryable = false;
+            return false;
+        }
+        if (!remove_owned_artifact(part_path, part, error, retryable)) { CloseHandle(claim); return false; }
+        FILE_DISPOSITION_INFO disposition{TRUE};
+        if (!SetFileInformationByHandle(claim, FileDispositionInfo, &disposition, sizeof(disposition))) {
+            const auto code = GetLastError(); CloseHandle(claim);
+            error = "cannot remove the transfer cleanup claim (error " + std::to_string(code) + ")";
+            return false;
+        }
+        sidecar.deleting = claim;
+        sidecar.delete_requested = true;
+        return remove_owned_artifact(sidecar_path, sidecar, error, retryable);
+    }
+    bool cleanup_locked(bool keep_partial) {
+        if (!cleanup_requested) {
+            cleanup_requested = true;
+            preserve = keep_partial && !discard_required && !published;
+        }
+        std::string error;
+        bool retryable = true;
+        if (file != INVALID_HANDLE_VALUE) {
+            const bool flushed = !preserve || FlushFileBuffers(file) != FALSE;
+            if (!flushed) error = "cannot flush the preserved partial file";
+            else if (!CloseHandle(file)) error = "cannot close the partial file";
+            else file = INVALID_HANDLE_VALUE;
+        }
+        const bool hash_closed = !hash || hash->close();
+        if (!hash_closed && error.empty()) error = "cannot close the file hash provider";
+        bool resolved = false;
+        FileCleanupDisposition disposition = published ? FileCleanupDisposition::Published : FileCleanupDisposition::Unknown;
+        if (file == INVALID_HANDLE_VALUE && hash_closed) {
+            if (preserve && part.owned) {
+                resolved = valid_resume(error, retryable);
+                if (resolved) disposition = FileCleanupDisposition::ResumePreserved;
+            } else {
+                resolved = remove_pair(error, retryable);
+                if (resolved) disposition = published ? FileCleanupDisposition::Published :
+                    (part.owned || sidecar.owned) ? FileCleanupDisposition::Removed : FileCleanupDisposition::NoFiles;
+            }
+        }
+        std::lock_guard lock(result->mutex);
+        auto& status = result->status;
+        status.cleanup_requested = true;
+        ++status.cleanup_attempts;
+        status.file_closed = file == INVALID_HANDLE_VALUE && part.deleting == INVALID_HANDLE_VALUE && sidecar.deleting == INVALID_HANDLE_VALUE;
+        status.hash_closed = hash_closed;
+        status.artifacts_resolved = resolved;
+        status.disposition = disposition;
+        status.retryable = retryable;
+        status.error = resolved && status.file_closed && hash_closed ? std::string{} :
+            error.empty() ? "file receive cleanup remains pending" : error;
+        return status.file_closed && hash_closed && resolved && status.error.empty();
+    }
+    bool cleanup(bool keep_partial, std::string* error = nullptr, bool only_if_needed = false) {
+        std::lock_guard lock(operation);
+        if (only_if_needed && cleanup_requested) return false;
+        { std::lock_guard result_lock(result->mutex);
+          if (result->status.complete()) { if (error) error->clear(); return true; } }
+        Call call(*this);
+        const bool completed = cleanup_locked(keep_partial);
+        if (error) { std::lock_guard result_lock(result->mutex); *error = result->status.error; }
+        return completed;
+    }
 };
 
 namespace {
@@ -1293,27 +1591,37 @@ FileCode split_file_share_path(const std::vector<FileShareRoot>& shares,
     return FileCode::NotFound;
 }
 
-FileReceiver::FileReceiver() : impl_(std::make_unique<Impl>()) {}
+FileReceiver::FileReceiver() : impl_(std::make_shared<Impl>()) {}
 FileReceiver::~FileReceiver() {
-    if (impl_ && impl_->file != INVALID_HANDLE_VALUE) {
-        CloseHandle(impl_->file);
-    }
+    if (impl_) (void)impl_->cleanup(impl_->keep_on_destroy, nullptr, true);
 }
 
 std::unique_ptr<FileReceiver> FileReceiver::create(const FileReceiveOptions& options,
                                                    uint64_t* resume_offset,
-                                                   std::string* error) {
+                                                   std::string* error, FileCleanupObservation* cleanup) {
     if (resume_offset) {
         *resume_offset = 0;
     }
     std::unique_ptr<FileReceiver> receiver(new FileReceiver());
     Impl& impl = *receiver->impl_;
+    impl.result->status.observed = true;
+    impl.result->status.resource = "file_receive";
+    impl.result->status.transfer_id = options.transfer_id;
+    impl.cancelled = options.cancelled;
+    if (cleanup) *cleanup = receiver->observe_cleanup();
+    std::lock_guard operation(impl.operation);
+    Impl::Call call(impl);
     impl.size = options.size;
     impl.digest = options.sha256;
-    if (!impl.hash.ready()) {
+    if (!impl.hash->ready()) {
         if (error) {
             *error = "SHA-256 is unavailable";
         }
+        return nullptr;
+    }
+    if (impl.is_cancelled()) { if (error) *error = "file receive was cancelled"; return nullptr; }
+    if (!secure_random(impl.generation.data(), impl.generation.size())) {
+        if (error) *error = "cannot create the file cleanup claim";
         return nullptr;
     }
 
@@ -1347,6 +1655,7 @@ std::unique_ptr<FileReceiver> FileReceiver::create(const FileReceiveOptions& opt
 
     const std::wstring sanitized = sanitize_wide(utf8_to_wide(options.name));
     impl.name = wide_to_utf8(sanitized);
+    { std::lock_guard lock(impl.result->mutex); impl.result->status.name = impl.name; }
     impl.final_name = sanitized;
     impl.overwrite = options.overwrite;
     impl.final_path = join(final_directory, impl.final_name);
@@ -1388,7 +1697,8 @@ std::unique_ptr<FileReceiver> FileReceiver::create(const FileReceiveOptions& opt
     bool resume_ok = false;
     if (options.allow_resume && path_exists(impl.part_path)) {
         Sidecar sidecar;
-        if (read_sidecar(impl.sidecar_path, sidecar) && sidecar.size == options.size &&
+        FileIdentity metadata_identity;
+        if (read_sidecar(impl.sidecar_path, sidecar, &metadata_identity) && sidecar.size == options.size &&
             sidecar.digest == options.sha256) {
             HANDLE existing = CreateFileW(long_path(impl.part_path).c_str(),
                                           GENERIC_READ | GENERIC_WRITE,
@@ -1402,6 +1712,10 @@ std::unique_ptr<FileReceiver> FileReceiver::create(const FileReceiveOptions& opt
                     size.QuadPart >= 0 &&
                     static_cast<uint64_t>(size.QuadPart) <= options.size) {
                     impl.file = existing;
+                    impl.part.owned = impl.sidecar.owned = true;
+                    (void)file_identity(existing, impl.part.identity);
+                    impl.sidecar.identity = metadata_identity;
+                    impl.keep_on_destroy = true;
                     resume = static_cast<uint64_t>(size.QuadPart);
                     resume_ok = true;
                 } else {
@@ -1412,12 +1726,15 @@ std::unique_ptr<FileReceiver> FileReceiver::create(const FileReceiveOptions& opt
     }
 
     if (resume_ok) {
+        if (!write_sidecar(impl.sidecar_path, options.size, options.sha256, impl.generation,
+                &impl.sidecar.identity, &impl.sidecar.owned)) {
+            if (error) *error = "cannot claim the resumed partial file";
+            return nullptr;
+        }
         impl.received = resume;
         if (resume > 0) {
             LARGE_INTEGER start{};
             if (!SetFilePointerEx(impl.file, start, nullptr, FILE_BEGIN)) {
-                CloseHandle(impl.file);
-                impl.file = INVALID_HANDLE_VALUE;
                 if (error) {
                     *error = "cannot seek in the partial file";
                 }
@@ -1426,12 +1743,11 @@ std::unique_ptr<FileReceiver> FileReceiver::create(const FileReceiveOptions& opt
             std::vector<uint8_t> buffer(kIoChunk);
             uint64_t left = resume;
             while (left > 0) {
+                if (impl.is_cancelled()) { if (error) *error = "file receive was cancelled"; return nullptr; }
                 const DWORD want = static_cast<DWORD>(std::min<uint64_t>(left, kIoChunk));
                 DWORD read = 0;
                 if (!ReadFile(impl.file, buffer.data(), want, &read, nullptr) || read == 0 ||
-                    !impl.hash.update(buffer.data(), read)) {
-                    CloseHandle(impl.file);
-                    impl.file = INVALID_HANDLE_VALUE;
+                    !impl.hash->update(buffer.data(), read)) {
                     if (error) {
                         *error = "cannot hash the partial file";
                     }
@@ -1464,11 +1780,12 @@ std::unique_ptr<FileReceiver> FileReceiver::create(const FileReceiveOptions& opt
             }
             return nullptr;
         }
+        impl.part.owned = true;
+        (void)file_identity(impl.file, impl.part.identity);
         impl.received = 0;
-        if (!write_sidecar(impl.sidecar_path, options.size, options.sha256)) {
-            CloseHandle(impl.file);
-            impl.file = INVALID_HANDLE_VALUE;
-            DeleteFileW(long_path(impl.part_path).c_str());
+        const bool sidecar_written = write_sidecar(impl.sidecar_path, options.size, options.sha256, impl.generation,
+            &impl.sidecar.identity, &impl.sidecar.owned);
+        if (!sidecar_written) {
             if (error) {
                 *error = "cannot write the resume sidecar";
             }
@@ -1479,32 +1796,30 @@ std::unique_ptr<FileReceiver> FileReceiver::create(const FileReceiveOptions& opt
     uint64_t available = 0;
     if (!free_space(directory, available) ||
         available < (options.size - impl.received) + kMinReceiveFreeSpace) {
-        CloseHandle(impl.file);
-        impl.file = INVALID_HANDLE_VALUE;
-        if (!resume_ok) {
-            DeleteFileW(long_path(impl.part_path).c_str());
-            DeleteFileW(long_path(impl.sidecar_path).c_str());
-        }
         if (error) {
             *error = "not enough free space in the receive directory";
         }
         return nullptr;
     }
 
+    if (impl.is_cancelled()) { if (error) *error = "file receive was cancelled"; return nullptr; }
     if (resume_offset) {
         *resume_offset = impl.received;
     }
+    impl.keep_on_destroy = true;
     return receiver;
 }
 
 bool FileReceiver::write(const uint8_t* data, size_t size, std::string* error) {
     Impl& impl = *impl_;
-    if (impl.file == INVALID_HANDLE_VALUE) {
+    std::lock_guard operation(impl.operation);
+    if (impl.file == INVALID_HANDLE_VALUE || impl.cleanup_requested) {
         if (error) {
             *error = "the receiver is not open";
         }
         return false;
     }
+    Impl::Call call(impl);
     if (size > impl.size - impl.received) {
         if (error) {
             *error = "the stream carries more bytes than the offer";
@@ -1514,6 +1829,7 @@ bool FileReceiver::write(const uint8_t* data, size_t size, std::string* error) {
     const uint8_t* cursor = data;
     size_t left = size;
     while (left > 0) {
+        if (impl.is_cancelled()) { if (error) *error = "file receive was cancelled"; return false; }
         const DWORD want = static_cast<DWORD>(std::min<size_t>(left, kIoChunk));
         DWORD written = 0;
         if (!WriteFile(impl.file, cursor, want, &written, nullptr) || written == 0) {
@@ -1523,7 +1839,7 @@ bool FileReceiver::write(const uint8_t* data, size_t size, std::string* error) {
             }
             return false;
         }
-        if (!impl.hash.update(cursor, written)) {
+        if (!impl.hash->update(cursor, written)) {
             if (error) {
                 *error = "SHA-256 failed";
             }
@@ -1538,16 +1854,22 @@ bool FileReceiver::write(const uint8_t* data, size_t size, std::string* error) {
 
 bool FileReceiver::finish(std::string& final_path, std::string* error) {
     Impl& impl = *impl_;
+    std::lock_guard operation(impl.operation);
     final_path.clear();
-    if (impl.file == INVALID_HANDLE_VALUE) {
+    if (impl.file == INVALID_HANDLE_VALUE || impl.cleanup_requested) {
         if (error) {
             *error = "the receiver is not open";
         }
         return false;
     }
+    Impl::Call call(impl);
+    if (impl.is_cancelled()) {
+        (void)impl.cleanup_locked(true);
+        if (error) *error = "file receive was cancelled";
+        return false;
+    }
     if (impl.received != impl.size) {
-        CloseHandle(impl.file);
-        impl.file = INVALID_HANDLE_VALUE;
+        (void)impl.cleanup_locked(true);
         if (error) {
             *error = "the stream ended at " + std::to_string(impl.received) + " of " +
                      std::to_string(impl.size) + " bytes";
@@ -1555,63 +1877,94 @@ bool FileReceiver::finish(std::string& final_path, std::string* error) {
         return false;
     }
     std::array<uint8_t, 32> digest{};
-    if (!impl.hash.finish(digest)) {
-        CloseHandle(impl.file);
-        impl.file = INVALID_HANDLE_VALUE;
-        DeleteFileW(long_path(impl.part_path).c_str());
-        DeleteFileW(long_path(impl.sidecar_path).c_str());
+    if (!impl.hash->finish(digest)) {
+        impl.discard_required = true;
+        (void)impl.cleanup_locked(false);
         if (error) {
             *error = "SHA-256 failed";
         }
         return false;
     }
     if (digest != impl.digest) {
-        CloseHandle(impl.file);
-        impl.file = INVALID_HANDLE_VALUE;
-        DeleteFileW(long_path(impl.part_path).c_str());
-        DeleteFileW(long_path(impl.sidecar_path).c_str());
+        impl.discard_required = true;
+        (void)impl.cleanup_locked(false);
         if (error) {
             *error = "the received bytes do not match the offered SHA-256";
         }
         return false;
     }
     if (!FlushFileBuffers(impl.file)) {
-        CloseHandle(impl.file);
-        impl.file = INVALID_HANDLE_VALUE;
+        (void)impl.cleanup_locked(true);
         if (error) {
             *error = "cannot flush the received file";
         }
         return false;
     }
-    CloseHandle(impl.file);
+    if (!CloseHandle(impl.file)) {
+        (void)impl.cleanup_locked(true);
+        if (error) *error = "cannot close the received file";
+        return false;
+    }
     impl.file = INVALID_HANDLE_VALUE;
+    if (impl.is_cancelled()) {
+        (void)impl.cleanup_locked(true);
+        if (error) *error = "file receive was cancelled";
+        return false;
+    }
     DWORD move_flags = MOVEFILE_WRITE_THROUGH;
     if (impl.overwrite) {
         move_flags |= MOVEFILE_REPLACE_EXISTING;
     }
     if (!MoveFileExW(long_path(impl.part_path).c_str(), long_path(impl.final_path).c_str(),
                      move_flags)) {
+        const auto code = GetLastError();
+        (void)impl.cleanup_locked(true);
         if (error) {
             *error = "cannot move the received file into place (error " +
-                     std::to_string(GetLastError()) + ")";
+                     std::to_string(code) + ")";
         }
         return false;
     }
-    DeleteFileW(long_path(impl.sidecar_path).c_str());
+    impl.published = true;
+    impl.part.removed = true; // The owned part was committed to its final name.
+    (void)impl.cleanup_locked(false);
     final_path = wide_to_utf8(impl.final_path);
     return true;
 }
 
-void FileReceiver::abort(bool keep_partial) {
-    Impl& impl = *impl_;
-    if (impl.file != INVALID_HANDLE_VALUE) {
-        CloseHandle(impl.file);
-        impl.file = INVALID_HANDLE_VALUE;
+bool FileReceiver::abort(bool keep_partial, std::string* error) {
+    return impl_->cleanup(keep_partial, error);
+}
+
+FileCleanupObservation FileReceiver::observe_cleanup() const {
+    return FileCleanupObservation(impl_->result, [impl = impl_] {
+        return impl->cleanup(false); // An existing disposition is read under operation.
+    });
+}
+
+FileCleanupObservation FileReceiver::discard_preserved() {
+    std::lock_guard operation(impl_->operation);
+    FileCleanupStatus status;
+    { std::lock_guard lock(impl_->result->mutex); status = impl_->result->status; }
+    if (!impl_->cleanup_requested || impl_->published || !impl_->preserve) return observe_cleanup();
+    if (!status.complete()) {
+        // Tighten a still-pending disposition before any completion proof.
+        impl_->preserve = false;
+        Impl::Call call(*impl_);
+        (void)impl_->cleanup_locked(false);
+        return observe_cleanup();
     }
-    if (!keep_partial) {
-        DeleteFileW(long_path(impl.part_path).c_str());
-        DeleteFileW(long_path(impl.sidecar_path).c_str());
-    }
+    auto removal = std::make_shared<Impl>();
+    removal->part_path = impl_->part_path; removal->sidecar_path = impl_->sidecar_path;
+    removal->part = impl_->part; removal->sidecar = impl_->sidecar;
+    removal->size = impl_->size; removal->digest = impl_->digest; removal->generation = impl_->generation;
+    removal->result->status.observed = true;
+    removal->result->status.resource = "file_receive_discard";
+    removal->result->status.name = impl_->name;
+    removal->result->status.transfer_id = status.transfer_id;
+    FileCleanupObservation result(removal->result, [removal] { return removal->cleanup(false); });
+    (void)removal->cleanup(false);
+    return result;
 }
 
 uint64_t FileReceiver::received() const {

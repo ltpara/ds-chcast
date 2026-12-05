@@ -3,6 +3,7 @@ package setup
 import (
 	"archive/zip"
 	"encoding/binary"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -381,6 +382,7 @@ func TestSnapshotServiceBinariesRemovesNewReleaseMetadataOnRollback(t *testing.T
 }
 
 func TestInstallRestoresBinariesWhenExtractionFails(t *testing.T) {
+	stubInstallPreflight(t)
 	dir := t.TempDir()
 	root := filepath.Join(dir, "chast")
 	logPath := filepath.Join(dir, "logs", "install.log")
@@ -448,6 +450,10 @@ func TestInstallRestoresBinariesWhenExtractionFails(t *testing.T) {
 }
 
 func TestInstallWritesProgressToLogWhileQuiet(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("successful installation is supported on Windows only")
+	}
+	stubInstallPreflight(t)
 	dir := t.TempDir()
 	root := filepath.Join(dir, "chast")
 	logPath := filepath.Join(dir, "logs", "install.log")
@@ -483,6 +489,10 @@ func TestInstallWritesProgressToLogWhileQuiet(t *testing.T) {
 }
 
 func TestInstallLogStaysOutsideTheInstallRoot(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("successful installation is supported on Windows only")
+	}
+	stubInstallPreflight(t)
 	dir := t.TempDir()
 	root := filepath.Join(dir, "chast")
 	logPath := filepath.Join(dir, "logs", "install.log")
@@ -492,7 +502,7 @@ func TestInstallLogStaysOutsideTheInstallRoot(t *testing.T) {
 	if err := Install(payload, Options{Root: root, Quiet: true, LogPath: logPath}); err != nil {
 		t.Fatalf("Install: %v", err)
 	}
-	if inside(logPath, root) {
+	if insideInstallRoot(logPath, root) {
 		t.Fatalf("log path %s is inside the install root %s", logPath, root)
 	}
 	if _, err := os.Stat(logPath); err != nil {
@@ -539,5 +549,155 @@ func TestRemoveTreeDeletesRoot(t *testing.T) {
 	}
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
 		t.Fatalf("root still exists: %v", err)
+	}
+}
+
+func writeTestRecoveryRecord(t *testing.T, root string, files, shortcut string) string {
+	t.Helper()
+	record := map[string]any{"version": 1, "root": root,
+		"files":        map[string]any{"directory": files},
+		"registration": map[string]any{"shortcut": map[string]any{"directory": shortcut}}}
+	encoded, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.CreateTemp(root, recoveryRecordPattern)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Write(encoded); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return file.Name()
+}
+
+func mkdirWithFile(t *testing.T, dir string) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "000000"), []byte("saved"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestRemoveObsoleteInstallRecovery(t *testing.T) {
+	fixture := t.TempDir()
+	root := filepath.Join(fixture, "installed")
+	filesBackup := mkdirWithFile(t, filepath.Join(root, installBackupPrefix+"files"))
+	shortcut := mkdirWithFile(t, filepath.Join(root, installBackupPrefix+"shortcut"))
+	orphan := mkdirWithFile(t, filepath.Join(root, installBackupPrefix+"interrupted"))
+	// A tampered record must not remove anything but installer backups.
+	foreign := mkdirWithFile(t, filepath.Join(fixture, "documents"))
+	unrelated := mkdirWithFile(t, filepath.Join(root, "data"))
+	records := []string{
+		writeTestRecoveryRecord(t, root, filesBackup, shortcut),
+		writeTestRecoveryRecord(t, root, "", ""),
+	}
+	pending := pendingInstallRecovery(root)
+	if len(pending) != 2 {
+		t.Fatalf("pending records = %v", pending)
+	}
+	if !hasOrphanedInstallBackups(root) {
+		t.Fatal("orphaned backup not detected")
+	}
+	if err := removeObsoleteInstallRecovery(root, pending); err != nil {
+		t.Fatal(err)
+	}
+	for _, removed := range append([]string{filesBackup, shortcut, orphan}, records...) {
+		if _, err := os.Lstat(removed); !os.IsNotExist(err) {
+			t.Fatalf("obsolete recovery data kept: %s (%v)", removed, err)
+		}
+	}
+	for _, kept := range []string{foreign, unrelated} {
+		if _, err := os.Stat(filepath.Join(kept, "000000")); err != nil {
+			t.Fatalf("cleanup removed %s: %v", kept, err)
+		}
+	}
+	if len(pendingInstallRecovery(root)) != 0 || hasOrphanedInstallBackups(root) {
+		t.Fatal("recovery data still pending after cleanup")
+	}
+}
+
+func TestRecoveryCleanupKeepsUnverifiedBackups(t *testing.T) {
+	for _, foreignName := range []string{"documents", installBackupPrefix + "other-install"} {
+		t.Run(foreignName, func(t *testing.T) {
+			fixture := t.TempDir()
+			root := filepath.Join(fixture, "installed")
+			owned := mkdirWithFile(t, filepath.Join(root, installBackupPrefix+"owned"))
+			foreign := mkdirWithFile(t, filepath.Join(fixture, "temp", foreignName))
+			record := writeTestRecoveryRecord(t, root, owned, foreign)
+			if err := removeObsoleteInstallRecovery(root, []string{record}); err == nil {
+				t.Fatal("unverified external backup was silently accepted")
+			}
+			for _, kept := range []string{filepath.Join(foreign, "000000"), record} {
+				if _, err := os.Stat(kept); err != nil {
+					t.Fatalf("unverified recovery data removed: %s %v", kept, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRecoveryCleanupRejectsForeignRecord(t *testing.T) {
+	fixture := t.TempDir()
+	root := mkdirWithFile(t, filepath.Join(fixture, "installed"))
+	other := mkdirWithFile(t, filepath.Join(fixture, "other"))
+	foreign := mkdirWithFile(t, filepath.Join(other, installBackupPrefix+"owned"))
+	record := writeTestRecoveryRecord(t, other, foreign, "")
+	if err := removeObsoleteInstallRecovery(root, []string{record}); err == nil {
+		t.Fatal("foreign record accepted")
+	}
+	if _, err := os.Stat(record); err != nil {
+		t.Fatal("foreign recovery record removed")
+	}
+	if _, err := os.Stat(filepath.Join(foreign, "000000")); err != nil {
+		t.Fatal("foreign backup removed")
+	}
+}
+
+func TestInstallBackupRelocateMovesSavedCopies(t *testing.T) {
+	fixture := t.TempDir()
+	original := filepath.Join(fixture, "chast.lnk")
+	if err := os.WriteFile(original, []byte("old shortcut"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	temporary := filepath.Join(fixture, "temp")
+	if err := os.Mkdir(temporary, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	backup, err := snapshotFilesAt([]string{original}, temporary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(fixture, "installed")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	previous := backup.dir
+	if err := backup.relocate(root); err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(backup.dir) != root || !strings.HasPrefix(filepath.Base(backup.dir), installBackupPrefix) {
+		t.Fatalf("backup not moved below the root: %s", backup.dir)
+	}
+	if _, err := os.Stat(previous); !os.IsNotExist(err) {
+		t.Fatalf("temporary backup kept: %v", err)
+	}
+	if body, err := os.ReadFile(backup.files[0].saved); err != nil || string(body) != "old shortcut" ||
+		filepath.Dir(backup.files[0].saved) != backup.dir {
+		t.Fatalf("relocated copy = %q, %v (%s)", body, err, backup.files[0].saved)
+	}
+	// Nothing was saved for an absent file, so there is nothing to move.
+	empty, err := snapshotFiles([]string{filepath.Join(fixture, "missing.lnk")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := empty.relocate(root); err != nil || empty.dir != "" {
+		t.Fatalf("empty backup relocation = %q, %v", empty.dir, err)
 	}
 }

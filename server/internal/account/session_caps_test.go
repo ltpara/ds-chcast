@@ -59,6 +59,21 @@ func TestSessionPermissionCapIntersectsDevicePolicy(t *testing.T) {
 	if admission.PermissionCeiling != 0x0001 {
 		t.Fatalf("intersection = %#x, want 0x1", admission.PermissionCeiling)
 	}
+	// Nonzero layers with no shared bits must remain a deny-all ceiling;
+	// zero must not be confused with the persisted "remove cap" sentinel.
+	if _, err := store.SetDevicePolicy("devbox", DevicePolicyOpen, 0x0004, nil, nil, "root"); err != nil {
+		t.Fatal(err)
+	}
+	admission, err = store.CheckDeviceAdmission("devbox", alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if admission.PermissionCeiling != 0 || !admission.PermissionCeilingSet {
+		t.Fatalf("disjoint ceilings must deny all permissions: %+v", admission)
+	}
+	if _, err := store.SetDevicePolicy("devbox", DevicePolicyOpen, 0x0005, nil, nil, "root"); err != nil {
+		t.Fatal(err)
+	}
 	admission, err = store.CheckDeviceAdmission("devbox", bob.ID)
 	if err != nil {
 		t.Fatalf("bob admission: %v", err)

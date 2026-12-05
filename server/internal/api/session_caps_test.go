@@ -115,6 +115,20 @@ func TestAccountSessionCapEndpoint(t *testing.T) {
 	if got := permissionsOf(bob); got != 0xffffffff {
 		t.Fatalf("uncapped ticket permissions = %#x", got)
 	}
+	// Neither layer allows the other's bits. The signed ticket must carry
+	// zero capabilities instead of treating the intersection as uncapped.
+	if _, err := s.Accounts.SetDevicePolicy("devbox", "open", 4, nil, nil, "root"); err != nil {
+		t.Fatal(err)
+	}
+	if got := permissionsOf(alice); got != 0 {
+		t.Fatalf("disjoint ceilings widened signed permissions = %#x, want 0", got)
+	}
+	if got := permissionsOf(bob); got != 4 {
+		t.Fatalf("device-only ceiling = %#x, want 4", got)
+	}
+	if _, err := s.Accounts.SetDevicePolicy("devbox", "open", 0, nil, nil, "root"); err != nil {
+		t.Fatal(err)
+	}
 
 	if status, body := request(t, http.MethodPost, s.URL+"/v1/accounts/alice/permissions",
 		`{"permission_ceiling":0}`, alice); status != http.StatusOK {

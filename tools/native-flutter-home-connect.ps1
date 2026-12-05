@@ -387,6 +387,64 @@ public static class FlutterHomeInput {
 }
 '@
 
+Add-Type -AssemblyName Accessibility
+Add-Type -ReferencedAssemblies ([Accessibility.IAccessible].Assembly.Location) @'
+using System;
+using System.Runtime.InteropServices;
+using Accessibility;
+public static class FlutterHomeFields {
+    [DllImport("oleacc.dll")]
+    private static extern int AccessibleObjectFromWindow(IntPtr window, uint id,
+        ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IAccessible accessible);
+    [DllImport("oleacc.dll")]
+    private static extern int AccessibleChildren(IAccessible parent, int start, int count,
+        [Out, MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 2)] object[] children, out int obtained);
+    public sealed class Field {
+        internal IAccessible Accessible;
+        internal object Child;
+        public string Value { get { return Accessible.get_accValue(Child) ?? ""; } }
+        public bool Focused { get { return (Convert.ToInt32(Accessible.get_accState(Child)) & 4) != 0; } }
+    }
+    private static Field Match(IAccessible accessible, object child, int x, int y) {
+        if (Convert.ToInt32(accessible.get_accRole(child)) != 0x2A) return null;
+        int left, top, width, height;
+        accessible.accLocation(out left, out top, out width, out height, child);
+        if (width <= 0 || height <= 0 || x < left || x >= left + width || y < top || y >= top + height)
+            return null;
+        return new Field { Accessible = accessible, Child = child };
+    }
+    private static Field Walk(IAccessible accessible, int x, int y, int depth, ref int remaining) {
+        if (depth > 40 || --remaining < 0) return null;
+        var own = Match(accessible, 0, x, y);
+        if (own != null) return own;
+        int count = Math.Min(accessible.accChildCount, remaining);
+        if (count <= 0) return null;
+        var children = new object[count];
+        int obtained;
+        if (AccessibleChildren(accessible, 0, count, children, out obtained) < 0) return null;
+        for (int i = 0; i < obtained; ++i) {
+            var nested = children[i] as IAccessible;
+            if (nested == null && children[i] != null) {
+                try { nested = accessible.get_accChild(children[i]) as IAccessible; }
+                catch (COMException) { }
+            }
+            var found = nested != null ? Walk(nested, x, y, depth + 1, ref remaining)
+                                      : Match(accessible, children[i], x, y);
+            if (found != null) return found;
+        }
+        return null;
+    }
+    public static Field Find(IntPtr view, int x, int y) {
+        var iid = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+        IAccessible root;
+        int status = AccessibleObjectFromWindow(view, 0xFFFFFFFC, ref iid, out root);
+        if (status < 0) Marshal.ThrowExceptionForHR(status);
+        int remaining = 4096;
+        return root == null ? null : Walk(root, x, y, 0, ref remaining);
+    }
+}
+'@
+
 function Capture-Window([IntPtr]$Window, [string]$Path) {
     $rect = New-Object FlutterHomeInput+Rect
     if (-not [FlutterHomeInput]::GetWindowRect($Window, [ref]$rect)) {
@@ -436,13 +494,54 @@ function Send-Click([IntPtr]$Window, [int]$X, [int]$Y) {
     [void][FlutterHomeInput]::SendMessageW($Window, 0x0202, [IntPtr]::Zero, $point)
 }
 
-function Send-Text([IntPtr]$Window, [string]$Text) {
+function Get-EditField([IntPtr]$Window, [int]$X, [int]$Y) {
+    $point = New-Object FlutterHomeInput+Point
+    $point.X = $X
+    $point.Y = $Y
+    if (-not [FlutterHomeInput]::ClientToScreen($Window, [ref]$point)) {
+        throw 'Could not locate the Flutter credential field.'
+    }
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    do {
+        $field = [FlutterHomeFields]::Find($Window, $point.X, $point.Y)
+        if ($null -ne $field) { return $field }
+        Start-Sleep -Milliseconds 50
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'The Flutter credential field was not exposed through MSAA accessibility.'
+}
+
+function Send-VerifiedText([IntPtr]$Window, [int]$X, [int]$Y, [string]$Text) {
+    $field = Get-EditField $Window $X $Y
+    Send-Click $Window $X $Y
+    $deadline = [DateTime]::UtcNow.AddSeconds(3)
+    while (-not $field.Focused -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 20
+    }
+    if (-not $field.Focused -or $field.Value -ne '') {
+        throw 'The empty Flutter credential field did not become focused before input.'
+    }
+    $prefix = ''
     foreach ($character in $Text.ToCharArray()) {
         if ([int]$character -gt 127) {
             throw 'The native Flutter acceptance input only supports ASCII credentials.'
         }
         [void][FlutterHomeInput]::SendMessageW($Window, 0x0102, [IntPtr][int]$character, [IntPtr]::Zero)
+        $prefix += $character
+        # WM_CHAR returns before Flutter has acknowledged the editing update.
+        # Read back each prefix so a focus change or stale engine state cannot
+        # silently discard characters and submit a different credential.
+        $deadline = [DateTime]::UtcNow.AddSeconds(2)
+        do {
+            $prefixMatched = [string]::Equals($field.Value, $prefix,
+                [StringComparison]::Ordinal)
+            if ($prefixMatched) { break }
+            Start-Sleep -Milliseconds 20
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if (-not $prefixMatched -or -not $field.Focused) {
+            throw 'Flutter credential input was not acknowledged exactly; no connection was submitted.'
+        }
     }
+    return [ordered]@{ expected_length = $Text.Length; exact_value_confirmed = $true }
 }
 
 $deadline = [DateTime]::UtcNow.AddSeconds(20)
@@ -490,10 +589,14 @@ if (-not $UseExistingCredentials) {
 # Target the Flutter HWND directly. SendKeys can silently type into another
 # foreground/topmost application and falsely report a submitted connection.
 if (-not $UseExistingCredentials) {
-    Send-Click $viewHandle 664 167
-    Send-Text $viewHandle $PeerId
-    Send-Click $viewHandle 664 229
-    Send-Text $viewHandle $token
+    $addressEvidence = Send-VerifiedText $viewHandle 664 167 $PeerId
+    $tokenEvidence = Send-VerifiedText $viewHandle 664 229 $token
+    [ordered]@{
+        method = 'HWND WM_CHAR input with MSAA focus and exact prefix acknowledgement'
+        address = $addressEvidence
+        token = $tokenEvidence
+    } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath `
+        (Join-Path $ArtifactDirectory 'flutter-home-input-verification.json') -Encoding UTF8
     Capture-Window $homeWindow (Join-Path $ArtifactDirectory 'flutter-home-filled.png')
 }
 function Get-SessionTabCount {

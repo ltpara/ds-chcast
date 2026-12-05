@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$PostgresBin,
-    [ValidateRange(0, 65535)][int]$Port = 0
+    [ValidateRange(0, 65535)][int]$Port = 0,
+    [string]$TestPattern = 'Test(Postgres|PermissionRegression)'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -77,7 +78,7 @@ try {
     Invoke-PgTool 'psql' @('--no-password', '-X', '--dbname', $env:CHAST_TEST_POSTGRES_DSN, '-c', 'SELECT version();') `
         > (Join-Path $runRoot 'version.txt')
     Write-Host "Running PostgreSQL acceptance on 127.0.0.1:$Port; logs: $runRoot"
-    & go test ./internal/account ./internal/registry ./internal/api -run 'Test(Postgres|PermissionRegression)' -count=1 -timeout 5m -json > $testLog
+    & go test ./internal/account ./internal/registry ./internal/api -run $TestPattern -count=1 -timeout 5m -json > $testLog
     $testExit = $LASTEXITCODE
     $events = @(Get-Content -LiteralPath $testLog | ForEach-Object { $_ | ConvertFrom-Json })
     $passed = @($events | Where-Object { $_.Action -eq 'pass' -and $_.Test -and $_.Test -notmatch '/' })

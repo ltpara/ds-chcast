@@ -91,6 +91,14 @@ func runHost(args []string) error {
 	recordingQueue := fs.String("recording-queue", "", "directory of durable host MP4 upload task manifests")
 	uploadRecordings := fs.Bool("upload-recordings", false, "explicitly upload host recordings; disabled by default")
 	policyState := fs.String("policy-state", "", "machine file that caches the server device policy; shared with chast-host as its managed marker")
+	accessIssuer := fs.String("access-issuer", "", "administrator-pinned access-ticket issuer for control policies")
+	// Pins are validated after parsing: a bad pin only disables control-policy
+	// delivery (chast-host verifies role policies itself) instead of exiting.
+	var accessPins []string
+	fs.Func("access-pin", "pin an access-ticket kid:base64url-public-key; repeat during rotation (at most 9 distinct kids)", func(value string) error {
+		accessPins = append(accessPins, value)
+		return nil
+	})
 	policyAck := fs.String("policy-ack", "", "machine file chast-host writes after accepting a policy version; the agent signs the server receipt from it")
 	liveState := fs.String("live-state", "", "machine file chast-host writes with active viewer connections and disconnect receipts; the agent signs snapshots and keeps commands in <file>.commands")
 	listen := fs.String("listen", "[::]:14434", "public-facing UDP address of this agent (dual-stack where available)")
@@ -149,6 +157,12 @@ func runHost(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	accessKeys, err := agent.ParseAccessPins(accessPins)
+	if err != nil {
+		log.Warn("control-policy delivery disabled: invalid --access-pin; fix the access pins", "error", err)
+		*accessIssuer, accessKeys = "", nil
+	}
+
 	// Stdout carries machine events for the tray. Registration and path
 	// changes are dropped until the ready snapshot is written, so an embedding
 	// UI never sees a partial state.
@@ -181,6 +195,8 @@ func runHost(args []string) error {
 		RecordingQueue:            *recordingQueue,
 		UploadRecordings:          *uploadRecordings,
 		PolicyState:               *policyState,
+		AccessIssuer:              *accessIssuer,
+		AccessKeys:                accessKeys,
 		PolicyAck:                 *policyAck,
 		LiveState:                 *liveState,
 		ListenAddr:                *listen,

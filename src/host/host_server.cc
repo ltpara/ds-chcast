@@ -30,6 +30,8 @@
 #include "chast/com_ptr.h"
 #include "chast/desktop.h"
 #include "host/desktop_stream.h"
+#include "host/shared_wallpaper.h"
+#include "host/file_send_cleanup.h"
 #include "chast/user_context.h"
 #include "host/display_selection.h"
 #include "host/display_topology.h"
@@ -76,17 +78,7 @@ private:
 HostRecordingOptions make_recording_options(
     const HostSettings& settings,
     const std::function<void(const std::string&)>& log) {
-    HostRecordingOptions options{settings.record_incoming, settings.record_directory, log};
-    if (settings.upload_recordings) {
-        const std::string queue = settings.recording_upload_queue;
-        options.segment_finalized = [queue, log](const HostRecordingSegment& segment) {
-            std::string error;
-            if (!enqueue_host_recording_upload(queue, segment, &error) && log) {
-                log("host recording archive queue failed for " + segment.path + ": " + error);
-            }
-        };
-    }
-    return options;
+    return make_host_recording_options(settings, log);
 }
 
 UINT scaled_helper_dimension(UINT dimension, UINT percent) {
@@ -256,6 +248,46 @@ private:
 };
 }
 
+struct HostCleanupLedger {
+    struct Entry {
+        HostResourceCleanup resource;
+        ClipboardWorker::Cancellation clipboard;
+        // Retries input a desktop switch left on another desktop. Holds the
+        // stopped injector, which is the only owner of that state.
+        std::function<InputCleanupStatus()> input_retry;
+        std::vector<ClipboardFileChannel::Cancellation> clipboard_files;
+        std::vector<MediaCleanupObservation> media;
+        std::vector<std::shared_ptr<IElevationTask>> elevation;
+        std::vector<SharedWallpaper::Observation> wallpaper;
+        std::vector<DisplayCleanupObservation> displays;
+        std::vector<FileCleanupObservation> file_receivers;
+        std::vector<FileCleanupObservation> file_sources;
+        bool complete() const {
+            return !resource.block_input_pending && !resource.input_pending &&
+                !resource.transport_pending && clipboard.complete() &&
+                std::all_of(clipboard_files.begin(), clipboard_files.end(),
+                    [](const auto& cancellation) { return cancellation.complete(); }) &&
+                std::all_of(media.begin(), media.end(), [](const auto& observation) { return observation.complete(); }) &&
+                std::all_of(elevation.begin(), elevation.end(), [](const auto& task) { return task->cleanup_status().complete(); }) &&
+                std::all_of(wallpaper.begin(), wallpaper.end(), [](const auto& observation) { return observation.complete(); }) &&
+                std::all_of(displays.begin(), displays.end(), [](const auto& observation) { return observation.complete(); }) &&
+                std::all_of(file_receivers.begin(), file_receivers.end(), [](const auto& observation) { return observation.complete(); }) &&
+                std::all_of(file_sources.begin(), file_sources.end(), [](const auto& observation) { return observation.complete(); });
+        }
+    };
+    std::mutex mutex;
+    std::map<uint64_t, Entry> entries;
+    std::chrono::steady_clock::time_point next_input_retry{};
+    // Normal cleanup need not wait for a UI/receipt consumer to query it.
+    void prune_locked() {
+        for (auto it = entries.begin(); it != entries.end();) {
+            if (it->second.complete())
+                it = entries.erase(it);
+            else ++it;
+        }
+    }
+};
+
 // Defined here, where the audio pipeline types are complete: the header only
 // forward-declares them, so an inline constructor would need their destructors
 // in every translation unit that includes it.
@@ -263,7 +295,10 @@ HostServer::HostServer(HostServerConfig config)
     : config_(std::move(config)), settings_(config_.settings),
       session_auto_disconnect_minutes_(settings_.auto_disconnect_minutes),
       next_session_auto_disconnect_minutes_(settings_.auto_disconnect_minutes),
-      strategy_locked_preferences_(settings_.managed_locked_preferences) {}
+      strategy_locked_preferences_(settings_.managed_locked_preferences) {
+    cleanup_ledger_ = std::make_shared<HostCleanupLedger>();
+    wallpaper_pool_ = std::make_shared<SharedWallpaper>();
+}
 
 // Coordination between a listener and its per-viewer workers. The listener
 // owns the object; workers hold the same shared_ptr. All fields are guarded by
@@ -1481,6 +1516,8 @@ bool HostServer::open_session(std::string* error) {
     quic.dry_run_input = config_.dry_run_input;
     quic.dry_run_input_observer = config_.dry_run_input_observer;
     quic.input_release_trace = config_.input_release_trace;
+    quic.dry_run_input_api_result_provider = config_.dry_run_input_api_result_provider;
+    quic.dry_run_input_desktop_provider = config_.dry_run_input_desktop_provider;
     // The one-shot tool reports a refused password instead of waiting for the
     // next viewer; the interactive host keeps listening.
     quic.stop_after_denial = config_.serve_once;
@@ -1611,6 +1648,26 @@ HostSecurity::Config HostServer::security_config(const std::string& fingerprint)
 }
 
 ClientAuthResult HostServer::authenticate_client(const ClientRequest& request) {
+    // Input left on another desktop by a desktop switch may be releasable
+    // now; give it that chance before deciding on this admission.
+    retry_input_cleanup(true);
+    bool input_cleanup_pending = false;
+    {
+        std::lock_guard lock(cleanup_ledger_->mutex);
+        input_cleanup_pending =
+            std::any_of(cleanup_ledger_->entries.begin(), cleanup_ledger_->entries.end(),
+                        [](const auto& entry) { return entry.second.resource.input_pending; });
+    }
+    // Unresolved input refuses every session that has an input surface. A
+    // control-only mode (files, terminal, camera, port forwarding) cannot
+    // inject or block input, so it neither worsens nor hides that state.
+    if (input_cleanup_pending && request.mode == SessionMode::Desktop) {
+        ClientAuthResult denied;
+        denied.action = ClientAuthAction::Deny;
+        denied.denial = AccessDenial::Declined;
+        denied.reason = "previous input cleanup is unresolved";
+        return denied;
+    }
     ClientAuthResult auth;
     const bool strategy_allowed =
         registry_ ? registry_->strategy_admission_allowed.load()
@@ -1653,10 +1710,15 @@ ClientAuthResult HostServer::authenticate_client(const ClientRequest& request) {
         managed_session_ = pending_security_.via_access_ticket;
         ticket_key_id_ = pending_security_.ticket_key_id;
         ticket_policy_version_ = pending_security_.ticket_policy_version;
+        ticket_subject_=pending_security_.ticket_subject;
+        ticket_control_role_revision_=pending_security_.ticket_control_role_revision;
     }
     const std::string from =
         request.peer_address.empty() ? std::string("an unknown address") : request.peer_address;
     auth.permissions = pending_security_.permissions;
+    // The mode already excludes these; keep the admission above honest even
+    // if a mode's permission set ever grows.
+    if (input_cleanup_pending) auth.permissions &= ~(kPermissionInput | kPermissionBlockInput);
     approved_permissions_ = 0;
     lease_stripped_input_ = false;
     // A refused Hello must not take the control lease with it.
@@ -1715,7 +1777,7 @@ ClientApproval HostServer::approve_client(const ClientRequest& request) {
                            ? ClientApprovalMethod::Click
                            : ClientApprovalMethod::NoPassword;
     annotated.device_proof = pending_security_.request_trust;
-    const ClientApproval approval = config_.approve_client(annotated);
+    ClientApproval approval = config_.approve_client(annotated);
     const std::string from =
         request.peer_address.empty() ? std::string("an unknown address") : request.peer_address;
     if (!approval.allow) {
@@ -1734,6 +1796,18 @@ ClientApproval HostServer::approve_client(const ClientRequest& request) {
         // transport is about to refuse.
         log("the viewer from " + from + " left while waiting for approval");
         return ClientApproval{};
+    }
+    if (pending_security_.via_access_ticket && security_) {
+        uint32_t role_ceiling=0;
+        std::string role_error;
+        if (!security_->control_role_allows(pending_security_.ticket_subject,
+                                            pending_security_.ticket_control_role_revision,
+                                            &role_ceiling,&role_error)) {
+            approval.allow=false;approval.permissions=0;
+            log("the managed role changed while approval was pending: "+role_error);
+            return approval;
+        }
+        approval.permissions&=role_ceiling;
     }
     // The trust list and a spent temporary password are committed only now:
     // a refused approval is a denial, not a login.
@@ -1890,6 +1964,288 @@ bool HostServer::disconnect_viewer(uint64_t id) {
     return true;
 }
 
+std::vector<HostResourceCleanup> HostServer::resource_cleanup() const {
+    // This only polls existing guardians; it never invokes display writes.
+    if (registry_) (void)registry_->display_topologies.status();
+    std::vector<HostResourceCleanup> result;
+    std::lock_guard lock(cleanup_ledger_->mutex);
+    for (auto it = cleanup_ledger_->entries.begin(); it != cleanup_ledger_->entries.end();) {
+        auto& entry = it->second;
+        entry.resource.clipboard_pending = !entry.clipboard.complete();
+        entry.resource.clipboard_files_pending = std::any_of(entry.clipboard_files.begin(), entry.clipboard_files.end(),
+            [](const auto& cancellation) { return !cancellation.complete(); });
+        entry.resource.media.clear();
+        for (const auto& observation : entry.media) entry.resource.media.push_back(observation.status());
+        entry.resource.media_pending = std::any_of(entry.resource.media.begin(), entry.resource.media.end(),
+            [](const auto& result) { return !result.complete(); });
+        entry.resource.elevation.clear();
+        for (const auto& task : entry.elevation) entry.resource.elevation.push_back(task->cleanup_status());
+        entry.resource.elevation_pending = std::any_of(entry.resource.elevation.begin(), entry.resource.elevation.end(),
+            [](const auto& result) { return !result.complete(); });
+        entry.resource.wallpaper.clear();
+        for (const auto& observation : entry.wallpaper) entry.resource.wallpaper.push_back(observation.status());
+        entry.resource.wallpaper_pending = std::any_of(entry.resource.wallpaper.begin(), entry.resource.wallpaper.end(),
+            [](const auto& result) { return !result.complete(); });
+        entry.resource.displays.clear();
+        for (const auto& observation : entry.displays) entry.resource.displays.push_back(observation.status());
+        entry.resource.display_pending = std::any_of(entry.resource.displays.begin(), entry.resource.displays.end(),
+            [](const auto& result) { return !result.complete(); });
+        entry.resource.file_receivers.clear();
+        for (const auto& observation : entry.file_receivers) entry.resource.file_receivers.push_back(observation.status());
+        entry.resource.file_receive_pending = std::any_of(entry.resource.file_receivers.begin(), entry.resource.file_receivers.end(),
+            [](const auto& result) { return !result.complete(); });
+        entry.resource.file_sources.clear();
+        for (const auto& observation : entry.file_sources) entry.resource.file_sources.push_back(observation.status());
+        entry.resource.file_source_pending = std::any_of(entry.resource.file_sources.begin(), entry.resource.file_sources.end(),
+            [](const auto& result) { return !result.complete(); });
+        if (entry.complete()) {
+            it = cleanup_ledger_->entries.erase(it);
+        } else {
+            result.push_back(entry.resource);
+            ++it;
+        }
+    }
+    return result;
+}
+
+void HostServer::record_block_input_cleanup(bool pending) {
+    if (!cleanup_connection_id_) return;
+    std::lock_guard lock(cleanup_ledger_->mutex);
+    cleanup_ledger_->prune_locked();
+    if (!pending && !cleanup_ledger_->entries.contains(cleanup_connection_id_)) return;
+    auto& entry = cleanup_ledger_->entries[cleanup_connection_id_];
+    entry.resource.connection_id = cleanup_connection_id_;
+    entry.resource.subject = pending_security_.ticket_subject;
+    entry.resource.control_role_revision = pending_security_.ticket_control_role_revision;
+    entry.resource.block_input_pending = pending;
+    if (entry.complete())
+        cleanup_ledger_->entries.erase(cleanup_connection_id_);
+}
+
+void HostServer::record_input_cleanup(const InputCleanupStatus& status,
+                                      std::function<InputCleanupStatus()> retry) {
+    if (!cleanup_connection_id_) return;
+    std::lock_guard lock(cleanup_ledger_->mutex);
+    cleanup_ledger_->prune_locked();
+    if (status.complete() && !cleanup_ledger_->entries.contains(cleanup_connection_id_)) return;
+    auto& entry = cleanup_ledger_->entries[cleanup_connection_id_];
+    entry.resource.connection_id = cleanup_connection_id_;
+    entry.resource.subject = pending_security_.ticket_subject;
+    entry.resource.control_role_revision = pending_security_.ticket_control_role_revision;
+    entry.resource.input_pending = !status.complete();
+    entry.resource.input = status;
+    // Only state abandoned on another desktop is retried later. A key-up the
+    // OS refused on this desktop already had its bounded retries in stop().
+    entry.input_retry = !status.complete() && status.thread_joined && status.effects_known &&
+            status.abandoned_desktop_states != 0
+        ? std::move(retry) : std::function<InputCleanupStatus()>{};
+    if (entry.complete())
+        cleanup_ledger_->entries.erase(cleanup_connection_id_);
+}
+
+void HostServer::record_transport_cleanup(const QuicTransportCleanupStatus& status) {
+    if (!cleanup_connection_id_) return;
+    std::lock_guard lock(cleanup_ledger_->mutex);
+    cleanup_ledger_->prune_locked();
+    if (status.complete() && !cleanup_ledger_->entries.contains(cleanup_connection_id_)) return;
+    auto& entry = cleanup_ledger_->entries[cleanup_connection_id_];
+    entry.resource.connection_id = cleanup_connection_id_;
+    entry.resource.subject = pending_security_.ticket_subject;
+    entry.resource.control_role_revision = pending_security_.ticket_control_role_revision;
+    entry.resource.transport_pending = !status.complete();
+    entry.resource.transport = status;
+    if (entry.complete()) cleanup_ledger_->entries.erase(cleanup_connection_id_);
+}
+
+std::unique_ptr<IDxgiCapturer> HostServer::track_media_capture(std::unique_ptr<IDxgiCapturer> capture) {
+    if (capture) {
+        std::erase_if(session_media_cleanup_, [](const auto& observation) { return observation.complete(); });
+        session_media_cleanup_.push_back(DesktopStreamPool::observe_cleanup(*capture));
+    }
+    return capture;
+}
+
+void HostServer::record_media_cleanup() {
+    if (!cleanup_connection_id_) return;
+    const bool complete = std::all_of(session_media_cleanup_.begin(), session_media_cleanup_.end(),
+        [](const auto& observation) { return observation.complete(); });
+    std::lock_guard lock(cleanup_ledger_->mutex);
+    cleanup_ledger_->prune_locked();
+    if (complete && !cleanup_ledger_->entries.contains(cleanup_connection_id_)) return;
+    auto& entry = cleanup_ledger_->entries[cleanup_connection_id_];
+    entry.resource.connection_id = cleanup_connection_id_;
+    entry.resource.subject = pending_security_.ticket_subject;
+    entry.resource.control_role_revision = pending_security_.ticket_control_role_revision;
+    entry.media = session_media_cleanup_;
+    entry.resource.media_pending = !complete;
+    if (entry.complete()) cleanup_ledger_->entries.erase(cleanup_connection_id_);
+}
+
+void HostServer::record_display_cleanup() {
+    if (!cleanup_connection_id_) return;
+    const bool complete = std::all_of(session_display_cleanup_.begin(), session_display_cleanup_.end(),
+        [](const auto& observation) { return observation.complete(); });
+    std::lock_guard lock(cleanup_ledger_->mutex);
+    cleanup_ledger_->prune_locked();
+    if (complete && !cleanup_ledger_->entries.contains(cleanup_connection_id_)) return;
+    auto& entry = cleanup_ledger_->entries[cleanup_connection_id_];
+    entry.resource.connection_id = cleanup_connection_id_;
+    entry.resource.subject = pending_security_.ticket_subject;
+    entry.resource.control_role_revision = pending_security_.ticket_control_role_revision;
+    entry.displays = session_display_cleanup_;
+    entry.resource.display_pending = !complete;
+    if (entry.complete()) cleanup_ledger_->entries.erase(cleanup_connection_id_);
+}
+
+void HostServer::record_file_receive_cleanup() {
+    if (!cleanup_connection_id_) return;
+    const bool complete = std::all_of(session_file_receive_cleanup_.begin(), session_file_receive_cleanup_.end(),
+        [](const auto& observation) { return observation.complete(); });
+    std::lock_guard lock(cleanup_ledger_->mutex);
+    cleanup_ledger_->prune_locked();
+    if (complete && !cleanup_ledger_->entries.contains(cleanup_connection_id_)) return;
+    auto& entry = cleanup_ledger_->entries[cleanup_connection_id_];
+    entry.resource.connection_id = cleanup_connection_id_;
+    entry.resource.subject = pending_security_.ticket_subject;
+    entry.resource.control_role_revision = pending_security_.ticket_control_role_revision;
+    entry.file_receivers = session_file_receive_cleanup_;
+    entry.resource.file_receive_pending = !complete;
+    if (entry.complete()) cleanup_ledger_->entries.erase(cleanup_connection_id_);
+}
+
+void HostServer::track_file_source(const std::shared_ptr<FileSendCleanup>& context) {
+    { std::lock_guard lock(file_source_cleanup_mutex_); session_file_sources_.push_back(context); }
+    record_file_source_cleanup();
+}
+void HostServer::record_file_source_cleanup() {
+    if (!cleanup_connection_id_) return;
+    std::vector<FileCleanupObservation> sources;
+    { std::lock_guard lock(file_source_cleanup_mutex_);
+      for (const auto& context : session_file_sources_) sources.push_back(context->observe()); }
+    const bool complete = std::all_of(sources.begin(), sources.end(), [](const auto& value) { return value.complete(); });
+    std::lock_guard lock(cleanup_ledger_->mutex);
+    cleanup_ledger_->prune_locked();
+    if (complete && !cleanup_ledger_->entries.contains(cleanup_connection_id_)) return;
+    auto& entry = cleanup_ledger_->entries[cleanup_connection_id_];
+    entry.resource.connection_id = cleanup_connection_id_;
+    entry.resource.subject = pending_security_.ticket_subject;
+    entry.resource.control_role_revision = pending_security_.ticket_control_role_revision;
+    entry.file_sources = std::move(sources);
+    entry.resource.file_source_pending = !complete;
+    if (entry.complete()) cleanup_ledger_->entries.erase(cleanup_connection_id_);
+}
+void HostServer::update_file_source_deadline() {
+    const auto value = FileSendCleanup::deadline_value(ticket_deadline_);
+    file_source_deadline_ = value;
+    std::lock_guard lock(file_source_cleanup_mutex_);
+    for (const auto& context : session_file_sources_) context->deadline(value);
+}
+void HostServer::close_file_reader() {
+    if (!download_stream_) return;
+    std::string error;
+    if (!download_stream_->close(&error)) log("file source close pending: " + error);
+    download_stream_.reset();
+}
+void HostServer::reap_file_hasher(bool wait) {
+    if (!send_hasher_.joinable()) return;
+    std::shared_ptr<FileSendCleanup> context;
+    { std::lock_guard lock(download_mutex_); context = send_.cleanup; }
+    if (!wait && context && !context->worker_has_finished()) return;
+    send_hasher_.join();
+    if (context) context->worker_joined();
+}
+void HostServer::retire_file_source() {
+    send_hasher_cancel_ = true;
+    std::shared_ptr<FileSendCleanup> context;
+    { std::lock_guard lock(download_mutex_); context = send_.cleanup; send_.file_access_token.reset(); }
+    if (context) context->retire();
+    if (context) session_->release_file_transfer_id(context->observe().status().transfer_id);
+    close_file_reader();
+    reap_file_hasher();
+    record_file_source_cleanup();
+}
+
+void HostServer::retry_input_cleanup(bool force) {
+    std::vector<std::pair<uint64_t, std::function<InputCleanupStatus()>>> retries;
+    std::vector<std::shared_ptr<IElevationTask>> elevation;
+    std::vector<SharedWallpaper::Observation> wallpaper;
+    std::vector<FileCleanupObservation> file_receivers;
+    std::vector<FileCleanupObservation> file_sources;
+    {
+        std::lock_guard lock(cleanup_ledger_->mutex);
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && now < cleanup_ledger_->next_input_retry) return;
+        cleanup_ledger_->next_input_retry = now + std::chrono::seconds(1);
+        for (const auto& [id, entry] : cleanup_ledger_->entries) {
+            if (entry.resource.input_pending && entry.input_retry)
+                retries.emplace_back(id, entry.input_retry);
+            for (const auto& task : entry.elevation) {
+                const auto status = task->cleanup_status();
+                if (status.supported && !status.complete()) elevation.push_back(task);
+            }
+            for (const auto& observation : entry.wallpaper)
+                if (!observation.complete()) wallpaper.push_back(observation);
+            for (const auto& observation : entry.file_receivers)
+                if (!observation.complete()) file_receivers.push_back(observation);
+            for (const auto& observation : entry.file_sources)
+                if (!observation.complete()) file_sources.push_back(observation);
+        }
+    }
+    for (auto& [id, retry] : retries) {
+        // Outside the ledger lock: the retry attaches a short-lived thread to
+        // the input desktop and may call the side-effect observer.
+        const InputCleanupStatus status = retry();
+        {
+            std::lock_guard lock(cleanup_ledger_->mutex);
+            const auto found = cleanup_ledger_->entries.find(id);
+            if (found == cleanup_ledger_->entries.end()) continue;
+            auto& entry = found->second;
+            entry.resource.input = status;
+            entry.resource.input_pending = !status.complete();
+            if (status.complete() || !status.effects_known || status.abandoned_desktop_states == 0)
+                entry.input_retry = {};
+            if (!status.complete()) continue;
+            if (entry.complete())
+                cleanup_ledger_->entries.erase(found);
+        }
+        log("input that connection " + std::to_string(id) +
+            " left on another desktop was released there");
+    }
+    for (const auto& task : elevation) {
+        try { task->cancel(); } catch (...) { log("helper cleanup retry failed"); }
+    }
+    for (const auto& observation : wallpaper) observation.schedule_retry();
+    for (const auto& observation : file_receivers) observation.schedule_retry();
+    for (const auto& observation : file_sources) observation.schedule_retry();
+    { std::lock_guard lock(cleanup_ledger_->mutex); cleanup_ledger_->prune_locked(); }
+}
+
+void HostServer::cancel_elevation_task(bool reset) {
+    auto task = elevation_task_;
+    if (!task) return;
+    if (std::find(session_elevation_cleanup_.begin(), session_elevation_cleanup_.end(), task) == session_elevation_cleanup_.end())
+        session_elevation_cleanup_.push_back(task);
+    try { task->cancel(); } catch (...) { log("elevation cancellation failed; cleanup remains unconfirmed"); }
+    record_elevation_cleanup();
+    if (reset) elevation_task_.reset();
+}
+
+void HostServer::record_elevation_cleanup() {
+    if (!cleanup_connection_id_) return;
+    const bool complete = std::all_of(session_elevation_cleanup_.begin(), session_elevation_cleanup_.end(),
+        [](const auto& task) { return task->cleanup_status().complete(); });
+    std::lock_guard lock(cleanup_ledger_->mutex);
+    cleanup_ledger_->prune_locked();
+    if (complete && !cleanup_ledger_->entries.contains(cleanup_connection_id_)) return;
+    auto& entry = cleanup_ledger_->entries[cleanup_connection_id_];
+    entry.resource.connection_id = cleanup_connection_id_;
+    entry.resource.subject = pending_security_.ticket_subject;
+    entry.resource.control_role_revision = pending_security_.ticket_control_role_revision;
+    entry.elevation = session_elevation_cleanup_;
+    entry.resource.elevation_pending = !complete;
+    if (entry.complete()) cleanup_ledger_->entries.erase(cleanup_connection_id_);
+}
+
 void HostServer::revoke_managed_sessions(const std::string& reason, uint32_t policy_version,
                                          const std::string& kid) {
     if (policy_version == 0 && kid.empty()) {
@@ -1939,6 +2295,43 @@ void HostServer::revoke_managed_sessions(const std::string& reason, uint32_t pol
 
 void HostServer::set_permissions(PermissionMask permissions) {
     set_permissions(status().connection_id, permissions);
+}
+
+bool HostServer::apply_control_policy(const std::vector<uint8_t>& signed_policy, std::string* error) {
+    if (!security_) {if(error)*error="host security is not initialized";return false;}
+    if (!security_->apply_control_policy(signed_policy,error)) return false;
+    if (registry_ && !adopted_) {
+        std::vector<std::shared_ptr<HostServer>> workers;
+        {
+            std::lock_guard lock(registry_->mutex);
+            for(const auto& weak:registry_->workers) if(auto worker=weak.lock()) workers.push_back(std::move(worker));
+        }
+        for(const auto& worker:workers) worker->enforce_control_role_policy();
+    } else {
+        enforce_control_role_policy();
+    }
+    return true;
+}
+
+void HostServer::enforce_control_role_policy() {
+    std::lock_guard action(operator_mutex_);
+    if (stopping_ || disconnect_requested_ || !security_) return;
+    {
+        std::lock_guard lock(status_mutex_);
+        if (status_.state!=HostState::Streaming) return;
+    }
+    std::string subject;
+    std::array<uint8_t,32> revision{};
+    {
+        std::lock_guard lock(ticket_meta_mutex_);
+        if(!managed_session_) return;
+        subject=ticket_subject_;revision=ticket_control_role_revision_;
+    }
+    uint32_t ceiling=0;std::string error;
+    if(!security_->control_role_allows(subject,revision,&ceiling,&error)) {
+        disconnect_requested_=true;
+        log("the server ended this managed session after its control role changed: "+error);
+    }
 }
 
 bool HostServer::set_permissions(uint64_t id, PermissionMask permissions) {
@@ -2086,11 +2479,32 @@ bool HostServer::start_file_download(uint64_t id, const std::string& utf8_path, 
     if (!settings_.allow_file_transfer) {
         return fail("file transfer is disabled in the settings");
     }
+    uint32_t transfer_id;
+    {
+        std::lock_guard lock(download_mutex_);
+        if (!pending_download_path_.empty() || send_.stage == FileSend::Stage::kHashing ||
+            send_.stage == FileSend::Stage::kReady || send_.stage == FileSend::Stage::kOffered ||
+            send_.stage == FileSend::Stage::kSending || send_.stage == FileSend::Stage::kFinishing)
+            return fail("another file is already being sent");
+        transfer_id = allocate_file_send_id();
+    }
+    auto context = std::make_shared<FileSendCleanup>(transfer_id, sanitize_received_name(utf8_path));
+    auto source_call = context->call();
+    context->deadline(file_source_deadline_.load());
+    track_file_source(context);
+    struct PendingSourceGuard {
+        QuicSession* session;
+        uint32_t transfer_id;
+        std::shared_ptr<FileSendCleanup> context;
+        bool queued = false;
+        ~PendingSourceGuard() { if (!queued) { context->retire(); session->release_file_transfer_id(transfer_id); } }
+    } pending_guard{session_.get(), transfer_id, context};
+    auto access_lease = context->access(std::move(file_access_token));
     const std::filesystem::path path = path_from_utf8(utf8_path);
     std::error_code code;
     uintmax_t size = 0;
     {
-        ScopedFileAccess access(file_access_token);
+        ScopedFileAccess access(access_lease ? access_lease->token : std::shared_ptr<void>{});
         if (!access.ok()) return fail("the operator's file access token is unavailable");
         size = std::filesystem::file_size(path, code);
         if (code || !std::filesystem::is_regular_file(path, code) || code)
@@ -2098,14 +2512,19 @@ bool HostServer::start_file_download(uint64_t id, const std::string& utf8_path, 
         // Directory enumeration can expose size/attributes even when the
         // file's DACL denies reading its contents. Refuse the IPC operation
         // immediately instead of deferring that refusal to the hasher.
-        if (file_access_token) {
-            std::ifstream readable(path, std::ios::binary);
-            if (!readable) return fail("the path is not a readable file");
+        if (access_lease) {
+            FileCleanupObservation cleanup;
+            std::string read_error;
+            auto readable = FileReader::open(utf8_path, &read_error, &cleanup, transfer_id);
+            context->add(std::move(cleanup));
+            if (!readable || !readable->close(&read_error)) return fail("the path is not a readable file: " + read_error);
         }
     }
     if (size > kMaxFileTransferBytes) {
         return fail("the file exceeds the protocol's 16 GiB limit");
     }
+    if (stopping_.load() || disconnect_requested_.load() || context->cancelled())
+        return fail("the requesting session ended during file validation");
     {
         std::lock_guard<std::mutex> lock(download_mutex_);
         if (!pending_download_path_.empty()) {
@@ -2123,7 +2542,10 @@ bool HostServer::start_file_download(uint64_t id, const std::string& utf8_path, 
         }
         pending_download_path_ = utf8_path;
         pending_download_clipboard_ = false;
-        pending_download_token_ = std::move(file_access_token);
+        pending_download_token_ = std::move(access_lease);
+        pending_download_cleanup_ = context;
+        pending_download_transfer_id_ = transfer_id;
+        pending_guard.queued = true;
     }
     return true;
 }
@@ -2331,6 +2753,7 @@ bool HostServer::apply_ticket_renewals(std::string* error) {
         const int64_t remaining = result.expires_at - unix_now();
         ticket_deadline_ =
             Clock::now() + std::chrono::seconds((std::max)(int64_t{0}, remaining));
+        update_file_source_deadline();
         pending_security_.ticket_expires_at = result.expires_at;
         pending_security_.ticket_id = result.ticket_id;
         {
@@ -2341,6 +2764,8 @@ bool HostServer::apply_ticket_renewals(std::string* error) {
             std::lock_guard<std::mutex> lock(ticket_meta_mutex_);
             ticket_key_id_ = result.key_id;
             ticket_policy_version_ = result.policy_version;
+            ticket_subject_=result.subject;
+            ticket_control_role_revision_=result.control_role_revision;
         }
         answer.code = TicketRenewCode::Accepted;
         answer.expires_at = result.expires_at;
@@ -2377,6 +2802,22 @@ void HostServer::touch_viewer_activity() { last_viewer_activity_ = Clock::now();
 bool HostServer::serve_current_session(HostServerStats& stats, bool rotate_token,
                                        std::string* error, bool* peer_left) {
     *peer_left = false;
+    // A sequential listener reuses cumulative counters, never the previous
+    // connection's completed retirement proof.
+    stats.input_cleanup = {};
+    stats.transport_cleanup = {};
+    stats.media_cleanup.clear();
+    stats.media_cleanup_observed = false;
+    stats.elevation_cleanup_observed = false;
+    stats.elevation_cleanup.clear();
+    stats.wallpaper_cleanup_observed = false;
+    stats.wallpaper_cleanup.clear();
+    stats.display_cleanup_observed = false;
+    stats.display_cleanup.clear();
+    stats.file_receive_cleanup_observed = false;
+    stats.file_receive_cleanup.clear();
+    stats.file_source_cleanup_observed = false;
+    stats.file_source_cleanup.clear();
     const SessionMode mode = session_->requested_mode();
     std::unique_ptr<ISessionPowerRequest> power_request;
     if (settings_.keep_awake) {
@@ -2385,13 +2826,14 @@ bool HostServer::serve_current_session(HostServerStats& stats, bool rotate_token
         if (!power_request || !power_error.empty())
             log("keep awake: " + (power_error.empty() ? std::string("power request unavailable") : power_error));
     }
-    std::unique_ptr<WallpaperRemoval> wallpaper;
+    std::unique_ptr<SharedWallpaper::Lease> wallpaper;
     if (settings_.remove_wallpaper && mode == SessionMode::Desktop) {
         std::string wallpaper_error;
-        wallpaper = config_.wallpaper_remover
-                        ? config_.wallpaper_remover(&wallpaper_error)
-                        : create_wallpaper_removal(settings_.wallpaper_state, &wallpaper_error);
-        if (!wallpaper) {
+        wallpaper = wallpaper_pool_->acquire([&](std::string* error) {
+            return config_.wallpaper_remover ? config_.wallpaper_remover(error)
+                : create_wallpaper_removal(settings_.wallpaper_state, error);
+        }, &wallpaper_error);
+        if (!wallpaper || !wallpaper_error.empty()) {
             log("remove wallpaper: " +
                 (wallpaper_error.empty() ? std::string("unavailable") : wallpaper_error));
         }
@@ -2410,6 +2852,7 @@ bool HostServer::serve_current_session(HostServerStats& stats, bool rotate_token
         ticket_deadline_ =
             Clock::now() + std::chrono::seconds((std::max)(int64_t{0}, remaining));
     }
+    update_file_source_deadline();
     ++stats.sessions;
     stats.client_connected = true;
     const std::string peer = session_->client_address();
@@ -2441,9 +2884,17 @@ bool HostServer::serve_current_session(HostServerStats& stats, bool rotate_token
         { std::lock_guard lock(chat_mutex_); pending_chat_.clear(); }
         { std::lock_guard lock(permission_mutex_); permission_update_pending_ = false; }
         { std::lock_guard lock(download_mutex_);
-          pending_download_path_.clear(); pending_download_token_.reset(); pending_download_transfer_id_ = 0; }
+          pending_download_path_.clear(); pending_download_token_.reset();
+          session_->release_file_transfer_id(pending_download_transfer_id_); pending_download_transfer_id_ = 0;
+          if (pending_download_cleanup_) pending_download_cleanup_->retire(); pending_download_cleanup_.reset(); }
         disconnect_requested_ = false;
         connection_id_ = next_connection.fetch_add(1);
+        cleanup_connection_id_ = connection_id_.load();
+        session_media_cleanup_.clear();
+        session_elevation_cleanup_.clear();
+        session_display_cleanup_.clear();
+        session_file_receive_cleanup_.clear();
+        { std::lock_guard lock(file_source_cleanup_mutex_); session_file_sources_.clear(); }
         std::lock_guard<std::mutex> lock(status_mutex_);
         status_.connection_id = connection_id_;
         status_.session_mode = session_->requested_mode();
@@ -2458,27 +2909,63 @@ bool HostServer::serve_current_session(HostServerStats& stats, bool rotate_token
     }
     publish_stats(stats);
     publish_state(HostState::Streaming);
+    // Recheck after publishing the live state and before entering any media,
+    // file or control loop. A role update during local approval must not let
+    // its now-stale context start a new worker.
+    if (pending_security_.via_access_ticket) enforce_control_role_policy();
     log(peer.empty() ? "a viewer connected" : "a viewer connected from " + peer);
 
     struct ElevationGuard {
-        std::shared_ptr<IElevationTask>& task;
-        ~ElevationGuard() { if (task) { task->cancel(); task.reset(); } }
-    } elevation_guard{elevation_task_};
+        HostServer* self;
+        ~ElevationGuard() { self->cancel_elevation_task(true); }
+    } elevation_guard{this};
     auto elevation = config_.elevation_state ? config_.elevation_state() :
         ElevationState{0, process_is_elevated() ? ElevationCode::Elevated : ElevationCode::Unsupported, {}};
     if (mode != SessionMode::Desktop) elevation = {};
     elevation.request_id = 0;
     const auto announced = session_->send_elevation_state(elevation);
     if (!announced.ok()) *error = announced.to_string();
-    const bool ok = announced.ok() && (mode == SessionMode::FileTransfer
+    const bool ok = !disconnect_requested_.load() && announced.ok() && (mode == SessionMode::FileTransfer
                         ? file_session(stats, error, peer_left)
                         : mode == SessionMode::Desktop
                               ? stream_session(stats, error, peer_left)
                               : control_session(mode, stats, error, peer_left));
+    session_->begin_server_cleanup();
+    cancel_elevation_task(true);
+    const bool microphone_owned = microphone_player_ || microphone_decoder_;
+    const bool voice_owned = voice_capture_ != nullptr;
+    stop_microphone(stats, "the session ended");
+    stop_voice_call(stats, "the session ended", false);
+    // Both stop contracts wait for their owned audio worker, and resetting
+    // the objects releases the decoder, device and AEC references before
+    // these completed local results enter the per-connection receipt.
+    for (const auto& [owned, resource] : {
+            std::pair{microphone_owned, "microphone_playback"}, std::pair{voice_owned, "voice_capture"}}) {
+        if (!owned) continue;
+        MediaCleanupStatus result;
+        result.resource = resource;
+        result.observed = result.subscription_detached = result.callbacks_drained = true;
+        result.source_stop_required = result.source_thread_joined = true;
+        session_media_cleanup_.emplace_back([result] { return result; });
+    }
     if (wallpaper) {
         std::string restore_error;
         if (!wallpaper->restore(&restore_error)) {
             log("restore wallpaper: " + restore_error);
+        } else if (wallpaper->restore_skipped()) {
+            log("wallpaper restoration skipped because the operator changed it");
+        }
+        const auto observation = wallpaper->observe();
+        std::lock_guard lock(cleanup_ledger_->mutex);
+        cleanup_ledger_->prune_locked();
+        if (!observation.complete() || cleanup_ledger_->entries.contains(cleanup_connection_id_)) {
+            auto& entry = cleanup_ledger_->entries[cleanup_connection_id_];
+            entry.resource.connection_id = cleanup_connection_id_;
+            entry.resource.subject = pending_security_.ticket_subject;
+            entry.resource.control_role_revision = pending_security_.ticket_control_role_revision;
+            entry.wallpaper.push_back(observation);
+            entry.resource.wallpaper_pending = !observation.complete();
+            if (entry.complete()) cleanup_ledger_->entries.erase(cleanup_connection_id_);
         }
     }
 
@@ -2490,7 +2977,9 @@ bool HostServer::serve_current_session(HostServerStats& stats, bool rotate_token
         operator_disconnected = disconnect_requested_.load();
         connection_id_ = 0;
         { std::lock_guard lock(download_mutex_);
-          pending_download_path_.clear(); pending_download_token_.reset(); pending_download_transfer_id_ = 0; }
+          pending_download_path_.clear(); pending_download_token_.reset();
+          session_->release_file_transfer_id(pending_download_transfer_id_); pending_download_transfer_id_ = 0;
+          if (pending_download_cleanup_) pending_download_cleanup_->retire(); pending_download_cleanup_.reset(); }
         std::lock_guard lock(status_mutex_);
         status_.connection_id = 0;
     }
@@ -2516,6 +3005,34 @@ bool HostServer::serve_current_session(HostServerStats& stats, bool rotate_token
         }
     }
     stats.input_stats = session_->input_stats();
+    stats.input_cleanup = session_->input_cleanup_status();
+    record_input_cleanup(stats.input_cleanup, session_->input_cleanup_retry());
+    stats.transport_cleanup = session_->transport_cleanup_status();
+    record_transport_cleanup(stats.transport_cleanup);
+    stats.media_cleanup.clear();
+    for (const auto& observation : session_media_cleanup_) stats.media_cleanup.push_back(observation.status());
+    stats.media_cleanup_observed = true;
+    record_media_cleanup();
+    stats.elevation_cleanup.clear();
+    for (const auto& task : session_elevation_cleanup_) stats.elevation_cleanup.push_back(task->cleanup_status());
+    stats.elevation_cleanup_observed = true;
+    record_elevation_cleanup();
+    stats.wallpaper_cleanup.clear();
+    if (wallpaper) stats.wallpaper_cleanup.push_back(wallpaper->observe().status());
+    stats.wallpaper_cleanup_observed = true;
+    stats.display_cleanup.clear();
+    for (const auto& observation : session_display_cleanup_) stats.display_cleanup.push_back(observation.status());
+    stats.display_cleanup_observed = true;
+    record_display_cleanup();
+    stats.file_receive_cleanup.clear();
+    for (const auto& observation : session_file_receive_cleanup_) stats.file_receive_cleanup.push_back(observation.status());
+    stats.file_receive_cleanup_observed = true;
+    record_file_receive_cleanup();
+    stats.file_source_cleanup.clear();
+    { std::lock_guard lock(file_source_cleanup_mutex_);
+      for (const auto& context : session_file_sources_) stats.file_source_cleanup.push_back(context->observe().status()); }
+    stats.file_source_cleanup_observed = true;
+    record_file_source_cleanup();
     stats.input_releases = session_->input_release_requests();
     const auto audio_send = session_->audio_datagram_send_stats();
     stats.audio_datagrams_framed = audio_send.framed;
@@ -2595,6 +3112,7 @@ void HostServer::run_multi() {
 
     while (!stopping_.load()) {
         reap_viewers();
+        retry_input_cleanup(false);
         registry_->display_modes->retry([this](const std::string& message) { log(message); });
         registry_->display_topologies.retry();
         if (config_.serve_once) {
@@ -2781,6 +3299,8 @@ void HostServer::start_viewer(std::unique_ptr<QuicSession> connection,
     viewer->permission_policy_ = permission_policy_;
     viewer->denial_audit_ = denial_audit_;
     viewer->registry_ = registry_;
+    viewer->cleanup_ledger_ = cleanup_ledger_;
+    viewer->wallpaper_pool_ = wallpaper_pool_;
     // All workers play into the same speakers; share one AEC reference so a
     // viewer's host-microphone capture cancels every viewer, not only itself.
     viewer->voice_reference_ = registry_->voice_reference;
@@ -3005,8 +3525,8 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
         HostServer* self;
         HostServerStats* stats;
         ~BlockInputGuard() {
-            self->release_block_input_local();
-            stats->block_input_active = false;
+            if (!self->release_block_input_local()) ++stats->block_input_release_failures;
+            stats->block_input_active = self->block_input_active_.load();
         }
     } block_input_guard{this, &stats};
     // The last scale the ladder asked for. A merged canvas may cap it lower,
@@ -3050,6 +3570,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
     // exit path. Declared before the capturer so the mode is restored even when
     // an early error stops the session.
     auto mode_change = registry_->display_modes->open();
+    session_display_cleanup_.push_back(mode_change->observe());
     ModeRestoreGuard mode_guard(mode_change,
                                 [this](const std::string& message) { log(message); });
 
@@ -3142,11 +3663,11 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
         const auto key = L"display:" + display.device_name + L":" +
             std::to_wstring(display.adapter_luid.HighPart) + L":" +
             std::to_wstring(display.adapter_luid.LowPart);
-        return streams.subscribe(key, [&](std::string* out) {
+        return track_media_capture(streams.subscribe(key, [&](std::string* out) {
             return config_.capture_factory(display, cfg, out);
         }, config_.encoder_factory, failure, config_.follow_desktop, session_->decoding_codecs(), codec_peer,
            make_recording_options(settings_, config_.log),
-           cfg.capture_cursor ? config_.cursor_sampler : DesktopStreamPool::CursorSampler{});
+           cfg.capture_cursor ? config_.cursor_sampler : DesktopStreamPool::CursorSampler{}));
     };
     auto subscribe_merged = [&](const std::vector<DisplayInfo>& displays,
                                 const CaptureConfig& cfg, std::string* failure) {
@@ -3158,11 +3679,11 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
                 L":" + std::to_wstring(display.rect.right) + L":" +
                 std::to_wstring(display.rect.bottom) + L";";
         }
-        return streams.subscribe(key, [&](std::string* out) {
+        return track_media_capture(streams.subscribe(key, [&](std::string* out) {
             return create_merged_capturer(displays, cfg, out);
         }, config_.encoder_factory, failure, config_.follow_desktop, session_->decoding_codecs(), codec_peer,
            make_recording_options(settings_, config_.log),
-           cfg.capture_cursor ? config_.cursor_sampler : DesktopStreamPool::CursorSampler{});
+           cfg.capture_cursor ? config_.cursor_sampler : DesktopStreamPool::CursorSampler{}));
     };
 
     size_t helper_display_index = attached.size();
@@ -3181,7 +3702,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
         const DisplayInfo display = attached[helper_display_index];
         const std::wstring key = L"portable-helper:" +
             std::to_wstring(connection_id_.load()) + L":" + display.device_name;
-        return helper_streams.subscribe(key,
+        return track_media_capture(helper_streams.subscribe(key,
             [task, display](std::string* create_error) -> std::unique_ptr<IDxgiCapturer> {
                 if (!task || !task->capture_ready()) {
                     if (create_error) *create_error = "portable helper is not ready";
@@ -3189,7 +3710,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
                 }
                 return std::make_unique<ElevationFrameCapturer>(display, task);
             }, config_.encoder_factory, failure, {}, helper_vp9_decoders,
-            helper_codec_peer, HostRecordingOptions{}, {});
+            helper_codec_peer, HostRecordingOptions{}, {}));
     };
 
     struct DesktopVideo {
@@ -3245,6 +3766,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
         std::function<void()> detach;
         ~CursorDetachGuard() { detach(); }
     } cursor_detach_guard{[&] {
+        session_->begin_server_cleanup();
         if (video.cursor) video.cursor->detach();
         for (auto& [id, entry] : other_videos) {
             if (entry.cursor) entry.cursor->detach();
@@ -3667,6 +4189,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
             return create_loopback_capture(audio_config, failure);
         }, &audio_error);
         if (audio_capture) {
+            session_media_cleanup_.push_back(SharedLoopback::observe_cleanup(*audio_capture));
             audio_info = audio_capture->info();
             const AudioCaptureStats capture_stats = audio_capture->stats();
             log("audio: Opus " + std::to_string(audio_info.sample_rate / 1000u) + " kHz, " +
@@ -3887,8 +4410,9 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
     begin_file_session();
     struct FileSessionEnd {
         HostServer* self;
-        ~FileSessionEnd() { self->end_file_session(); }
-    } file_session_end{this};
+        HostServerStats& stats;
+        ~FileSessionEnd() { self->drain_file_cancel(stats); self->end_file_session(); }
+    } file_session_end{this, stats};
 
 
     // Audio degrades on its own: a failed endpoint or encoder turns the
@@ -4268,9 +4792,11 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
         privacy_original_device = capturer ? capturer->display().device_name : selected_device;
         privacy_original_merged = capturer ? capturer->merged() : stream_info.merged;
         if (!virtual_privacy) {
+            auto backend = registry_->display_topologies.track(config_.display_privacy_factory(
+                settings_.virtual_display_resolution, default_virtual_display_package_dir()));
+            if (backend) session_display_cleanup_.push_back(DisplayTopologyRecovery::observe_cleanup(*backend));
             virtual_privacy = std::make_unique<VirtualDisplayPrivacy>(
-                registry_->display_topologies.track(config_.display_privacy_factory(settings_.virtual_display_resolution,
-                                             default_virtual_display_package_dir())));
+                std::move(backend));
         }
         if (!virtual_privacy->enable(privacy_capture, &failure)) {
             ++stats.privacy_mode_changes;
@@ -4470,6 +4996,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
         if (!managed_displays.backend) {
             std::unique_ptr<DisplayPrivacyBackend> backend =
                 registry_->display_topologies.track(config_.display_management_factory(default_virtual_display_package_dir()));
+            if (backend) session_display_cleanup_.push_back(DisplayTopologyRecovery::observe_cleanup(*backend));
             if (!backend || !backend->arm(&failure)) {
                 return send_display_control(DisplayControlCode::Failed, failure);
             }
@@ -5596,6 +6123,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
                 }
             }
             mode_change = registry_->display_modes->open();
+            session_display_cleanup_.push_back(mode_change->observe());
         }
         bool mode_owned_elsewhere = false;
         if (!mode_change->save(target_display, &mode_error, &mode_owned_elsewhere)) {
@@ -6161,9 +6689,9 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
                           config_.cameras, config_.camera_capture_factory},
         [&, peer = codec_peer, decoders = session_->decoding_codecs()](
                 const std::wstring& key, CameraRelay::CaptureFactory capture, std::string* failure) {
-            return CameraRelay::Subscription{{}, streams.subscribe(key, std::move(capture),
+            return CameraRelay::Subscription{{}, track_media_capture(streams.subscribe(key, std::move(capture),
                 config_.encoder_factory, failure, {}, decoders, peer,
-                make_recording_options(settings_, config_.log))};
+                make_recording_options(settings_, config_.log)))};
         });
 
     auto pump_video = [&]() -> bool {
@@ -6714,7 +7242,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
         }
         if (!handle_elevation_requests(error)) return false;
         if (helper_capture_active && capturer.get() != active_helper_capture) {
-            if (elevation_task_) elevation_task_->cancel();
+            cancel_elevation_task();
             helper_capture_active = false;
             active_helper_capture = nullptr;
             fallback_capture.reset();
@@ -6722,7 +7250,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
             encoder_config = normal_encoder_config;
         }
         if (helper_capture_active && !helper_capture_scope_valid()) {
-            if (elevation_task_) elevation_task_->cancel();
+            cancel_elevation_task();
             if (!deactivate_helper_capture()) return false;
         }
         if (helper_capture_active &&
@@ -6769,7 +7297,7 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
         if (session_->take_capture_displays_request(display_subscriptions)) {
             touch_viewer_activity();
             if (helper_capture_active) {
-                if (elevation_task_) elevation_task_->cancel();
+                cancel_elevation_task();
                 if (!deactivate_helper_capture()) return false;
             }
             if (!capture_displays(display_subscriptions)) { drain_peer(stats); return error->empty(); }
@@ -7222,6 +7750,22 @@ bool HostServer::stream_desktop(HostServerStats& stats, std::string* error, bool
 
 // ----- file transfer shared by both session kinds -----
 
+std::unique_ptr<FileReceiver> HostServer::make_file_receiver(FileReceiveOptions options, uint32_t transfer_id,
+    bool clipboard, uint64_t* resume_offset, std::string* error) {
+    options.transfer_id = transfer_id;
+    options.cancelled = [this, clipboard, transfer_id] {
+        return stopping_.load() || disconnect_requested_.load() ||
+            Clock::now() >= ticket_deadline_ ||
+            !(clipboard ? clipboard_transfer_allowed() : file_transfer_allowed()) ||
+            !session_->incoming_file_offer_live(transfer_id);
+    };
+    FileCleanupObservation cleanup;
+    auto receiver = FileReceiver::create(options, resume_offset, error, &cleanup);
+    session_file_receive_cleanup_.push_back(std::move(cleanup));
+    record_file_receive_cleanup();
+    return receiver;
+}
+
 void HostServer::begin_file_session() {
     last_peer_clipboard_seq_ = 0;
     last_file_source_version_ = 0;
@@ -7266,6 +7810,7 @@ void HostServer::begin_file_session() {
     file_audit_ref_absent_ = session_audit_ref_absent_;
     upload_.reset();
     held_upload_.reset();
+    preserved_uploads_.clear();
     clipboard_incoming_ = ClipboardIncoming{};
     last_file_identity_ = 0;
     last_file_entries_.clear();
@@ -7275,12 +7820,14 @@ void HostServer::begin_file_session() {
         // it; a fresh viewer must not reach files an earlier one copied.
         clear_clipboard_file_share();
     }
-    download_stream_.close();
+    close_file_reader();
     download_tokens_ = kDownloadBurst;
     download_token_time_ = Clock::now();
 }
 
 void HostServer::end_file_session() {
+    send_hasher_cancel_ = true;
+    cancel_and_record_clipboard_files();
     // A read started by this viewer must never be published to the next one.
     cancel_clipboard_work();
     clipboard_was_allowed_ = false;
@@ -7299,16 +7846,18 @@ void HostServer::end_file_session() {
     }
     // The held offer belonged to this viewer; its decision can no longer come.
     held_upload_.reset();
-    if (send_hasher_.joinable()) {
-        send_hasher_.join();
-    }
+    retire_file_source();
+    reap_file_hasher(true);
     bool marked = false;
     {
         std::lock_guard<std::mutex> lock(download_mutex_);
         // Operator and viewer requests both belong to this connection. Never
         // offer a queued local file to the next sequential viewer.
         pending_download_path_.clear();
+        if (pending_download_cleanup_) pending_download_cleanup_->retire();
         pending_download_token_.reset();
+        pending_download_cleanup_.reset();
+        session_->release_file_transfer_id(pending_download_transfer_id_);
         pending_download_transfer_id_ = 0;
         send_.file_access_token.reset();
         switch (send_.stage) {
@@ -7326,11 +7875,14 @@ void HostServer::end_file_session() {
                 break;
         }
     }
-    download_stream_.close();
+    close_file_reader();
+    { std::lock_guard lock(file_source_cleanup_mutex_); for (const auto& context : session_file_sources_) context->retire(); }
+    record_file_source_cleanup();
     if (marked) {
         publish_download();
     }
     reset_clipboard_incoming(true);
+    preserved_uploads_.clear();
     file_receive_directory_.clear();
     file_shares_.clear();
     file_audit_ref_.clear();
@@ -7558,6 +8110,16 @@ void HostServer::end_upload(FileCode code, const std::string& reason, bool keep_
     const bool clipboard_transfer = upload_->offer.clipboard;
     if (upload_->receiver) {
         upload_->receiver->abort(keep_partial);
+        if (!keep_partial) {
+            auto discard = upload_->receiver->discard_preserved();
+            if (discard.status().resource == "file_receive_discard") {
+                session_file_receive_cleanup_.push_back(std::move(discard));
+                record_file_receive_cleanup();
+            }
+        }
+        if (keep_partial && !clipboard_transfer) {
+            preserved_uploads_[transfer_id] = std::shared_ptr<FileReceiver>(std::move(upload_->receiver));
+        }
     }
     upload_.reset();
     if (clipboard_transfer) {
@@ -7632,7 +8194,7 @@ void HostServer::drain_file_offers(HostServerStats& stats) {
             uint64_t resume_offset = 0;
             std::string receive_error;
             std::unique_ptr<FileReceiver> receiver =
-                FileReceiver::create(options, &resume_offset, &receive_error);
+                make_file_receiver(options, offer.transfer_id, true, &resume_offset, &receive_error);
             if (!receiver) {
                 ++stats.file_failures;
                 (void)session_->send_file_answer(offer.transfer_id, FileCode::Refused, 0,
@@ -7808,7 +8370,7 @@ void HostServer::drain_file_offers(HostServerStats& stats) {
         uint64_t resume_offset = 0;
         std::string receive_error;
         std::unique_ptr<FileReceiver> receiver =
-            FileReceiver::create(options, &resume_offset, &receive_error);
+            make_file_receiver(options, offer.transfer_id, false, &resume_offset, &receive_error);
         if (!receiver) {
             ++stats.file_failures;
             (void)session_->send_file_answer(offer.transfer_id, FileCode::Refused, 0,
@@ -7874,9 +8436,10 @@ void HostServer::drain_file_data(HostServerStats& stats) {
                 break;
             }
             const bool revoked = state.error == "file transfer was disabled";
-            end_upload(revoked ? FileCode::Cancelled : FileCode::IoError,
+            if (state.peer_cancelled) { drain_file_cancel(stats); if (!upload_) return; }
+            end_upload(revoked || state.peer_cancelled ? FileCode::Cancelled : FileCode::IoError,
                        state.error.empty() ? "the upload stream ended early" : state.error,
-                       true, !revoked, stats);
+                       !state.peer_cancelled, !revoked, stats);
             return;
         }
         if (!got.ok()) {
@@ -7894,7 +8457,12 @@ void HostServer::drain_file_data(HostServerStats& stats) {
         }
         std::string write_error;
         if (!upload_->receiver->write(chunk.data.data(), chunk.data.size(), &write_error)) {
-            end_upload(FileCode::IoError, write_error, false, true, stats);
+            drain_file_cancel(stats);
+            if (!upload_) return;
+            const bool revoked = upload_->offer.clipboard ? !clipboard_transfer_allowed() : !file_transfer_allowed();
+            const bool retiring = stopping_.load() || disconnect_requested_.load() || Clock::now() >= ticket_deadline_;
+            end_upload(revoked || retiring ? FileCode::Cancelled : FileCode::IoError, write_error,
+                revoked || retiring, !revoked && !retiring, stats);
             return;
         }
         upload_->written += chunk.data.size();
@@ -7909,8 +8477,9 @@ void HostServer::drain_file_data(HostServerStats& stats) {
         return;
     }
     if (!state.error.empty()) {
+        if (state.peer_cancelled) { drain_file_cancel(stats); if (!upload_) return; }
         const bool revoked = state.error == "file transfer was disabled";
-        end_upload(revoked ? FileCode::Cancelled : FileCode::IoError, state.error, true,
+        end_upload(revoked || state.peer_cancelled ? FileCode::Cancelled : FileCode::IoError, state.error, !state.peer_cancelled,
                    !revoked, stats);
         return;
     }
@@ -7920,9 +8489,14 @@ void HostServer::drain_file_data(HostServerStats& stats) {
     std::string final_path;
     std::string finish_error;
     if (!upload_->receiver->finish(final_path, &finish_error)) {
+        drain_file_cancel(stats);
+        if (!upload_) return;
+        const bool revoked = upload_->offer.clipboard ? !clipboard_transfer_allowed() : !file_transfer_allowed();
+        const bool retiring = stopping_.load() || disconnect_requested_.load() || Clock::now() >= ticket_deadline_;
         // Digest mismatch already removed the partial file; a rename
         // failure kept it for a resume.
-        end_upload(FileCode::IoError, finish_error, true, true, stats);
+        end_upload(revoked || retiring ? FileCode::Cancelled : FileCode::IoError, finish_error, true,
+            !revoked && !retiring, stats);
         return;
     }
     const uint64_t bytes = upload_->written;
@@ -7972,10 +8546,64 @@ void HostServer::drain_file_data(HostServerStats& stats) {
     publish_stats(stats);
 }
 
+uint32_t HostServer::allocate_file_send_id() {
+    for (;;) {
+        const uint32_t candidate = next_send_id_++;
+        if (candidate && candidate != send_.transfer_id &&
+            candidate != pending_download_transfer_id_ && session_->reserve_file_transfer_id(candidate))
+            return candidate;
+    }
+}
+
 void HostServer::drain_file_cancel(HostServerStats& stats) {
     FileCancel cancel;
     while (session_->take_file_cancel(cancel)) {
         if (!upload_ || cancel.transfer_id != upload_->offer.transfer_id) {
+            if (held_upload_ && held_upload_->offer.transfer_id == cancel.transfer_id) {
+                held_upload_.reset();
+                (void)session_->send_file_result(cancel.transfer_id, FileCode::Cancelled, 0, cancel.reason);
+                continue;
+            }
+            const auto found = preserved_uploads_.find(cancel.transfer_id);
+            if (found != preserved_uploads_.end()) {
+                auto receiver = std::move(found->second); preserved_uploads_.erase(found);
+                auto removal = receiver->discard_preserved();
+                const auto outcome = removal.status();
+                if (outcome.resource == "file_receive_discard")
+                    session_file_receive_cleanup_.push_back(std::move(removal));
+                record_file_receive_cleanup();
+                (void)session_->send_file_result(cancel.transfer_id, FileCode::Cancelled, receiver->received(), cancel.reason);
+                log("file: explicit cancel requested cleanup of the retained partial for " + receiver->name());
+                if (!outcome.complete()) log("file: retained partial cleanup pending: " + outcome.error);
+                continue;
+            }
+            bool queued = false;
+            bool sending = false;
+            {
+                std::lock_guard lock(download_mutex_);
+                if (pending_download_transfer_id_ == cancel.transfer_id && pending_download_cleanup_) {
+                    pending_download_cleanup_->retire();
+                    pending_download_path_.clear();
+                    pending_download_token_.reset();
+                    pending_download_cleanup_.reset();
+                    session_->release_file_transfer_id(pending_download_transfer_id_);
+                    pending_download_transfer_id_ = 0;
+                    pending_download_clipboard_ = false;
+                    queued = true;
+                } else {
+                    sending = send_.transfer_id == cancel.transfer_id;
+                }
+            }
+            if (queued) {
+                ++stats.file_send_cancels;
+                record_file_source_cleanup();
+                log("file: the viewer cancelled the queued download");
+                publish_download();
+                publish_stats(stats);
+            } else if (sending) {
+                send_file_failure(cancel.reason.empty() ? "the viewer cancelled the download" : cancel.reason,
+                                  false, stats, true);
+            }
             continue;
         }
         end_upload(FileCode::Cancelled,
@@ -8040,6 +8668,7 @@ void HostServer::drain_file_browse(HostServerStats& stats) {
 
     std::string path;
     while (session_->take_file_download_request(request_id, path)) {
+        std::shared_ptr<FileSendCleanup> queued_source;
         FileDownloadResult answer;
         answer.request_id = request_id;
         std::string full_path;
@@ -8125,11 +8754,15 @@ void HostServer::drain_file_browse(HostServerStats& stats) {
                     pending_download_path_ = std::move(full_path);
                     pending_download_clipboard_ = clipboard_file_index(path, clipboard_index);
                     pending_download_token_.reset();
-                    pending_download_transfer_id_ = next_send_id_++;
+                    pending_download_transfer_id_ = allocate_file_send_id();
+                    queued_source = std::make_shared<FileSendCleanup>(pending_download_transfer_id_, sanitize_received_name(pending_download_path_));
+                    queued_source->deadline(file_source_deadline_.load());
+                    pending_download_cleanup_ = queued_source;
                     answer.transfer_id = pending_download_transfer_id_;
                 }
             }
         }
+        if (queued_source) track_file_source(queued_source);
         const Error sent = session_->send_file_download_result(answer, clipboard_file_index(path, clipboard_index));
         if (!sent.ok()) {
             log("file: cannot answer a download request: " + sent.to_string());
@@ -8201,25 +8834,29 @@ void HostServer::send_file_failure(const std::string& message, bool report,
             case FileSend::Stage::kSending:
             case FileSend::Stage::kFinishing:
                 break;
+            case FileSend::Stage::kFailed:
+                if (send_.counted) return;
+                break;
             default:
                 return;
         }
         transfer_id = send_.transfer_id;
         name = send_.name;
         send_.stage = FileSend::Stage::kFailed;
+        send_hasher_cancel_ = true;
         send_.error = message;
         send_.counted = true;
     }
-    download_stream_.close();
+    retire_file_source();
     if (cancelled) {
         ++stats.file_send_cancels;
     } else {
         ++stats.file_send_failures;
     }
+    session_->cancel_file_upload(transfer_id);
     if (report) {
         // The receiver would otherwise wait for a stream that never ends.
         (void)session_->send_file_cancel(transfer_id, FileCode::Cancelled, message);
-        session_->cancel_file_upload(transfer_id);
     }
     log("file: sending " + name + (cancelled ? " cancelled: " : " failed: ") + message);
     publish_download();
@@ -8248,7 +8885,7 @@ void HostServer::note_file_send_error(const std::string& message, bool report,
         send_.report_failure = report;
         send_.failure_deadline = Clock::now() + std::chrono::milliseconds(1000);
     }
-    download_stream_.close();
+    retire_file_source();
     publish_download();
     publish_stats(stats);
 }
@@ -8257,6 +8894,7 @@ void HostServer::note_file_send_error(const std::string& message, bool report,
 // thread so neither session loop waits for a large file, then the offer
 // and the chunks use the same budget as the viewer's uploads.
 void HostServer::drive_file_download(HostServerStats& stats) {
+    reap_file_hasher();
     FileSend snapshot;
     {
         std::lock_guard<std::mutex> lock(download_mutex_);
@@ -8267,31 +8905,30 @@ void HostServer::drive_file_download(HostServerStats& stats) {
         snapshot.stage == FileSend::Stage::kDone ||
         snapshot.stage == FileSend::Stage::kFailed) {
         std::string requested;
-        std::shared_ptr<void> file_access_token;
+        std::shared_ptr<FileSendAccess> file_access_token;
+        std::shared_ptr<FileSendCleanup> context;
         uint32_t preassigned_transfer_id = 0;
         bool clipboard = false;
         {
             std::lock_guard<std::mutex> lock(download_mutex_);
             const bool idle = send_.stage == FileSend::Stage::kNone ||
                               send_.stage == FileSend::Stage::kDone ||
-                              send_.stage == FileSend::Stage::kFailed;
+                              (send_.stage == FileSend::Stage::kFailed && send_.counted);
             if (idle && !pending_download_path_.empty()) {
                 requested = std::move(pending_download_path_);
                 clipboard = pending_download_clipboard_;
                 pending_download_clipboard_ = false;
                 file_access_token = std::move(pending_download_token_);
+                context = std::move(pending_download_cleanup_);
                 pending_download_path_.clear();
                 preassigned_transfer_id = pending_download_transfer_id_;
                 pending_download_transfer_id_ = 0;
             }
         }
-        if (requested.empty()) {
-            return;
-        }
-        if (send_hasher_.joinable()) {
-            send_hasher_.join();
-        }
+        if (!requested.empty()) {
+        reap_file_hasher(true);
         const std::u8string u8name = path_from_utf8(requested).filename().u8string();
+        send_hasher_cancel_ = false;
         uint32_t transfer_id = 0;
         {
             std::lock_guard<std::mutex> lock(download_mutex_);
@@ -8302,27 +8939,40 @@ void HostServer::drive_file_download(HostServerStats& stats) {
             send_.file_access_token = std::move(file_access_token);
             send_.name.assign(reinterpret_cast<const char*>(u8name.data()), u8name.size());
             send_.transfer_id = preassigned_transfer_id != 0 ? preassigned_transfer_id
-                                                             : next_send_id_++;
+                                                             : allocate_file_send_id();
             transfer_id = send_.transfer_id;
+            send_.cleanup = context;
         }
-        send_hasher_ = std::thread([this, transfer_id] {
-            std::string path;
-            std::shared_ptr<void> file_access_token;
-            {
-                std::lock_guard<std::mutex> lock(download_mutex_);
-                path = send_.path;
-                file_access_token = send_.file_access_token;
-            }
+        if (!context) {
+            context = std::make_shared<FileSendCleanup>(transfer_id, sanitize_received_name(requested));
+            context->deadline(file_source_deadline_.load());
+            { std::lock_guard lock(download_mutex_); send_.cleanup = context; }
+            track_file_source(context);
+        }
+        std::shared_ptr<FileSendAccess> worker_access;
+        { std::lock_guard lock(download_mutex_); worker_access = send_.file_access_token; }
+        if (!context->worker_started()) {
+            send_file_failure("the file request was cancelled before hashing", false, stats, true);
+            return;
+        }
+        try {
+        send_hasher_ = std::thread([this, transfer_id, context, path = requested, clipboard,
+                                    worker_access = std::move(worker_access)]() mutable {
+            struct Completion { std::shared_ptr<FileSendCleanup> context; ~Completion() { context->worker_finished(); } } completion{context};
             uint64_t size = 0;
             uint64_t modified_time = 0;
             std::array<uint8_t, 32> digest{};
             std::string error;
             bool ok = false;
-            {
-                ScopedFileAccess access(file_access_token);
-                ok = access.ok() && sha256_file(path, size, digest, &error);
-            }
-            if (ok) {
+            FileCleanupObservation hash_cleanup;
+            try {
+                ScopedFileAccess access(worker_access ? worker_access->token : std::shared_ptr<void>{});
+                ok = access.ok() && sha256_file(path, size, digest, &error, [this, context, clipboard] {
+                    const auto mask = session_->permissions();
+                    return context->cancelled() || send_hasher_cancel_.load() || stopping_.load() || disconnect_requested_.load() ||
+                        !(mask & (clipboard ? kPermissionClipboard : kPermissionFileTransfer));
+                }, &hash_cleanup, transfer_id);
+                if (ok && !context->cancelled()) {
                 std::error_code stamp_error;
                 const auto stamp = std::filesystem::last_write_time(
                     path_from_utf8(path), stamp_error);
@@ -8334,17 +8984,24 @@ void HostServer::drive_file_download(HostServerStats& stats) {
                         modified_time = static_cast<uint64_t>(seconds.count());
                     }
                 }
+                }
+            } catch (const std::exception& exception) {
+                ok = false; error = std::string("file hash worker failed: ") + exception.what();
+            } catch (...) {
+                ok = false; error = "file hash worker failed";
             }
+            if (hash_cleanup.status().observed) context->add(std::move(hash_cleanup));
+            worker_access.reset(); // After impersonation reverted and all file calls returned.
             if (ok && size > kMaxFileTransferBytes) {
                 ok = false;
                 error = "the file exceeds the protocol's 16 GiB limit";
             }
             std::lock_guard<std::mutex> lock(download_mutex_);
             if (send_.transfer_id != transfer_id ||
-                send_.stage != FileSend::Stage::kHashing) {
+                send_.cleanup != context || send_.stage != FileSend::Stage::kHashing) {
                 return;
             }
-            if (ok) {
+            if (ok && !context->cancelled()) {
                 send_.size = size;
                 send_.modified_time = modified_time;
                 send_.digest = digest;
@@ -8354,8 +9011,16 @@ void HostServer::drive_file_download(HostServerStats& stats) {
                 send_.error = error.empty() ? "the file could not be hashed" : error;
             }
         });
+        } catch (const std::exception& exception) {
+            context->worker_finished();
+            context->worker_joined();
+            send_file_failure(std::string("cannot start the file hash worker: ") + exception.what(), false, stats);
+            return;
+        }
         publish_download();
         return;
+        }
+        if (snapshot.stage != FileSend::Stage::kFailed) return;
     }
 
     if (snapshot.stage == FileSend::Stage::kHashing) {
@@ -8365,6 +9030,7 @@ void HostServer::drive_file_download(HostServerStats& stats) {
         return;
     }
     if (snapshot.stage == FileSend::Stage::kFailed) {
+        retire_file_source();
         // A failed write may be a viewer cancel in flight: its reset reaches
         // us before the FileResult. Collect the queues first, then count a
         // cancel immediately or a real failure once the grace expires.
@@ -8384,12 +9050,7 @@ void HostServer::drive_file_download(HostServerStats& stats) {
                     cancelled = true;
                 }
             }
-            FileCancel cancel;
-            while (session_->take_file_cancel(cancel)) {
-                if (cancel.transfer_id == transfer_id) {
-                    cancelled = true;
-                }
-            }
+            drain_file_cancel(stats);
         }
         bool first = false;
         bool as_cancel = false;
@@ -8447,7 +9108,7 @@ void HostServer::drive_file_download(HostServerStats& stats) {
         if (!current) {
             continue;
         }
-        download_stream_.close();
+        retire_file_source();
         if (result.code == FileCode::Ok) {
             {
                 std::lock_guard<std::mutex> lock(download_mutex_);
@@ -8471,25 +9132,6 @@ void HostServer::drive_file_download(HostServerStats& stats) {
         publish_download();
         publish_stats(stats);
         return;
-    }
-
-    FileCancel cancel;
-    while (session_->take_file_cancel(cancel)) {
-        bool current = false;
-        {
-            std::lock_guard<std::mutex> lock(download_mutex_);
-            current = send_.transfer_id == cancel.transfer_id &&
-                      (send_.stage == FileSend::Stage::kOffered ||
-                       send_.stage == FileSend::Stage::kSending ||
-                       send_.stage == FileSend::Stage::kFinishing);
-        }
-        if (current) {
-            send_file_failure(
-                cancel.reason.empty() ? "the viewer cancelled the download"
-                                      : cancel.reason,
-                false, stats, true);
-            return;
-        }
     }
 
     switch (snapshot.stage) {
@@ -8580,11 +9222,13 @@ void HostServer::drive_file_download(HostServerStats& stats) {
                 if (download_tokens_ < static_cast<double>(want)) {
                     break;
                 }
-                download_stream_.read(reinterpret_cast<char*>(buffer.data()),
-                                      static_cast<std::streamsize>(want));
-                const std::streamsize got = download_stream_.gcount();
-                if (got <= 0) {
-                    send_file_failure("the local file ended before its announced size",
+                size_t got = 0;
+                std::string read_error;
+                if (!download_stream_ || !download_stream_->read(buffer.data(), want, got, &read_error, [this, &snapshot] {
+                    return !snapshot.cleanup || snapshot.cleanup->cancelled() || stopping_.load() || disconnect_requested_.load() ||
+                        (snapshot.clipboard ? !(clipboard_allowed() && clipboard_from_host(settings_.clipboard_direction)) : !file_transfer_allowed());
+                }) || got == 0) {
+                    send_file_failure(read_error.empty() ? "the local file ended before its announced size" : read_error,
                                       true, stats);
                     return;
                 }
@@ -8593,9 +9237,9 @@ void HostServer::drive_file_download(HostServerStats& stats) {
                 if (wrote.status() == Status::WaitTimeout) {
                     // The shared queue is full: leave the piece for the
                     // next pass rather than stall the frame loop.
-                    download_stream_.clear();
-                    download_stream_.seekg(static_cast<std::streamoff>(sent_bytes),
-                                           std::ios::beg);
+                    if (!download_stream_->seek(sent_bytes, &read_error)) {
+                        send_file_failure(read_error, true, stats); return;
+                    }
                     break;
                 }
                 if (!wrote.ok()) {
@@ -8623,6 +9267,7 @@ void HostServer::drive_file_download(HostServerStats& stats) {
                         send_.stage = FileSend::Stage::kFinishing;
                     }
                 }
+                retire_file_source();
                 log("file: " + snapshot.name + " sent, waiting for the viewer");
             }
             publish_download();
@@ -8649,20 +9294,24 @@ void HostServer::start_file_send(uint32_t transfer_id, uint64_t resume_offset,
                           stats);
         return;
     }
+    if (!snapshot.cleanup || snapshot.cleanup->cancelled()) {
+        send_file_failure("the file request is no longer authorized", true, stats, true); return;
+    }
+    FileCleanupObservation read_cleanup;
+    std::string read_error;
     {
-        ScopedFileAccess access(snapshot.file_access_token);
+        ScopedFileAccess access(snapshot.file_access_token ? snapshot.file_access_token->token : std::shared_ptr<void>{});
         if (access.ok()) {
-            download_stream_.open(path_from_utf8(snapshot.path), std::ios::binary);
-        } else {
-            download_stream_.setstate(std::ios::failbit);
+            download_stream_ = FileReader::open(snapshot.path, &read_error, &read_cleanup, transfer_id, false,
+                [context = snapshot.cleanup] { return context->cancelled(); });
         }
     }
+    if (read_cleanup.status().observed) snapshot.cleanup->add(std::move(read_cleanup));
     if (!download_stream_) {
         send_file_failure("the local file cannot be opened", false, stats);
         return;
     }
-    download_stream_.seekg(static_cast<std::streamoff>(resume_offset), std::ios::beg);
-    if (!download_stream_) {
+    if (!download_stream_->seek(resume_offset, &read_error)) {
         send_file_failure("the local file cannot seek to the resume offset", false, stats);
         return;
     }
@@ -8712,7 +9361,7 @@ void HostServer::answer_held_upload(const FileConflictAnswer& answer,
     uint64_t resume_offset = 0;
     std::string receive_error;
     std::unique_ptr<FileReceiver> receiver =
-        FileReceiver::create(options, &resume_offset, &receive_error);
+        make_file_receiver(options, transfer_id, false, &resume_offset, &receive_error);
     if (!receiver) {
         ++stats.file_failures;
         (void)session_->send_file_answer(transfer_id, FileCode::Refused, 0,
@@ -8780,6 +9429,7 @@ void HostServer::answer_held_download(const FileConflictAnswer& answer,
                 }
             }
             session_->cancel_file_upload(answer.transfer_id);
+            retire_file_source();
             log("file: " + snapshot.name + " skipped (the viewer kept its existing file)");
             publish_download();
             return;
@@ -8825,8 +9475,11 @@ void HostServer::poll_files(HostServerStats& stats) {
     if (clipboard_incoming_.active && !clipboard_transfer_allowed()) {
         reset_clipboard_incoming(true);
     }
+    drain_file_cancel(stats);
     drain_file_offers(stats);
+    drain_file_cancel(stats);
     drain_file_conflicts(stats);
+    drain_file_cancel(stats);
     drain_file_data(stats);
     drain_file_cancel(stats);
     drain_file_browse(stats);
@@ -8906,8 +9559,9 @@ bool HostServer::file_session(HostServerStats& stats, std::string* error, bool* 
     begin_file_session();
     struct FileSessionEnd {
         HostServer* self;
-        ~FileSessionEnd() { self->end_file_session(); }
-    } file_session_end{this};
+        HostServerStats& stats;
+        ~FileSessionEnd() { self->drain_file_cancel(stats); self->end_file_session(); }
+    } file_session_end{this, stats};
 
     Error announced = session_->announce(info);
     if (!announced.ok()) {
@@ -9215,9 +9869,9 @@ bool HostServer::control_session(SessionMode mode, HostServerStats& stats,
                     options.quality == StreamQuality::Balanced ? VideoQos::Quality::Balanced :
                     VideoQos::Quality::Smooth);
             };
-            result.capture = streams.subscribe(key, std::move(capture), config_.encoder_factory,
+            result.capture = track_media_capture(streams.subscribe(key, std::move(capture), config_.encoder_factory,
                 failure, {}, decoders, std::move(peer),
-                make_recording_options(settings_, config_.log));
+                make_recording_options(settings_, config_.log)));
             return result;
         });
 
@@ -9452,13 +10106,43 @@ std::chrono::milliseconds HostServer::clipboard_poll_interval() const {
 
 void HostServer::cancel_clipboard_work() {
     ++clipboard_epoch_;
-    if (clipboard_worker_) clipboard_worker_->Cancel();
+    if (clipboard_worker_) {
+        const auto cancellation = clipboard_worker_->CancelAndObserve();
+        if (cleanup_connection_id_) {
+            std::lock_guard lock(cleanup_ledger_->mutex);
+            cleanup_ledger_->prune_locked();
+            if (!cancellation.complete() || cleanup_ledger_->entries.contains(cleanup_connection_id_)) {
+                auto& entry = cleanup_ledger_->entries[cleanup_connection_id_];
+                entry.resource.connection_id = cleanup_connection_id_;
+                entry.resource.subject = pending_security_.ticket_subject;
+                entry.resource.control_role_revision = pending_security_.ticket_control_role_revision;
+                entry.clipboard = cancellation;
+                if (entry.complete())
+                    cleanup_ledger_->entries.erase(cleanup_connection_id_);
+            }
+        }
+    }
     if (clipboard_channel_) clipboard_channel_->CancelRemote();
     pending_virtual_files_.reset();
     clipboard_write_pending_ = false;
     clipboard_write_inflight_ = false;
     pending_clipboard_content_ = {};
     pending_clipboard_paths_.clear();
+}
+
+void HostServer::cancel_and_record_clipboard_files() {
+    if (!clipboard_channel_) return;
+    const auto cancellation = clipboard_channel_->CancelAndObserve();
+    if (!cleanup_connection_id_ || cancellation.complete()) return;
+    std::lock_guard lock(cleanup_ledger_->mutex);
+    cleanup_ledger_->prune_locked();
+    auto& entry = cleanup_ledger_->entries[cleanup_connection_id_];
+    entry.resource.connection_id = cleanup_connection_id_;
+    entry.resource.subject = pending_security_.ticket_subject;
+    entry.resource.control_role_revision = pending_security_.ticket_control_role_revision;
+    std::erase_if(entry.clipboard_files, [](const auto& old) { return old.complete(); });
+    entry.clipboard_files.push_back(cancellation);
+    entry.resource.clipboard_files_pending = true;
 }
 
 void HostServer::clear_clipboard_file_share() {
@@ -10471,7 +11155,7 @@ bool HostServer::handle_elevation_requests(std::string* error) {
     ElevationState state{elevation_request_, ElevationCode::Pending, {}};
     const bool request_allowed = allowed();
     if (!request_allowed || Clock::now() >= elevation_deadline_) {
-        elevation_task_->cancel();
+        cancel_elevation_task();
         state.code = request_allowed ? ElevationCode::Cancelled : ElevationCode::Denied;
         state.reason = request_allowed ? "the elevation request timed out" : "input control was revoked";
     } else {
@@ -10487,8 +11171,7 @@ bool HostServer::handle_elevation_requests(std::string* error) {
         elevation_task_->commit();
     } else if (state.code != ElevationCode::Pending &&
                state.code != ElevationCode::HelperReady) {
-        elevation_task_->cancel();
-        elevation_task_.reset();
+        cancel_elevation_task(true);
     }
     return true;
 }
@@ -10846,31 +11529,36 @@ bool HostServer::handle_session_requests(HostServerStats& stats, std::string* er
 
 bool HostServer::release_block_input(HostServerStats& stats, std::string* error,
                                      bool* peer_left, bool notify) {
-    if (!block_input_active_.exchange(false)) {
+    if (!block_input_active_.load()) {
         return true;
     }
-    stats.block_input_active = false;
     std::string release_error;
     const bool released =
         config_.host_control
             ? config_.host_control(HostAction::BlockInput, false, &release_error)
             : block_host_input(false, &release_error);
+    if (released) block_input_active_ = false;
+    else ++stats.block_input_release_failures;
+    stats.block_input_active = block_input_active_.load();
+    record_block_input_cleanup(!released);
     log(released ? "local input is released"
                  : "cannot release local input: " +
                        (release_error.empty() ? std::string("no reason given")
                                               : release_error));
     if (!notify) {
-        return true;
+        return released;
     }
     HostControlResult result;
     result.action = HostAction::BlockInput;
-    result.block_input = false;
-    result.code = HostActionCode::Denied;
-    result.reason = "the host released local input";
+    result.block_input = block_input_active_.load();
+    result.code = released ? HostActionCode::Denied : HostActionCode::Failed;
+    result.reason = released ? "the host released local input" :
+        release_error.empty() ? "local input release failed" : release_error;
     const Error sent = session_->send_host_action_result(result);
     if (sent.ok()) {
         publish_stats(stats);
-        return true;
+        if (!released) *error = "local input release failed: " + result.reason;
+        return released;
     }
     if (sent.status() == Status::Unavailable || sent.status() == Status::WaitTimeout) {
         *peer_left = true;
@@ -10881,19 +11569,22 @@ bool HostServer::release_block_input(HostServerStats& stats, std::string* error,
     return false;
 }
 
-void HostServer::release_block_input_local() {
-    if (!block_input_active_.exchange(false)) {
-        return;
+bool HostServer::release_block_input_local() {
+    if (!block_input_active_.load()) {
+        return true;
     }
     std::string release_error;
     const bool released =
         config_.host_control
             ? config_.host_control(HostAction::BlockInput, false, &release_error)
             : block_host_input(false, &release_error);
+    if (released) block_input_active_ = false;
+    record_block_input_cleanup(!released);
     log(released ? "local input is released"
                  : "cannot release local input: " +
                        (release_error.empty() ? std::string("no reason given")
                                               : release_error));
+    return released;
 }
 
 bool HostServer::send_sas_result(HostServerStats& stats, std::string* error, bool* peer_left) {

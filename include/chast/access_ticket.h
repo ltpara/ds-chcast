@@ -1,6 +1,6 @@
 #pragma once
 
-// Access-ticket v1 verification for managed hosts.
+// Access-ticket v1/v2 verification for managed hosts.
 //
 // The rendezvous server signs a short-lived ticket with a dedicated Ed25519
 // issuer key; hosts pin that public key out of band. This module mirrors
@@ -71,10 +71,49 @@ struct AccessTicket {
     std::array<uint8_t, kTicketClientKeySize> client_public_key{};
     uint32_t permissions = 0;
     uint32_t policy_version = 0;
+    // Zero denotes a legacy v1 ticket. V2 binds a nonzero role revision for
+    // this exact host/account; the native admission policy must check it.
+    std::array<uint8_t, 32> control_role_revision{};
     int64_t issued_at = 0;
     int64_t not_before = 0;
     int64_t expires_at = 0;
     std::string id;
+};
+
+inline constexpr size_t kControlPolicyMaxSubjects = 512;
+inline constexpr size_t kControlPolicyMaxSigned = 128 * 1024;
+
+struct ControlPolicyScope {
+    std::string subject;
+    std::array<uint8_t, 32> revision{};
+    uint32_t enabled = 0;
+    uint32_t disabled = 0;
+    uint32_t permission_ceiling = 0;
+    bool operator==(const ControlPolicyScope&) const = default;
+};
+
+struct ControlPolicy {
+    std::string issuer;
+    std::string key_id;
+    std::string host_id;
+    uint64_t serial = 0;
+    int64_t issued_at = 0;
+    std::vector<ControlPolicyScope> scopes;
+};
+
+TicketError decode_control_policy(const std::vector<uint8_t>& payload, ControlPolicy* out);
+
+// Accept only verified complete snapshots. The serial prevents rollback, but
+// ticket admission/revocation compares the individual subject revision.
+class ControlPolicyGuard {
+public:
+    bool apply(const ControlPolicy& verified, std::string* error);
+    bool allows(const AccessTicket& ticket, uint32_t* ceiling, std::string* error) const;
+    bool initialized() const { return serial_ != 0; }
+private:
+    uint64_t serial_ = 0;
+    std::string host_id_;
+    std::vector<ControlPolicyScope> scopes_;
 };
 
 // Parses one canonical envelope without its signature. Does not judge the
@@ -138,6 +177,12 @@ public:
     // Consumes the id of a ticket that passed inspect() and every other gate.
     // Returns Replayed or ReplayFull when the id cannot be used.
     TicketError commit(const AccessTicket& ticket, int64_t now_unix);
+
+    // Verifies a CRP1 snapshot with the administrator-pinned ticket issuer
+    // keys. It has a separate signature domain and exact host binding.
+    TicketError inspect_control_policy(const std::vector<uint8_t>& signed_policy,
+                                       const std::string& expected_host_id,
+                                       ControlPolicy* out) const;
 
     size_t replay_size() const;
 

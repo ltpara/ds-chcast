@@ -16,12 +16,18 @@ public:
         : generation(generation), entries_(std::move(entries)) {}
     const std::vector<ClipboardFileEntry>& entries() const override { return entries_; }
     bool Active() const override { return active_.load(); }
+    bool ReadsPending() const { return active_reads_.load() != 0; }
     void Cancel() override {
         active_ = false;
         std::lock_guard lock(mutex_);
         waiting_.clear(); queued_.clear(); cv_.notify_all();
     }
     bool Read(size_t index, uint64_t offset, uint32_t length, std::vector<uint8_t>& bytes, std::string* error) override {
+        struct ReadGuard {
+            std::atomic<size_t>& count;
+            explicit ReadGuard(std::atomic<size_t>& value) : count(value) { ++count; }
+            ~ReadGuard() { --count; }
+        } read_guard(active_reads_);
         bytes.clear();
         std::unique_lock lock(mutex_);
         auto fail = [&] { if (error) *error = "the remote clipboard read failed or was cancelled"; return false; };
@@ -62,6 +68,7 @@ private:
     struct Pending { ClipboardFileRead request; ClipboardFileData response; bool done = false; };
     std::vector<ClipboardFileEntry> entries_;
     std::atomic<bool> active_{true};
+    std::atomic<size_t> active_reads_{0};
     std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<std::shared_ptr<Pending>> queued_;
@@ -69,13 +76,16 @@ private:
 };
 
 struct ClipboardFileChannel::State {
-    struct Job { ClipboardFileRead request; std::shared_ptr<ClipboardVirtualFiles> source; };
+    struct Job { ClipboardFileRead request; std::shared_ptr<ClipboardVirtualFiles> source; uint64_t serial; };
     struct Done { ClipboardFileData response; std::shared_ptr<ClipboardVirtualFiles> source; };
     std::mutex mutex;
     std::condition_variable cv;
     std::deque<Job> jobs;
     std::deque<Done> results;
     bool stopped = false;
+    uint64_t next_serial = 0;
+    uint64_t active_serial = 0;
+    uint64_t cancelled_through = 0;
 };
 
 ClipboardFileChannel::ClipboardFileChannel() : state_(std::make_shared<State>()) {
@@ -85,6 +95,7 @@ ClipboardFileChannel::ClipboardFileChannel() : state_(std::make_shared<State>())
             state->cv.wait(lock, [&] { return state->stopped || !state->jobs.empty(); });
             if (state->stopped) return;
             auto job = std::move(state->jobs.front()); state->jobs.pop_front();
+            state->active_serial = job.serial;
             lock.unlock();
             ClipboardFileData response{job.request.request_id, job.request.generation};
             try {
@@ -93,8 +104,13 @@ ClipboardFileChannel::ClipboardFileChannel() : state_(std::make_shared<State>())
             } catch (...) { response.ok = false; }
             if (!response.ok) response.bytes.clear();
             lock.lock();
-            if (!state->stopped && state->results.size() < 8)
+            if (!state->stopped && job.serial > state->cancelled_through && state->results.size() < 8)
                 state->results.push_back({std::move(response), std::move(job.source)});
+            lock.unlock();
+            job.source.reset();
+            lock.lock();
+            state->active_serial = 0;
+            state->cv.notify_all();
         }
     }).detach();
 }
@@ -111,10 +127,37 @@ void ClipboardFileChannel::SetLocal(uint64_t generation, std::shared_ptr<Clipboa
 void ClipboardFileChannel::ClearLocal() {
     if (local_) local_->Cancel();
     local_.reset(); local_generation_ = 0;
+    std::lock_guard lock(state_->mutex);
+    state_->cancelled_through = state_->next_serial;
+    state_->jobs.clear(); state_->results.clear();
 }
 void ClipboardFileChannel::CancelRemote() {
-    if (remote_) { remote_->Cancel(); forget_generation_ = remote_->generation; }
+    std::erase_if(cancelled_remotes_, [](const auto& weak) {
+        const auto old = weak.lock(); return !old || !old->ReadsPending();
+    });
+    if (remote_) {
+        remote_->Cancel(); forget_generation_ = remote_->generation;
+        if (remote_->ReadsPending()) cancelled_remotes_.push_back(remote_);
+    }
     remote_.reset();
+}
+ClipboardFileChannel::Cancellation ClipboardFileChannel::CancelAndObserve() {
+    ClearLocal();
+    CancelRemote();
+    auto remotes = std::move(cancelled_remotes_);
+    cancelled_remotes_.clear();
+    uint64_t through;
+    { std::lock_guard lock(state_->mutex); through = state_->cancelled_through; }
+    Cancellation result;
+    result.pending_ = [state = std::weak_ptr<State>(state_), remotes = std::move(remotes), through] {
+        for (const auto& weak : remotes)
+            if (auto old = weak.lock(); old && old->ReadsPending()) return true;
+        const auto current = state.lock();
+        if (!current) return false;
+        std::lock_guard lock(current->mutex);
+        return current->active_serial != 0 && current->active_serial <= through;
+    };
+    return result;
 }
 std::shared_ptr<ClipboardVirtualFiles> ClipboardFileChannel::Receive(uint64_t generation,
                                                                    std::vector<ClipboardFileEntry> entries) {
@@ -143,7 +186,7 @@ void ClipboardFileChannel::Poll(QuicSession& session, bool sending, bool receivi
         if (sending && local_ && local_->Active() && request.generation == local_generation_) {
             std::lock_guard lock(state_->mutex);
             if (state_->jobs.size() + state_->results.size() < 8) {
-                state_->jobs.push_back({request, local_}); state_->cv.notify_one(); queued = true;
+                state_->jobs.push_back({request, local_, ++state_->next_serial}); state_->cv.notify_one(); queued = true;
             }
         }
         if (!queued) (void)session.send_clipboard_file_data({request.request_id, request.generation});

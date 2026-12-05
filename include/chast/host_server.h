@@ -32,6 +32,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -41,8 +42,10 @@
 #include "chast/carrier.h"
 #include "chast/capture.h"
 #include "chast/display_mode.h"
+#include "chast/display_cleanup.h"
 #include "chast/display_privacy.h"
 #include "chast/virtual_display.h"
+#include "chast/wallpaper.h"
 #include "chast/camera.h"
 #include "chast/clipboard.h"
 #include "chast/clipboard_worker.h"
@@ -55,6 +58,7 @@
 #include "chast/desktop.h"
 #include "chast/host_settings.h"
 #include "chast/input.h"
+#include "chast/media_cleanup.h"
 #include "chast/protocol.h"
 #include "chast/quic.h"
 
@@ -69,6 +73,37 @@ class WallpaperRemoval;
 struct AudioPlayerConfig;
 struct MicrophoneCaptureConfig;
 struct ViewerRegistry;
+struct HostCleanupLedger;
+class SharedWallpaper;
+class FileSendCleanup;
+struct FileSendAccess;
+
+// Outstanding backend calls or failed local-input restoration, retained after
+// a viewer worker departs. An empty list is not an all-resource receipt.
+struct HostResourceCleanup {
+    uint64_t connection_id = 0;
+    std::string subject;
+    std::array<uint8_t, 32> control_role_revision{};
+    bool clipboard_pending = false;
+    bool block_input_pending = false;
+    bool input_pending = false;
+    InputCleanupStatus input;
+    bool transport_pending = false;
+    QuicTransportCleanupStatus transport;
+    bool clipboard_files_pending = false;
+    bool media_pending = false;
+    std::vector<MediaCleanupStatus> media;
+    bool elevation_pending = false;
+    std::vector<ElevationCleanupStatus> elevation;
+    bool wallpaper_pending = false;
+    std::vector<WallpaperCleanupStatus> wallpaper;
+    bool display_pending = false;
+    std::vector<DisplayCleanupStatus> displays;
+    bool file_receive_pending = false;
+    std::vector<FileCleanupStatus> file_receivers;
+    bool file_source_pending = false;
+    std::vector<FileCleanupStatus> file_sources;
+};
 
 enum class HostState {
     Stopped,    // not started, or the run ended
@@ -136,6 +171,20 @@ struct HostServerStats {
     bool stats_received = false;
     ClientStats peer;
     InputStats input_stats;
+    InputCleanupStatus input_cleanup;
+    QuicTransportCleanupStatus transport_cleanup;
+    std::vector<MediaCleanupStatus> media_cleanup;
+    bool media_cleanup_observed = false;
+    bool elevation_cleanup_observed = false;
+    std::vector<ElevationCleanupStatus> elevation_cleanup;
+    bool wallpaper_cleanup_observed = false;
+    std::vector<WallpaperCleanupStatus> wallpaper_cleanup;
+    bool display_cleanup_observed = false;
+    std::vector<DisplayCleanupStatus> display_cleanup;
+    bool file_receive_cleanup_observed = false;
+    std::vector<FileCleanupStatus> file_receive_cleanup;
+    bool file_source_cleanup_observed = false;
+    std::vector<FileCleanupStatus> file_source_cleanup;
     uint64_t input_events = 0;
     uint64_t input_releases = 0;
     // Clipboard updates applied locally (received from the viewer) and sent
@@ -193,6 +242,7 @@ struct HostServerStats {
     uint64_t host_actions = 0;
     uint64_t host_action_failures = 0;
     bool block_input_active = false;
+    uint64_t block_input_release_failures = 0;
     // Sessions the host closed itself after the configured idle timeout ran
     // out. Zero while auto-disconnect is off or the viewer keeps interacting.
     uint64_t idle_disconnects = 0;
@@ -424,6 +474,8 @@ struct HostServerConfig {
     // Production callers leave these unset.
     std::function<void(const INPUT&)> dry_run_input_observer;
     std::function<void(const char*)> input_release_trace;
+    DryRunInputApiResultProvider dry_run_input_api_result_provider;
+    DryRunInputDesktopProvider dry_run_input_desktop_provider;
     bool want_hdr = true;
     bool capture_cursor = true;
     CaptureBackend capture_backend = CaptureBackend::Auto;
@@ -618,6 +670,7 @@ public:
 
     HostStatus status() const;
     std::vector<HostViewer> viewers() const;
+    std::vector<HostResourceCleanup> resource_cleanup() const;
     // All ID-based actions fail for a departed connection. They never choose
     // another viewer, including a subsequent viewer on a sequential listener.
     bool set_permissions(uint64_t connection_id, PermissionMask permissions);
@@ -634,6 +687,9 @@ public:
     // call from any thread.
     void revoke_managed_sessions(const std::string& reason, uint32_t policy_version,
                                  const std::string& kid = std::string());
+    // The agent must persist the exact signed snapshot before this call.
+    // Verified subject revision changes only end matching managed viewers.
+    bool apply_control_policy(const std::vector<uint8_t>& signed_policy, std::string* error);
     // The token CLI/automation needs right now. Rotates after a one-time
     // session.
     std::string token() const;
@@ -718,6 +774,7 @@ private:
     // Returns false when the session ends here; `error` stays empty for a
     // deliberate refusal, which is not a transport failure.
     bool apply_ticket_renewals(std::string* error);
+    void enforce_control_role_policy();
     // Starts one worker for an accepted connection and makes it the focused
     // viewer for status() and the operator actions. `run_seconds_left` is what
     // remains of the listener's run budget (0 = unlimited): the worker ends its
@@ -830,7 +887,40 @@ private:
     // the session-end guard passes false because the connection is going away.
     bool release_block_input(HostServerStats& stats, std::string* error, bool* peer_left,
                              bool notify);
-    void release_block_input_local();
+    bool release_block_input_local();
+    void record_block_input_cleanup(bool pending);
+    // `retry` is kept with an unresolved entry when a desktop switch left
+    // input on another desktop, so the obligation can heal after the worker.
+    void record_input_cleanup(const InputCleanupStatus& status,
+                              std::function<InputCleanupStatus()> retry = {});
+    void record_transport_cleanup(const QuicTransportCleanupStatus& status);
+    void cancel_and_record_clipboard_files();
+    std::unique_ptr<IDxgiCapturer> track_media_capture(std::unique_ptr<IDxgiCapturer> capture);
+    void record_media_cleanup();
+    std::vector<MediaCleanupObservation> session_media_cleanup_;
+    std::vector<std::shared_ptr<IElevationTask>> session_elevation_cleanup_;
+    std::vector<DisplayCleanupObservation> session_display_cleanup_;
+    void record_display_cleanup();
+    std::vector<FileCleanupObservation> session_file_receive_cleanup_;
+    void record_file_receive_cleanup();
+    std::unique_ptr<FileReceiver> make_file_receiver(FileReceiveOptions options, uint32_t transfer_id,
+        bool clipboard, uint64_t* resume_offset, std::string* error);
+    std::mutex file_source_cleanup_mutex_;
+    std::vector<std::shared_ptr<FileSendCleanup>> session_file_sources_;
+    std::atomic<int64_t> file_source_deadline_{(std::numeric_limits<int64_t>::max)()};
+    void record_file_source_cleanup();
+    void track_file_source(const std::shared_ptr<FileSendCleanup>& context);
+    void update_file_source_deadline();
+    void retire_file_source();
+    void reap_file_hasher(bool wait = false);
+    void close_file_reader();
+    void cancel_elevation_task(bool reset = false);
+    void record_elevation_cleanup();
+    std::shared_ptr<SharedWallpaper> wallpaper_pool_;
+    // Retries retained desktop-switch input obligations on the current input
+    // desktop and clears the ones that are now released. Without `force` at
+    // most once per second. Helper and wallpaper cleanup use the same tick.
+    void retry_input_cleanup(bool force);
     // Serves a viewer that asked for a file-transfer-only session: no capture,
     // encoder, display or audio exists. The same file machinery as a desktop
     // session runs in a short polling loop until the viewer leaves.
@@ -917,6 +1007,8 @@ private:
     // live count, the focused viewer and the single control lease. Null on a
     // sequential host.
     std::shared_ptr<ViewerRegistry> registry_;
+    std::shared_ptr<HostCleanupLedger> cleanup_ledger_;
+    uint64_t cleanup_connection_id_ = 0; // host thread; survives retiring the public ID
     // Viewer workers only. `self_` lets a worker register itself as focused;
     // `finished_` tells the parent its thread is about to end.
     std::weak_ptr<HostServer> self_;
@@ -958,6 +1050,8 @@ private:
     bool managed_session_ = false;
     std::string ticket_key_id_;
     uint32_t ticket_policy_version_ = 0;
+    std::string ticket_subject_;
+    std::array<uint8_t,32> ticket_control_role_revision_{};
 
     // The operator download. Queued by the UI, hashed off the frame loop,
     // then offered and streamed from the host thread.
@@ -975,7 +1069,8 @@ private:
         Stage stage = Stage::kNone;
         uint32_t transfer_id = 0;
         std::string path;
-        std::shared_ptr<void> file_access_token;
+        std::shared_ptr<FileSendAccess> file_access_token;
+        std::shared_ptr<FileSendCleanup> cleanup;
         bool clipboard = false;
         std::string name;
         std::string error;
@@ -1007,10 +1102,13 @@ private:
     mutable std::mutex download_mutex_;
     FileSend send_;
     std::thread send_hasher_;
+    std::atomic<bool> send_hasher_cancel_{false};
     uint32_t next_send_id_ = 1;
+    uint32_t allocate_file_send_id(); // Caller holds download_mutex_.
     std::string pending_download_path_;
     bool pending_download_clipboard_ = false;
-    std::shared_ptr<void> pending_download_token_;
+    std::shared_ptr<FileSendAccess> pending_download_token_;
+    std::shared_ptr<FileSendCleanup> pending_download_cleanup_;
     // Preassigned for a viewer-requested download so the answer can name the
     // transfer id before hashing starts; 0 for an operator download.
     uint32_t pending_download_transfer_id_ = 0;
@@ -1119,6 +1217,8 @@ private:
     };
 
     std::unique_ptr<ActiveUpload> upload_;
+    // Closed regular receivers whose partials may receive a late FileCancel.
+    std::map<uint32_t, std::shared_ptr<FileReceiver>> preserved_uploads_;
     // A viewer upload whose destination already holds the name (v69). The
     // host creates nothing and answers nothing until the viewer decides; so
     // no timeout runs while a person is looking at the prompt.
@@ -1146,7 +1246,7 @@ private:
         std::map<std::string, int64_t> records;
     };
     std::shared_ptr<DenialAuditState> denial_audit_ = std::make_shared<DenialAuditState>();
-    std::ifstream download_stream_;
+    std::unique_ptr<FileReader> download_stream_;
     double download_tokens_ = 0.0;
     std::chrono::steady_clock::time_point download_token_time_;
 

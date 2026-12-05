@@ -452,6 +452,9 @@ struct ManagedPolicyState {
     // is granted; the host intersects it with local policy once tickets arrive.
     uint32_t permission_ceiling = 0;
     int64_t updated_at_ms = 0;
+    // Optional issuer-signed CRP1 snapshot. Its signature and scope are
+    // verified by HostSecurity, not inferred from this JSON marker.
+    std::string control_policy;
 };
 ManagedPolicyState read_managed_policy_state(const std::string& path);
 // Writes <stem>.policy-ack.json after confirming that the shared marker

@@ -1,9 +1,11 @@
 package agent
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -19,6 +21,7 @@ type DevicePolicy struct {
 	PermissionCeiling uint32 `json:"permission_ceiling,omitempty"`
 	PolicyVersion     uint32 `json:"policy_version"`
 	UpdatedAtMS       int64  `json:"updated_at_ms,omitempty"`
+	ControlPolicy     string `json:"control_policy,omitempty"`
 }
 
 // Valid reports whether the mode is one this build understands. The agent
@@ -54,22 +57,65 @@ type policyStateFile struct {
 	PolicyVersion     uint32 `json:"policy_version,omitempty"`
 	UpdatedAtMS       int64  `json:"updated_at_ms,omitempty"`
 	RecordedAtMS      int64  `json:"recorded_at_ms"`
+	ControlPolicy     string `json:"control_policy,omitempty"`
+}
+
+const maxPolicyStateBytes = 256 << 10
+
+func readPolicyStateFile(path string) (policyStateFile, bool, error) {
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return policyStateFile{}, false, nil
+	}
+	if err != nil {
+		return policyStateFile{}, false, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxPolicyStateBytes+1))
+	if err != nil || len(data) > maxPolicyStateBytes {
+		return policyStateFile{}, true, fmt.Errorf("device policy state is unreadable or too large")
+	}
+	var state policyStateFile
+	if err := json.Unmarshal(data, &state); err != nil {
+		return policyStateFile{}, true, fmt.Errorf("device policy state %s: %w", path, err)
+	}
+	fields := map[string]json.RawMessage{}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	opening, err := decoder.Token()
+	if err != nil || opening != json.Delim('{') {
+		return policyStateFile{}, true, fmt.Errorf("device policy state must be an object")
+	}
+	for decoder.More() {
+		token, err := decoder.Token()
+		key, ok := token.(string)
+		if err != nil || !ok {
+			return policyStateFile{}, true, errors.New("invalid device policy key")
+		}
+		if _, exists := fields[key]; exists {
+			return policyStateFile{}, true, errors.New("duplicate device policy key")
+		}
+		var raw json.RawMessage
+		if err := decoder.Decode(&raw); err != nil {
+			return policyStateFile{}, true, err
+		}
+		fields[key] = raw
+	}
+	if _, present := fields["managed"]; !present {
+		return policyStateFile{}, true, errors.New("device policy state has no managed marker")
+	}
+	if _, present := fields["control_policy"]; present && (state.ControlPolicy == "" || !state.Managed) {
+		return policyStateFile{}, true, fmt.Errorf("device policy state has an incomplete control policy")
+	}
+	return state, true, nil
 }
 
 // loadPolicyState returns the persisted policy and whether the file exists.
 // An unknown mode is preserved so the host can keep the device managed; only
 // an incomplete managed statement is an error. A missing file is not managed.
 func loadPolicyState(path string) (*DevicePolicy, bool, error) {
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	var state policyStateFile
-	if err := json.Unmarshal(data, &state); err != nil {
-		return nil, false, fmt.Errorf("device policy state %s: %w", path, err)
+	state, exists, err := readPolicyStateFile(path)
+	if err != nil || !exists {
+		return nil, exists, err
 	}
 	if !state.Managed {
 		return nil, true, nil
@@ -79,6 +125,7 @@ func loadPolicyState(path string) (*DevicePolicy, bool, error) {
 		PermissionCeiling: state.PermissionCeiling,
 		PolicyVersion:     state.PolicyVersion,
 		UpdatedAtMS:       state.UpdatedAtMS,
+		ControlPolicy:     state.ControlPolicy,
 	}
 	if policy.Mode == "" || policy.PolicyVersion == 0 {
 		return nil, false, fmt.Errorf("device policy state %s: managed policy is incomplete", path)
@@ -147,6 +194,7 @@ func savePolicyState(path string, policy *DevicePolicy, now time.Time) error {
 		state.PermissionCeiling = policy.PermissionCeiling
 		state.PolicyVersion = policy.PolicyVersion
 		state.UpdatedAtMS = policy.UpdatedAtMS
+		state.ControlPolicy = policy.ControlPolicy
 	}
 	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
@@ -178,5 +226,28 @@ func savePolicyState(path string, policy *DevicePolicy, now time.Time) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, path)
+	if err := protectPolicyStateFile(tmpName); err != nil {
+		return err
+	}
+	return replacePolicyStateFile(tmpName, path)
+}
+
+// policyRenameDelays are the waits between replacement attempts. chast-host
+// opens these files with delete sharing, which the POSIX-semantics rename
+// replaces through. A reader that omits FILE_SHARE_DELETE (an older host or
+// an operator tool), or a file system without POSIX renames, still blocks the
+// replacement briefly, so transient failures are retried.
+var policyRenameDelays = []time.Duration{10 * time.Millisecond, 25 * time.Millisecond,
+	50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond}
+
+func replacePolicyStateFile(from, to string) error {
+	err := renamePolicyStateFile(from, to)
+	for _, delay := range policyRenameDelays {
+		if err == nil || !transientReplaceError(err) {
+			break
+		}
+		time.Sleep(delay)
+		err = renamePolicyStateFile(from, to)
+	}
+	return err
 }

@@ -9,9 +9,18 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <memory>
 #include <string>
 
 namespace chast::host {
+
+// Result state only: never owns the manager process or helper session.
+struct PortableHelperManagerLifecycle {
+  mutable std::mutex mutex;
+  bool launch_attempted = false, launch_returned = false, manager_launched = false;
+  bool grant_delivery_attempted = false, stop_acknowledged = false, process_exited = false;
+  std::string error;
+};
 
 namespace detail {
 
@@ -22,7 +31,8 @@ using PortableHelperManagerProcessNotice =
 // which closes it after the process exits. On failure the caller retains it.
 bool monitor_portable_helper_manager_process_until_exit(
     HANDLE process, DWORD process_id,
-    const PortableHelperManagerProcessNotice& notice, std::string* error);
+    const PortableHelperManagerProcessNotice& notice, std::string* error,
+    std::shared_ptr<PortableHelperManagerLifecycle> lifecycle = {});
 
 // Waits for an aborted manager, terminates it only before grant delivery, and
 // transfers any still-live process handle to the exit monitor. A true return
@@ -30,7 +40,8 @@ bool monitor_portable_helper_manager_process_until_exit(
 bool supervise_aborted_portable_helper_manager(
     HANDLE* process, bool grant_was_sent, uint32_t timeout_ms,
     const PortableHelperManagerProcessNotice& notice,
-    std::string* diagnostic, std::string* error);
+    std::string* diagnostic, std::string* error,
+    std::shared_ptr<PortableHelperManagerLifecycle> lifecycle = {});
 
 }  // namespace detail
 
@@ -147,7 +158,8 @@ class PortableHelperElevatedManagerSession final {
       Revalidate revalidate,
       std::unique_ptr<PortableHelperElevatedManagerSession>* session,
       std::string* error, Launcher launcher = {},
-      ProcessNotice process_notice = {});
+      ProcessNotice process_notice = {},
+      std::shared_ptr<PortableHelperManagerLifecycle> lifecycle = {});
   ~PortableHelperElevatedManagerSession();
   PortableHelperElevatedManagerSession(
       const PortableHelperElevatedManagerSession&) = delete;
@@ -184,6 +196,8 @@ class PortableHelperElevatedManagerSession final {
   bool ready_ = false;
   bool stop_acknowledged_ = false;
   bool stopped_ = false;
+  std::shared_ptr<PortableHelperManagerLifecycle> lifecycle_ =
+      std::make_shared<PortableHelperManagerLifecycle>();
 };
 
 // Entry point for the same-binary `--portable-helper-manager` process. It

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/ltpara/ds-chcast/server/internal/account"
@@ -84,9 +85,28 @@ func (s *server) lookupAdmission(hostID string, subject lookupSubject) (bool, st
 	if s.cfg.Accounts == nil {
 		return true, "", nil
 	}
+	if err := s.cfg.Accounts.CheckControlRoleHostRecovery(hostID); err != nil {
+		if errors.Is(err, account.ErrControlRoleRecoveryRequired) {
+			return false, err.Error(), nil
+		}
+		return false, "", err
+	}
 	admission, err := s.deviceAdmission(hostID, subject.UserID, subject.Username)
 	if err != nil {
 		return false, "", err
+	}
+	if !admission.Managed && subject.UserID != "" {
+		// Only an account that is or was role-bound on this host has a role
+		// context there; for it an unmanaged device fails closed. Shared
+		// credentials and never-bound accounts keep the unmanaged behavior, so
+		// historical role state cannot lock everyone out of the device.
+		known, err := s.cfg.Accounts.KnownControlRoleSubject(subject.UserID, hostID)
+		if err != nil {
+			return false, "", err
+		}
+		if known {
+			return false, "control roles require a centrally managed device", nil
+		}
 	}
 	if !admission.Managed || admission.Allowed {
 		return true, "", nil

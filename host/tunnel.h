@@ -26,6 +26,7 @@ struct TunnelPolicy {
     uint32_t permission_ceiling = 0;
     uint32_t policy_version = 0;
     int64_t updated_at_ms = 0;
+	std::string control_policy;
 };
 
 struct TunnelEvent {

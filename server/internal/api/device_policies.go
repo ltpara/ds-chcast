@@ -232,33 +232,74 @@ func (s *server) syncRegistryPolicy(peerID string) {
 	}()
 }
 
-// hostDevicePolicy is the policy statement a host receives on registration.
-// Unmanaged devices get nil so they keep the v61 local-authentication
-// behavior; the account allow list stays server-side because ticket issuance
-// already applies it.
-func (s *server) hostDevicePolicy(peerID string) (*hostDevicePolicy, error) {
+// hostPolicyState is the policy statement a host receives on registration and
+// on a v2 event response.
+type hostPolicyState struct {
+	// device is nil for an unmanaged device, which keeps the v61
+	// local-authentication behavior; the account allow list stays server-side
+	// because ticket issuance already applies it.
+	device *hostDevicePolicy
+	// control is the signed complete CRP1 snapshot, empty for a host that never
+	// had a role-bound subject or when controlErr is set.
+	control string
+	// controlErr means a role snapshot exists but could not be read or signed
+	// (no issuer, retired key, damaged row). The base policy is still exact;
+	// the host keeps its last verified role state, and a host without one
+	// refuses role-scoped v2 tickets, so omitting CRP1 never widens access.
+	controlErr error
+}
+
+// hostPolicies reads the base device policy and the complete role snapshot.
+// Only a failure to read the base policy is an error: answering without it
+// would make a managed host treat itself as unmanaged.
+func (s *server) hostPolicies(peerID string) (hostPolicyState, error) {
 	if s.cfg.Accounts == nil {
-		return nil, nil
+		return hostPolicyState{}, nil
+	}
+	// Retries a refresh a narrowing security action deferred, or performs the
+	// first one after this process started; a no-op while current.
+	if err := s.cfg.Accounts.RefreshDeferredControlRolePolicies(); err != nil {
+		s.cfg.Logger.Warn("deferred control role policy refresh failed; hosts keep their previous role snapshot",
+			"error", err)
 	}
 	// A device that registers after an assignment was created has no
 	// materialised row yet; reconcile before reading so registration carries
 	// the assigned policy instead of the unmanaged state.
 	if _, _, err := s.cfg.Accounts.ReconcileDevicePolicies([]string{peerID}); err != nil {
-		return nil, err
+		return hostPolicyState{}, err
 	}
 	policy, managed, err := s.cfg.Accounts.DevicePolicy(peerID)
 	if err != nil {
-		return nil, err
+		return hostPolicyState{}, err
 	}
-	if !managed {
-		return nil, nil
+	var state hostPolicyState
+	if managed {
+		state.device = &hostDevicePolicy{
+			Mode:              policy.Mode,
+			PermissionCeiling: policy.PermissionCeiling,
+			PolicyVersion:     policy.PolicyVersion,
+			UpdatedAtMS:       policy.UpdatedAt.UnixMilli(),
+		}
 	}
-	return &hostDevicePolicy{
-		Mode:              policy.Mode,
-		PermissionCeiling: policy.PermissionCeiling,
-		PolicyVersion:     policy.PolicyVersion,
-		UpdatedAtMS:       policy.UpdatedAt.UnixMilli(),
-	}, nil
+	signed, err := s.signedControlRolePolicy(peerID)
+	if err != nil {
+		state.controlErr = err
+		return state, nil
+	}
+	if signed == nil {
+		return state, nil
+	}
+	state.control = signed.encoded
+	// The role snapshot and its base policy were materialized by the same
+	// transaction, so they normally travel together. The live base wins only
+	// when it is a newer managed version: a narrowing device-policy change
+	// whose role refresh was deferred must still reach the host. A live
+	// unmanaged state never replaces a managed snapshot base.
+	if managed && (signed.device == nil || policy.PolicyVersion > signed.device.PolicyVersion) {
+		return state, nil
+	}
+	state.device = signed.device
+	return state, nil
 }
 
 // reportDevicePolicyReceipt is called by a controlled host after it has

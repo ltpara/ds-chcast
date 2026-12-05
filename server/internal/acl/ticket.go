@@ -18,6 +18,9 @@ const (
 	// FormatVersion is the ticket envelope version. Unknown versions are
 	// rejected rather than parsed leniently.
 	FormatVersion = 1
+	// ControlRoleFormatVersion adds the authenticated per-subject role
+	// revision. A v1-only host must reject it, rather than ignore role limits.
+	ControlRoleFormatVersion = 2
 	// AlgorithmEd25519 is the only signature algorithm in this version.
 	AlgorithmEd25519 = 1
 	// MaxLifetime bounds every ticket. Renewal is a new ticket, never a longer
@@ -32,6 +35,15 @@ const (
 // DomainPrefix is prepended to the encoded envelope before signing. It keeps a
 // ticket signature from validating as any other server-signed message.
 var DomainPrefix = []byte("chast-access-ticket-v1\x00")
+
+var controlRoleTicketDomain = []byte("chast-access-ticket-v2\x00")
+
+func ticketDomain(version byte) []byte {
+	if version == ControlRoleFormatVersion {
+		return controlRoleTicketDomain
+	}
+	return DomainPrefix
+}
 
 const (
 	maxIssuer      = 128
@@ -73,6 +85,7 @@ type Ticket struct {
 	ClientPublicKey          [clientKeySize]byte
 	Permissions              uint32
 	PolicyVersion            uint32
+	ControlRoleRevision      [32]byte
 	IssuedAt                 int64
 	NotBefore                int64
 	ExpiresAt                int64
@@ -87,7 +100,11 @@ func (t Ticket) Encode() ([]byte, error) {
 		return nil, err
 	}
 	out := make([]byte, 0, maxPayload)
-	out = append(out, FormatVersion, AlgorithmEd25519, 0, 0)
+	version := byte(FormatVersion)
+	if t.ControlRoleRevision != [32]byte{} {
+		version = ControlRoleFormatVersion
+	}
+	out = append(out, version, AlgorithmEd25519, 0, 0)
 	out = appendField(out, t.Issuer)
 	out = appendField(out, t.Audience)
 	out = appendField(out, t.KeyID)
@@ -97,6 +114,9 @@ func (t Ticket) Encode() ([]byte, error) {
 	out = append(out, t.ClientPublicKey[:]...)
 	out = binary.BigEndian.AppendUint32(out, t.Permissions)
 	out = binary.BigEndian.AppendUint32(out, t.PolicyVersion)
+	if version == ControlRoleFormatVersion {
+		out = append(out, t.ControlRoleRevision[:]...)
+	}
 	out = binary.BigEndian.AppendUint64(out, uint64(t.IssuedAt))
 	out = binary.BigEndian.AppendUint64(out, uint64(t.NotBefore))
 	out = binary.BigEndian.AppendUint64(out, uint64(t.ExpiresAt))
@@ -113,7 +133,7 @@ func Decode(payload []byte) (Ticket, error) {
 	if len(payload) < minPayloadSize || len(payload) > maxPayload {
 		return Ticket{}, ErrMalformed
 	}
-	if payload[0] != FormatVersion || payload[1] != AlgorithmEd25519 {
+	if (payload[0] != FormatVersion && payload[0] != ControlRoleFormatVersion) || payload[1] != AlgorithmEd25519 {
 		return Ticket{}, ErrUnsupported
 	}
 	if payload[2] != 0 || payload[3] != 0 {
@@ -150,6 +170,14 @@ func Decode(payload []byte) (Ticket, error) {
 	}
 	if t.PolicyVersion, err = r.u32(); err != nil {
 		return Ticket{}, err
+	}
+	if payload[0] == ControlRoleFormatVersion {
+		if t.ControlRoleRevision, err = r.clientKey(); err != nil {
+			return Ticket{}, err
+		}
+		if t.ControlRoleRevision == [32]byte{} {
+			return Ticket{}, fmt.Errorf("%w: v2 control role revision is empty", ErrField)
+		}
 	}
 	if t.IssuedAt, err = r.i64(); err != nil {
 		return Ticket{}, err
@@ -237,8 +265,9 @@ func (i *Issuer) Sign(t Ticket, now time.Time) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	msg := make([]byte, 0, len(DomainPrefix)+len(payload))
-	msg = append(msg, DomainPrefix...)
+	domain := ticketDomain(payload[0])
+	msg := make([]byte, 0, len(domain)+len(payload))
+	msg = append(msg, domain...)
 	msg = append(msg, payload...)
 	return append(payload, ed25519.Sign(i.priv, msg)...), nil
 }
@@ -290,8 +319,9 @@ func (v *Verifier) Verify(signed []byte, now time.Time) (Ticket, error) {
 	if !ok {
 		return Ticket{}, ErrUnknownKey
 	}
-	msg := make([]byte, 0, len(DomainPrefix)+len(payload))
-	msg = append(msg, DomainPrefix...)
+	domain := ticketDomain(payload[0])
+	msg := make([]byte, 0, len(domain)+len(payload))
+	msg = append(msg, domain...)
 	msg = append(msg, payload...)
 	if !ed25519.Verify(pub, msg, sig) {
 		return Ticket{}, ErrSignature

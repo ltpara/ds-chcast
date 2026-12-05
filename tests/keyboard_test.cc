@@ -1,11 +1,15 @@
 #include "keyboard_capture.h"
 #include "local_text_input.h"
 #include <imm.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <future>
 #include <iostream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -68,6 +72,208 @@ chast::InputEvent pen_event(chast::TouchAction action) {
     event.pen.y = 120;
     event.pen.pressure = 512;
     return event;
+}
+
+chast::InputEvent mouse_move() {
+    chast::InputEvent event;
+    event.kind = chast::InputKind::Mouse;
+    event.mouse.action = chast::MouseAction::Move;
+    event.mouse.x = 10;
+    event.mouse.y = 10;
+    return event;
+}
+
+// A dry-run desktop the tests switch between, and every OS call the injector
+// prepared, with the desktop it was attached to at that moment.
+struct DesktopFixture {
+    std::mutex mutex;
+    std::string desktop = "Default";
+    struct Call { std::string desktop; bool key_up = false; bool button_up = false; };
+    std::vector<Call> calls;
+    bool fail_key_up = false;
+
+    void set(const std::string& name) { std::lock_guard lock(mutex); desktop = name; }
+    std::string current() { std::lock_guard lock(mutex); return desktop; }
+    size_t releases_on(const std::string& name) {
+        std::lock_guard lock(mutex);
+        return static_cast<size_t>(std::count_if(calls.begin(), calls.end(), [&](const Call& call) {
+            return (call.key_up || call.button_up) && call.desktop == name;
+        }));
+    }
+    chast::InputSideEffectObserver observer() {
+        chast::InputSideEffectObserver result;
+        result.prepare = [this](const chast::InputSideEffectIntent& intent) {
+            Call call;
+            call.desktop = intent.input_desktop_name;
+            for (const INPUT& input : intent.inputs) {
+                if (input.type == INPUT_KEYBOARD) call.key_up |= (input.ki.dwFlags & KEYEVENTF_KEYUP) != 0;
+                if (input.type == INPUT_MOUSE) call.button_up |= (input.mi.dwFlags & MOUSEEVENTF_LEFTUP) != 0;
+            }
+            std::lock_guard lock(mutex);
+            calls.push_back(call);
+            return true;
+        };
+        result.complete = [](const chast::InputSideEffectResult&) { return true; };
+        return result;
+    }
+    chast::DryRunInputApiResultProvider api() {
+        return [this](const chast::InputSideEffectIntent& intent) {
+            std::lock_guard lock(mutex);
+            for (const INPUT& input : intent.inputs) {
+                if (fail_key_up && input.type == INPUT_KEYBOARD && (input.ki.dwFlags & KEYEVENTF_KEYUP) != 0)
+                    return chast::DryRunInputApiResult{0u, ERROR_ACCESS_DENIED};
+            }
+            return chast::DryRunInputApiResult{1u, ERROR_SUCCESS};
+        };
+    }
+};
+
+template <typename Predicate>
+bool wait_until(Predicate predicate, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (predicate()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return predicate();
+}
+
+// A UAC prompt or the lock screen while a key or button is held: the held
+// state is left on the old desktop and may only be lifted there. It must keep
+// cleanup incomplete while away, then heal once input is back on that desktop,
+// whether the injector still runs or was already stopped.
+void desktop_switch_recovery(const std::function<HKL()>& layout) {
+    std::string error;
+    // The follow is rate limited to one look per 250 ms.
+    const auto next_look = [] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); };
+    {
+        DesktopFixture fixture;
+        auto injector = chast::InputInjector::create(true, &error, {}, layout, [] { return false; },
+            {}, fixture.observer(), fixture.api(), [&fixture] { return fixture.current(); });
+        check(injector != nullptr, "desktop-switch injector starts with a dry-run desktop");
+        if (injector) {
+            chast::InputEvent left;
+            left.kind = chast::InputKind::Mouse;
+            left.mouse.action = chast::MouseAction::ButtonDown;
+            left.mouse.buttons = chast::kMouseLeft;
+            // The bitmap keeps Ctrl down; a zero bitmap would lift it first.
+            left.modifiers = chast::kModifierLeftCtrl;
+            check(injector->submit_and_wait(input_key(0xE0, true)) && injector->submit_and_wait(left),
+                  "Ctrl and the left button are held on the Default desktop");
+            fixture.set("Winlogon");
+            next_look();
+            check(injector->submit_and_wait(mouse_move()), "input continues on the secure desktop");
+            auto cleanup = injector->cleanup_status();
+            check(cleanup.abandoned_desktop_states == 1 && cleanup.held_keys == 0 &&
+                      cleanup.held_buttons == 0 && fixture.releases_on("Winlogon") == 0,
+                  "a switch sets the held state aside without lifting it on the new desktop");
+            fixture.set("Default");
+            check(wait_until([&] { return injector->cleanup_status().abandoned_desktop_states == 0; },
+                             std::chrono::seconds(4)),
+                  "an idle injector notices the switch back without a new event");
+            cleanup = injector->cleanup_status();
+            check(cleanup.recovered_desktop_states == 1 && cleanup.held_keys == 0 &&
+                      cleanup.held_buttons == 0 && fixture.releases_on("Default") == 2 &&
+                      fixture.releases_on("Winlogon") == 0,
+                  "the abandoned key and button are released on the desktop they were pressed on");
+            injector->stop();
+            check(injector->cleanup_status().complete(), "recovered desktop state lets cleanup complete");
+        }
+    }
+    {
+        DesktopFixture fixture;
+        auto injector = chast::InputInjector::create(true, &error, {}, layout, [] { return false; },
+            {}, fixture.observer(), fixture.api(), [&fixture] { return fixture.current(); });
+        check(injector != nullptr, "stopped-retry injector starts");
+        if (injector) {
+            check(injector->submit_and_wait(input_key(0xE1, true)), "Shift is held on the Default desktop");
+            fixture.set("Winlogon");
+            next_look();
+            check(injector->submit_and_wait(mouse_move()), "the session moves to the lock screen");
+            injector->stop();
+            auto cleanup = injector->cleanup_status();
+            check(cleanup.thread_joined && !cleanup.complete() && cleanup.abandoned_desktop_states == 1,
+                  "stopping on another desktop keeps the abandoned state unresolved");
+            cleanup = injector->retry_abandoned_release();
+            check(!cleanup.complete() && cleanup.abandoned_desktop_states == 1 &&
+                      fixture.releases_on("Winlogon") == 0 && fixture.releases_on("Default") == 0,
+                  "a retry while the other desktop has input releases nothing");
+            fixture.set("Default");
+            cleanup = injector->retry_abandoned_release();
+            check(cleanup.complete() && cleanup.thread_joined && cleanup.recovered_desktop_states == 1 &&
+                      fixture.releases_on("Default") == 1 && fixture.releases_on("Winlogon") == 0,
+                  "a retry after the switch back releases the key there and completes cleanup");
+            const size_t calls = fixture.calls.size();
+            cleanup = injector->retry_abandoned_release();
+            check(cleanup.complete() && fixture.calls.size() == calls,
+                  "a completed cleanup is not retried again");
+        }
+    }
+    {
+        DesktopFixture fixture;
+        auto injector = chast::InputInjector::create(true, &error, {}, layout, [] { return false; },
+            {}, fixture.observer(), fixture.api(), [&fixture] { return fixture.current(); });
+        check(injector != nullptr, "transient stopped recovery injector starts");
+        if (injector) {
+            check(injector->submit_and_wait(input_key(0x04, true)), "A is held before stopped recovery");
+            fixture.set("Winlogon");
+            next_look();
+            check(injector->submit_and_wait(mouse_move()), "stopped recovery moves to Winlogon");
+            injector->stop();
+            { std::lock_guard lock(fixture.mutex); fixture.fail_key_up = true; }
+            fixture.set("Default");
+            auto cleanup = injector->retry_abandoned_release();
+            check(!cleanup.complete() && cleanup.abandoned_desktop_states == 1 &&
+                      cleanup.held_keys == 0 && cleanup.recovered_desktop_states == 0 &&
+                      fixture.releases_on("Default") == 1,
+                  "failed post-stop release keeps its desktop obligation retryable");
+            fixture.set("Winlogon");
+            cleanup = injector->retry_abandoned_release();
+            check(cleanup.abandoned_desktop_states == 1 && fixture.releases_on("Winlogon") == 0,
+                  "a failed stopped recovery is never released on a different desktop");
+            { std::lock_guard lock(fixture.mutex); fixture.fail_key_up = false; }
+            fixture.set("Default");
+            cleanup = injector->retry_abandoned_release();
+            check(cleanup.complete() && cleanup.recovered_desktop_states == 1 &&
+                      fixture.releases_on("Default") == 2,
+                  "a later post-stop retry completes after transient API failure");
+        }
+    }
+    {
+        DesktopFixture fixture;
+        auto injector = chast::InputInjector::create(true, &error, {}, layout, [] { return false; },
+            {}, fixture.observer(), fixture.api(), [&fixture] { return fixture.current(); });
+        check(injector != nullptr, "failed-recovery injector starts");
+        if (injector) {
+            check(injector->submit_and_wait(input_key(0xE2, true)), "Alt is held on the Default desktop");
+            fixture.set("Winlogon");
+            next_look();
+            check(injector->submit_and_wait(mouse_move()), "the session moves to a UAC prompt");
+            {
+                std::lock_guard lock(fixture.mutex);
+                fixture.fail_key_up = true;
+            }
+            fixture.set("Default");
+            next_look();
+            // The viewer still reports Alt down, so only the recovery lifts it.
+            chast::InputEvent move = mouse_move();
+            move.modifiers = chast::kModifierLeftAlt;
+            check(injector->submit_and_wait(move),
+                  "a failed recovery release does not fail the event that triggered it");
+            auto cleanup = injector->cleanup_status();
+            check(cleanup.abandoned_desktop_states == 0 && cleanup.held_keys == 1 &&
+                      cleanup.recovered_desktop_states == 0 && !cleanup.complete(),
+                  "a refused recovery release stays held on its own desktop, failing closed");
+            injector->stop();
+            cleanup = injector->cleanup_status();
+            check(!cleanup.complete() && cleanup.held_keys == 1 && cleanup.abandoned_desktop_states == 0,
+                  "stop keeps the refused key unresolved after its bounded retries");
+            const size_t calls = fixture.calls.size();
+            injector->retry_abandoned_release();
+            check(fixture.calls.size() == calls,
+                  "the post-stop retry does not re-attempt a key refused on the current desktop");
+        }
+    }
 }
 }
 
@@ -808,6 +1014,120 @@ int main() {
                   "lock synchronization leaves the same-numbered legacy key intact");
         }
     }
+    {
+        unsigned releases = 0;
+        auto injector = chast::InputInjector::create(true, &error, {}, us_layout_provider,
+            [] { return false; }, {}, {}, [&](const chast::InputSideEffectIntent& intent) {
+                const bool up = intent.inputs.size() == 1 && intent.inputs[0].type == INPUT_KEYBOARD &&
+                                (intent.inputs[0].ki.dwFlags & KEYEVENTF_KEYUP) != 0;
+                if (up && ++releases == 1) return chast::DryRunInputApiResult{0u, ERROR_ACCESS_DENIED};
+                return chast::DryRunInputApiResult{1u, ERROR_SUCCESS};
+            });
+        check(injector != nullptr, "cleanup retry injector starts without physical input");
+        if (injector) {
+            check(injector->submit_and_wait(input_key(0x04, true)), "cleanup retry holds an actual mapped dry-run key");
+            check(!injector->cleanup_status().complete(), "live injector cannot report joined cleanup completion");
+            injector->stop();
+            const auto cleanup = injector->cleanup_status();
+            check(cleanup.complete() && releases == 2 && cleanup.release_attempts == 2 &&
+                      cleanup.failed_release_attempts == 1 && injector->stats().failed == 1,
+                  "owning-thread stop retries a definite release failure and preserves its evidence");
+            injector->stop();
+            check(injector->cleanup_status().complete() && releases == 2,
+                  "repeated stop preserves the joined result without another OS attempt");
+        }
+    }
+    for (unsigned kind = 0; kind < 4; ++kind) {
+        unsigned releases = 0;
+        auto injector = chast::InputInjector::create(true, &error, {}, us_layout_provider,
+            [] { return false; }, {}, {}, [&](const chast::InputSideEffectIntent& intent) {
+                bool up = false;
+                for (const auto& value : intent.inputs) {
+                    if (value.type == INPUT_KEYBOARD) up |= (value.ki.dwFlags & KEYEVENTF_KEYUP) != 0;
+                    if (value.type == INPUT_MOUSE) up |= (value.mi.dwFlags &
+                        (MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MIDDLEUP | MOUSEEVENTF_XUP)) != 0;
+                }
+                for (const auto& value : intent.touch_contacts)
+                    up |= (value.pointerInfo.pointerFlags & POINTER_FLAG_UP) != 0;
+                for (const auto& value : intent.pointer_inputs)
+                    up |= (value.penInfo.pointerInfo.pointerFlags & POINTER_FLAG_UP) != 0;
+                if (up) { ++releases; return chast::DryRunInputApiResult{0u, ERROR_ACCESS_DENIED}; }
+                return chast::DryRunInputApiResult{1u, ERROR_SUCCESS};
+            });
+        check(injector != nullptr, "persistent cleanup failure injector starts");
+        if (!injector) continue;
+        auto event = kind == 0 ? input_key(0x04, true) : kind == 2 ? touch_event(chast::TouchAction::Down)
+                   : kind == 3 ? pen_event(chast::TouchAction::Down) : chast::InputEvent{};
+        if (kind == 1) {
+            event.kind = chast::InputKind::Mouse;
+            event.mouse.action = chast::MouseAction::ButtonDown;
+            event.mouse.buttons = chast::kMouseLeft;
+        }
+        check(injector->submit_and_wait(event), "persistent failure fixture enters its held state");
+        injector->stop();
+        const auto cleanup = injector->cleanup_status();
+        const bool retained = kind == 0 ? cleanup.held_keys == 1 : kind == 1 ? cleanup.held_buttons == chast::kMouseLeft
+                            : kind == 2 ? cleanup.touch_contacts == 1 : cleanup.pen_down;
+        check(cleanup.thread_joined && cleanup.effects_known && !cleanup.complete() && retained &&
+                  cleanup.release_attempts == 3 && cleanup.failed_release_attempts == 3 && releases == 3,
+              "joined cleanup retains failed key, mouse, touch or pen releases after bounded attempts");
+    }
+    {
+        chast::InputSideEffectObserver observer;
+        observer.prepare = [](const chast::InputSideEffectIntent&) { return true; };
+        observer.complete = [](const chast::InputSideEffectResult&) { return false; };
+        unsigned calls = 0;
+        auto injector = chast::InputInjector::create(true, &error, {}, us_layout_provider,
+            [] { return false; }, {}, std::move(observer), [&](const chast::InputSideEffectIntent&) {
+                ++calls;
+                return chast::DryRunInputApiResult{1u, ERROR_SUCCESS};
+            });
+        check(injector != nullptr, "unknown cleanup result injector starts");
+        if (injector) {
+            check(!injector->submit_and_wait(input_key(0x04, true)), "unknown-result down refuses a successful ACK");
+            injector->stop();
+            const auto cleanup = injector->cleanup_status();
+            check(cleanup.thread_joined && !cleanup.effects_known && !cleanup.complete() && calls == 1,
+                  "joining cannot turn an unacknowledged side effect into proven cleanup");
+        }
+    }
+    {
+        std::promise<void> release_started;
+        auto started = release_started.get_future();
+        std::promise<void> allow_release;
+        const auto allowed = allow_release.get_future().share();
+        auto injector = chast::InputInjector::create(true, &error, {}, us_layout_provider,
+            [] { return false; }, {}, {}, [&](const chast::InputSideEffectIntent& intent) {
+                if (intent.inputs.size() == 1 && intent.inputs[0].type == INPUT_KEYBOARD &&
+                    (intent.inputs[0].ki.dwFlags & KEYEVENTF_KEYUP) != 0) {
+                    release_started.set_value();
+                    if (allowed.wait_for(std::chrono::seconds(3)) != std::future_status::ready)
+                        return chast::DryRunInputApiResult{0u, ERROR_TIMEOUT};
+                }
+                return chast::DryRunInputApiResult{1u, ERROR_SUCCESS};
+            });
+        check(injector != nullptr, "concurrent stop cleanup injector starts");
+        if (injector) {
+            check(injector->submit_and_wait(input_key(0x04, true)), "concurrent stop fixture holds a key");
+            std::thread first([&] { injector->stop(); });
+            check(started.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+                  "first stop reaches its blocked key-release API boundary");
+            std::promise<void> second_entered;
+            auto second_started = second_entered.get_future();
+            std::atomic<bool> second_returned{false};
+            std::thread second([&] { second_entered.set_value(); injector->stop(); second_returned = true; });
+            second_started.wait();
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            check(!second_returned && !injector->cleanup_status().thread_joined,
+                  "concurrent stop cannot return while the original release and join are pending");
+            allow_release.set_value();
+            first.join();
+            second.join();
+            check(second_returned && injector->cleanup_status().complete(),
+                  "both stop callers observe the same actually joined cleanup result");
+        }
+    }
+    desktop_switch_recovery(us_layout_provider);
     std::cout << "keyboard failures=" << failures << '\n';
     return failures == 0 ? 0 : 1;
 }

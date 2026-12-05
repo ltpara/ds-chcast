@@ -7,11 +7,13 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "chast/protocol.h"
+#include "chast/file_cleanup.h"
 
 namespace chast {
 
@@ -62,6 +64,9 @@ struct FileReceiveOptions {
     // Replace an existing file at the destination. The receiver never renames
     // around a conflict on its own; the caller resolves it first.
     bool overwrite = false;
+    uint32_t transfer_id = 0;
+    // Checked before filesystem work and between resume/write chunks.
+    std::function<bool()> cancelled;
 };
 
 // What already holds an offer's destination name. The receiver inspects the
@@ -89,7 +94,8 @@ public:
     // unusable name, insufficient disk space, a reparse point or a
     // file-system failure.
     static std::unique_ptr<FileReceiver> create(const FileReceiveOptions& options,
-                                                uint64_t* resume_offset, std::string* error);
+                                                uint64_t* resume_offset, std::string* error,
+                                                FileCleanupObservation* cleanup = nullptr);
     ~FileReceiver();
     FileReceiver(const FileReceiver&) = delete;
     FileReceiver& operator=(const FileReceiver&) = delete;
@@ -106,7 +112,13 @@ public:
 
     // Stops without finishing. keep_partial leaves .part and .part.chast so a
     // later offer can resume; otherwise both are deleted.
-    void abort(bool keep_partial);
+    // The first cleanup disposition is retained across retries/destruction.
+    // Published files are never removed. Failed cleanup remains observable.
+    bool abort(bool keep_partial, std::string* error = nullptr);
+    FileCleanupObservation observe_cleanup() const;
+    // A late explicit cancel may discard a preserved partial. Completed
+    // retirement evidence stays frozen; a new operation owns that deletion.
+    FileCleanupObservation discard_preserved();
 
     uint64_t received() const;
     uint64_t size() const;
@@ -116,14 +128,40 @@ public:
 private:
     FileReceiver();
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
 };
 
 // Whole-file SHA-256 and size, for FileOffer. Shares read access so a file
 // another process is writing can still be hashed; the caller is responsible
 // for not offering a file that changes while it is read.
+// Optional cancellation is checked before opening and between bounded reads;
+// it does not interrupt a synchronous OS read already in progress. A cancelled
+// operation closes its handle and publishes no digest or size.
 bool sha256_file(const std::string& utf8_path, uint64_t& size,
-                 std::array<uint8_t, 32>& digest, std::string* error);
+                 std::array<uint8_t, 32>& digest, std::string* error,
+                 const std::function<bool()>& cancelled = {},
+                 FileCleanupObservation* cleanup = nullptr, uint32_t transfer_id = 0);
+
+// Read-only source handle with separately retained cleanup evidence. A result
+// holder can retry a failed close after the endpoint has been destroyed.
+class FileReader {
+public:
+    static std::unique_ptr<FileReader> open(const std::string& path, std::string* error,
+        FileCleanupObservation* cleanup = nullptr, uint32_t transfer_id = 0, bool hashing = false,
+        const std::function<bool()>& cancelled = {});
+    ~FileReader();
+    bool read(uint8_t* bytes, size_t capacity, size_t& received, std::string* error,
+        const std::function<bool()>& cancelled = {});
+    bool seek(uint64_t offset, std::string* error);
+    bool hash(uint64_t& size, std::array<uint8_t, 32>& digest, std::string* error,
+        const std::function<bool()>& cancelled = {});
+    bool close(std::string* error = nullptr);
+    FileCleanupObservation observe_cleanup() const;
+private:
+    FileReader();
+    struct Impl;
+    std::shared_ptr<Impl> impl_;
+};
 
 // ----- shared-folder browsing -----
 //

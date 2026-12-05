@@ -910,7 +910,7 @@ func (s *Store) reconcileDevicePolicyLocked(peerID string) (*DevicePolicy, bool,
 		if sourceKind == "" {
 			return nil, false, nil
 		}
-		tx, err := s.db.Begin()
+		tx, err := s.beginControlRoleMutation()
 		if err != nil {
 			return nil, false, fmt.Errorf("account store %s: begin policy removal: %w", s.path, err)
 		}
@@ -927,7 +927,7 @@ func (s *Store) reconcileDevicePolicyLocked(peerID string) (*DevicePolicy, bool,
 		if _, err := tx.Exec(`DELETE FROM device_policies WHERE peer_id = ?`, peerID); err != nil {
 			return nil, false, fmt.Errorf("account store %s: delete assigned policy: %w", s.path, err)
 		}
-		if err := tx.Commit(); err != nil {
+		if err := s.commitControlRoleMutation(tx); err != nil {
 			return nil, false, fmt.Errorf("account store %s: commit policy removal: %w", s.path, err)
 		}
 		return nil, true, nil
@@ -946,7 +946,7 @@ func (s *Store) reconcileDevicePolicyLocked(peerID string) (*DevicePolicy, bool,
 	}
 
 	now := s.now().UTC()
-	tx, err := s.db.Begin()
+	tx, err := s.beginControlRoleMutation()
 	if err != nil {
 		return nil, false, fmt.Errorf("account store %s: begin policy materialisation: %w", s.path, err)
 	}
@@ -1002,7 +1002,7 @@ func (s *Store) reconcileDevicePolicyLocked(peerID string) (*DevicePolicy, bool,
 			return nil, false, fmt.Errorf("account store %s: add assigned policy group: %w", s.path, err)
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitControlRoleMutation(tx); err != nil {
 		return nil, false, fmt.Errorf("account store %s: commit policy materialisation: %w", s.path, err)
 	}
 	policy, err := s.devicePolicyLocked(peerID)

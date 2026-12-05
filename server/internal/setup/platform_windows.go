@@ -36,6 +36,9 @@ var (
 	probeProcesses        = runningExecutables
 	probePendingReboot    = pendingRebootReasons
 	probeInstalledVersion = installedDisplayVersion
+	probeElevation        = IsElevated
+	probeMachineRoot      = validateMachineInstallRoot
+	probeVdisplayCommand  = run
 	// serviceStatusProbe and serviceInstalledProbe keep the service lifecycle
 	// unit-testable without touching SCM.
 	serviceStatusProbe    = serviceStatus
@@ -167,12 +170,6 @@ func platformInstall(opts Options, payloadBytes int64) error {
 	if err := checkElevation(opts); err != nil {
 		return err
 	}
-	if opts.VirtualDisplay {
-		if err := installVirtualDisplay(opts); err != nil {
-			return err
-		}
-		opts.logf("virtual display driver installed")
-	}
 	if opts.Register {
 		if err := writeUninstallEntry(opts, payloadBytes); err != nil {
 			return err
@@ -270,7 +267,7 @@ func finishUninstall(root string, lock *installLock) error {
 			"  try { Remove-Item -LiteralPath '%s' -Recurse -Force -ErrorAction Stop; break }\n"+
 			"  catch { Start-Sleep -Milliseconds 500 }\n"+
 			"}\n", psQuote(root))
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive",
 		"-EncodedCommand", encodePowerShell(script))
 	// DETACHED_PROCESS makes PowerShell exit without running the script, so
 	// detach with CREATE_NO_WINDOW and its own process group instead.
@@ -293,7 +290,7 @@ func checkElevation(opts Options) error {
 			return errors.New("--virtual-display-count must be from 1 to 4")
 		}
 	}
-	if opts.Machine && !IsElevated() {
+	if opts.Machine && !probeElevation() {
 		return errors.New("installing for all users requires an elevated prompt")
 	}
 	return nil
@@ -304,7 +301,7 @@ func preflightInstall(opts Options) error {
 		return err
 	}
 	if opts.Machine {
-		if err := validateMachineInstallRoot(opts.Root); err != nil {
+		if err := probeMachineRoot(opts.Root); err != nil {
 			return err
 		}
 	}
@@ -339,7 +336,7 @@ func preflightUninstall(opts Options) error {
 		return err
 	}
 	if opts.Machine {
-		if err := validateMachineInstallRoot(opts.Root); err != nil {
+		if err := probeMachineRoot(opts.Root); err != nil {
 			return err
 		}
 		if serviceInstalledProbe() {
@@ -792,25 +789,45 @@ func virtualDisplayPaths() (string, string, error) {
 }
 
 func installVirtualDisplay(opts Options) error {
-	host := filepath.Join(opts.Root, hostExe)
-	if _, err := os.Stat(host); err != nil {
-		return fmt.Errorf("--virtual-display needs %s in the payload: %w", hostExe, err)
-	}
-	packageDir := virtualDisplayPackageDir(opts.Root)
-	if info, err := os.Stat(packageDir); err != nil || !info.IsDir() {
-		return fmt.Errorf("--virtual-display needs the driver package at %s (package it with -VirtualDisplayPackageDir)", packageDir)
-	}
-	_, logPath, err := virtualDisplayPaths()
+	opts.VirtualDisplay = true
+	command, err := preparePlatformFinalization(opts)
 	if err != nil {
 		return err
 	}
-	out, err := run(host, "--vdisplay", "install", "--package", packageDir,
-		"--count", strconv.Itoa(opts.VirtualDisplayCount))
-	if err != nil {
-		return fmt.Errorf("virtual display install failed: %w (%s); see %s", err,
-			firstLine(out), logPath)
+	if command == nil {
+		return nil
 	}
-	return nil
+	return command()
+}
+
+// Validate the bundled inputs before platform registration or service changes.
+// The returned command is run only after all reversible install steps succeed.
+func preparePlatformFinalization(opts Options) (func() error, error) {
+	if !opts.VirtualDisplay {
+		return nil, nil
+	}
+	host := filepath.Join(opts.Root, hostExe)
+	if _, err := os.Stat(host); err != nil {
+		return nil, fmt.Errorf("--virtual-display needs %s in the payload: %w", hostExe, err)
+	}
+	packageDir := virtualDisplayPackageDir(opts.Root)
+	if info, err := os.Stat(packageDir); err != nil || !info.IsDir() {
+		return nil, fmt.Errorf("--virtual-display needs the driver package at %s (package it with -VirtualDisplayPackageDir)", packageDir)
+	}
+	_, logPath, err := virtualDisplayPaths()
+	if err != nil {
+		return nil, err
+	}
+	return func() error {
+		out, err := probeVdisplayCommand(host, "--vdisplay", "install", "--package", packageDir,
+			"--count", strconv.Itoa(opts.VirtualDisplayCount))
+		if err != nil {
+			return fmt.Errorf("virtual display install failed: %w (%s); inspect %s --vdisplay status and see %s", err,
+				firstLine(out), quoteForCmd(host), logPath)
+		}
+		opts.logf("virtual display driver installed")
+		return nil
+	}, nil
 }
 
 func uninstallVirtualDisplay(opts Options) error {

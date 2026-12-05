@@ -30,6 +30,7 @@ extern "C" {
 
 #include "mp4_recorder.h"
 #include "../src/host/stream_recorder.h"
+#include "chast/host_settings.h"
 
 namespace {
 
@@ -325,12 +326,14 @@ bool check_host_recorder() {
     // A new segment is a separate demand for an independently playable file.
     const bool no_periodic_idr = !recorder.needs_keyframe(7000 + 8000) &&
                                 !recorder.needs_keyframe(7000 + 10 * 60 * 1000 - 1);
+    if (recorder.cleanup_status().complete() || recorder.cleanup_status().worker_joined) return false;
     recorder.submit(VideoCodec::H264, 2560, 1440, 2, {{key, 607000, true, true}});
     {
         std::lock_guard lock(mutex); resume = true;
     }
     wake.notify_one();
     recorder.finish(608000);
+    if (!recorder.cleanup_status().complete()) return false;
     if (!requested_idr || !bounded || !periodic || !no_periodic_idr ||
         !errors.empty() || saved.size() != 4 || finalized != saved ||
         finalized_metadata.size() != saved.size()) return false;
@@ -357,6 +360,8 @@ bool check_host_recorder() {
     StreamRecorder broken(options, L"display:test");
     broken.submit(VideoCodec::H264, 2560, 1440, 1, {{key, 100, true, true}});
     broken.finish(200);
+    if (broken.cleanup_status().complete() || !broken.cleanup_status().worker_joined ||
+        !broken.cleanup_status().writer_failed || broken.cleanup_status().error.empty()) return false;
     if (errors.size() != 1 || broken.needs_keyframe(999999) || finalized != saved) return false;
     std::string callback_path;
     bool callback_saw_complete_file = false;
@@ -371,8 +376,25 @@ bool check_host_recorder() {
     StreamRecorder queue_failure(callback_failure, L"display:test");
     queue_failure.submit(VideoCodec::H264, 2560, 1440, 1, {{key, 100, true, true}});
     queue_failure.finish(200);
+    if (queue_failure.cleanup_status().complete() || !queue_failure.cleanup_status().worker_joined ||
+        !queue_failure.cleanup_status().publication_failed || queue_failure.cleanup_status().error.empty()) return false;
     if (!callback_saw_complete_file || callback_path.empty() ||
         !fs::is_regular_file(fs::path(callback_path))) return false;
+
+    // The production callback must propagate a real failed queue write even
+    // when no logger exists; a sealed MP4 alone is not an archive handoff.
+    const auto blocked_queue = folder / "blocked-archive-queue";
+    { std::ofstream occupied(blocked_queue); occupied << "not a directory"; }
+    HostSettings queue_settings;
+    queue_settings.record_incoming = queue_settings.upload_recordings = true;
+    queue_settings.record_directory = (folder / "real-queue-failure-recording").string();
+    queue_settings.recording_upload_queue = blocked_queue.string();
+    StreamRecorder durable_failure(make_host_recording_options(queue_settings), L"display:queue-failure");
+    durable_failure.submit(VideoCodec::H264, 2560, 1440, 1, {{key, 100, true, true}});
+    durable_failure.finish(200);
+    const auto durable_result = durable_failure.cleanup_status();
+    if (durable_result.complete() || !durable_result.worker_joined || !durable_result.publication_failed ||
+        durable_result.error.empty()) return false;
 
     std::mutex progressive_mutex;
     std::condition_variable progressive_wake;

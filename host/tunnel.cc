@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <utility>
 #include <vector>
 
 #include "platform.h"
@@ -274,7 +275,7 @@ bool parse_tunnel_event(const std::string& line, TunnelEvent& event) {
     event = TunnelEvent{};
     event.event = json_string_field(line, "event");
     if (event.event != "ready" && event.event != "viewer" && event.event != "relay" &&
-        event.event != "policy" && event.event != "revoke") {
+        event.event != "policy" && event.event != "revoke" && event.event != "control_policy") {
         return false;
     }
     event.listen = json_string_field(line, "listen");
@@ -290,6 +291,7 @@ bool parse_tunnel_event(const std::string& line, TunnelEvent& event) {
     if (json_object_field(line, "device_policy", policy_object)) {
         event.has_policy = true;
         event.policy.mode = json_string_field(policy_object, "mode");
+        event.policy.control_policy = json_string_field(policy_object, "control_policy");
         const long long ceiling = json_integer_field(policy_object, "permission_ceiling");
         if (ceiling >= 0 && ceiling <= 0xFFFFFFFFLL) {
             event.policy.permission_ceiling = static_cast<uint32_t>(ceiling);
@@ -305,6 +307,49 @@ bool parse_tunnel_event(const std::string& line, TunnelEvent& event) {
     }
     return true;
 }
+
+namespace {
+
+std::string trim_pin_text(const std::string& text) {
+    const char* const blanks = " \t\r\n\v\f";
+    const size_t first = text.find_first_not_of(blanks);
+    if (first == std::string::npos) {
+        return {};
+    }
+    const size_t last = text.find_last_not_of(blanks);
+    return text.substr(first, last - first + 1);
+}
+
+// Mirrors the native verifier's pin set: kids and keys are trimmed, a repeated
+// kid keeps its last key, and a half-configured primary pin is skipped (the
+// native host then builds no verifier at all and stays fail-closed).
+std::vector<std::pair<std::string, std::string>> agent_access_pins(const HostSettings& settings) {
+    std::vector<std::pair<std::string, std::string>> pins;
+    auto add_pin = [&pins](const std::string& raw_kid, const std::string& raw_key) {
+        const std::string kid = trim_pin_text(raw_kid);
+        const std::string key = trim_pin_text(raw_key);
+        if (kid.empty() || key.empty() || kid.find(':') != std::string::npos ||
+            key.find_first_of(" \t\r\n\v\f") != std::string::npos) {
+            return;
+        }
+        for (auto& pin : pins) {
+            if (pin.first == kid) {
+                pin.second = key;
+                return;
+            }
+        }
+        pins.emplace_back(kid, key);
+    };
+    if (!settings.access_kid.empty() && !settings.access_public_key.empty()) {
+        add_pin(settings.access_kid, settings.access_public_key);
+    }
+    for (const auto& pin : settings.access_keys) {
+        add_pin(pin.kid, pin.public_key);
+    }
+    return pins;
+}
+
+}  // namespace
 
 std::wstring tunnel_executable_for(const std::wstring& host_executable) {
     std::filesystem::path path(host_executable);
@@ -385,6 +430,17 @@ std::wstring tunnel_command_line(const std::wstring& executable, const HostSetti
         // agent turns accepted disconnects into commands in the matching
         // ".commands" file. Unmanaged hosts publish neither.
         add(L"--live-state", widen(settings.policy_state) + L".live-connections");
+    }
+    const auto pins = agent_access_pins(settings);
+    const std::string issuer = trim_pin_text(settings.access_issuer);
+    if (!issuer.empty() && !pins.empty()) {
+        // The agent only verifies control policies; the native host verifies
+        // them again with its own pins, so an incomplete set is left out
+        // rather than handed to the agent as a startup error.
+        add(L"--access-issuer", widen(issuer));
+        for (const auto& pin : pins) {
+            add(L"--access-pin", widen(pin.first + ":" + pin.second));
+        }
     }
     if (!settings.policy_ack.empty()) {
         // The host writes this after it accepted the current policy version;

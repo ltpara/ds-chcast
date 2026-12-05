@@ -8,6 +8,7 @@
 #include "chast/encoder.h"
 #include "video_qos.h"
 #include "stream_recorder.h"
+#include "chast/media_cleanup.h"
 
 namespace chast {
 
@@ -146,6 +147,9 @@ public:
     // video capture/encoding. Sources without a sampler use capture updates.
     static void set_cursor_sink(IDxgiCapturer& capture,
                                 std::function<void(const CursorInfo&)> sink);
+    // Capture before destroying the subscription. Observations retain only
+    // result state, never the source or capture object they are observing.
+    static MediaCleanupObservation observe_cleanup(const IDxgiCapturer& capture);
     // Reconcile a source with a fresh OS enumeration once for all subscribers.
     // A second viewer adopts the new generation without rebuilding it again.
     static Error refresh_display(IDxgiCapturer& capture, const DisplayInfo& display, bool* changed);

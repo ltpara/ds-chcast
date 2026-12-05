@@ -24,6 +24,8 @@ constexpr uint16_t kMaxTicketID = 64;
 // the client key, two u32 and three i64 values.
 constexpr size_t kMinPayload = kHeaderSize + 7 * 3 + kTicketClientKeySize + 2 * 4 + 3 * 8;
 constexpr char kDomainPrefix[] = "chast-access-ticket-v1";
+constexpr char kControlRoleDomainPrefix[] = "chast-access-ticket-v2";
+constexpr char kControlPolicyDomainPrefix[] = "chast-control-policy-v1";
 constexpr char kProofDomainPrefix[] = "chast-access-proof-v1";
 
 uint16_t read_u16(const uint8_t* p) {
@@ -218,6 +220,46 @@ TicketError validate_fields(const AccessTicket& ticket) {
     return TicketError::None;
 }
 
+bool control_text(const std::string& text, size_t maximum) {
+    if (text.empty() || text.size()>maximum || trim_ascii(text)!=text) return false;
+    for (size_t i=0;i<text.size();) {
+        const auto first=static_cast<uint8_t>(text[i++]);
+        if (first==0 || first=='\r' || first=='\n') return false;
+        if (first<0x80) continue;
+        uint32_t value=0, minimum=0;
+        size_t count=0;
+        if ((first&0xe0)==0xc0) {value=first&0x1f;minimum=0x80;count=1;}
+        else if ((first&0xf0)==0xe0) {value=first&0x0f;minimum=0x800;count=2;}
+        else if ((first&0xf8)==0xf0) {value=first&0x07;minimum=0x10000;count=3;}
+        else return false;
+        if (i+count>text.size()) return false;
+        for (size_t n=0;n<count;++n) {
+            const auto next=static_cast<uint8_t>(text[i++]);
+            if ((next&0xc0)!=0x80) return false;
+            value=(value<<6)|(next&0x3f);
+        }
+        if (value<minimum || value>0x10ffff || (value>=0xd800 && value<=0xdfff)) return false;
+    }
+    return true;
+}
+
+TicketError validate_control_policy(const ControlPolicy& policy) {
+    if (!control_text(policy.issuer,kMaxIssuer) || !control_text(policy.key_id,kMaxKeyID) ||
+        !control_text(policy.host_id,kMaxHostID) || policy.serial==0 ||
+        policy.serial>static_cast<uint64_t>((std::numeric_limits<int64_t>::max)()) ||
+        policy.issued_at<=0 || policy.scopes.size()>kControlPolicyMaxSubjects) return TicketError::Field;
+    std::string previous;
+    constexpr uint32_t known=0x0000ffbf;
+    for (const auto& scope:policy.scopes) {
+        if (!control_text(scope.subject,kMaxSubject) || scope.subject<=previous ||
+            std::all_of(scope.revision.begin(),scope.revision.end(),[](uint8_t v){return v==0;}) ||
+            ((scope.enabled|scope.disabled|scope.permission_ceiling)&~known)!=0 ||
+            (scope.enabled&scope.disabled)!=0 || (scope.permission_ceiling&scope.disabled)!=0) return TicketError::Field;
+        previous=scope.subject;
+    }
+    return TicketError::None;
+}
+
 }  // namespace
 
 const char* ticket_error_text(TicketError error) {
@@ -264,7 +306,7 @@ TicketError decode_access_ticket(const std::vector<uint8_t>& payload, AccessTick
     if (payload.size() < kMinPayload || payload.size() > kTicketMaxEnvelope) {
         return TicketError::Malformed;
     }
-    if (payload[0] != 1 || payload[1] != 1) {
+    if ((payload[0] != 1 && payload[0] != 2) || payload[1] != 1) {
         return TicketError::Unsupported;
     }
     if (payload[2] != 0 || payload[3] != 0) {
@@ -303,6 +345,13 @@ TicketError decode_access_ticket(const std::vector<uint8_t>& payload, AccessTick
     if ((error = read_u32_field(reader, &ticket.policy_version)) != TicketError::None) {
         return error;
     }
+    if (payload[0] == 2) {
+        const uint8_t* revision = nullptr;
+        if (!reader.take(ticket.control_role_revision.size(), &revision)) return TicketError::Malformed;
+        std::copy_n(revision, ticket.control_role_revision.size(), ticket.control_role_revision.begin());
+        if (std::all_of(ticket.control_role_revision.begin(),ticket.control_role_revision.end(),
+                        [](uint8_t value){return value==0;})) return TicketError::Field;
+    }
     if ((error = read_time(reader, &ticket.issued_at)) != TicketError::None) {
         return error;
     }
@@ -323,6 +372,78 @@ TicketError decode_access_ticket(const std::vector<uint8_t>& payload, AccessTick
     }
     *out = std::move(ticket);
     return TicketError::None;
+}
+
+TicketError decode_control_policy(const std::vector<uint8_t>& payload, ControlPolicy* out) {
+    if (!out) return TicketError::Malformed;
+    *out={};
+    if (payload.size()<35 || payload.size()+kTicketSignatureSize>kControlPolicyMaxSigned) return TicketError::Malformed;
+    if (std::memcmp(payload.data(),"CRP1",4)!=0 || payload[4]!=1 || payload[5]!=0 || payload[6]!=0 || payload[7]!=0) return TicketError::Unsupported;
+    Reader reader(payload,8);
+    ControlPolicy policy;
+    TicketError error=TicketError::None;
+    if ((error=read_field(reader,kMaxIssuer,&policy.issuer))!=TicketError::None ||
+        (error=read_field(reader,kMaxKeyID,&policy.key_id))!=TicketError::None ||
+        (error=read_field(reader,kMaxHostID,&policy.host_id))!=TicketError::None) return error;
+    const uint8_t* raw=nullptr;
+    if (!reader.take(8,&raw)) return TicketError::Malformed;
+    policy.serial=read_u64(raw);
+    if ((error=read_time(reader,&policy.issued_at))!=TicketError::None) return error;
+    if (!reader.take(2,&raw)) return TicketError::Malformed;
+    const auto count=read_u16(raw);
+    if (count>kControlPolicyMaxSubjects) return TicketError::Field;
+    for (uint16_t i=0;i<count;++i) {
+        ControlPolicyScope scope;
+        if ((error=read_field(reader,kMaxSubject,&scope.subject))!=TicketError::None) return error;
+        if (!reader.take(scope.revision.size(),&raw)) return TicketError::Malformed;
+        std::copy_n(raw,scope.revision.size(),scope.revision.begin());
+        if ((error=read_u32_field(reader,&scope.enabled))!=TicketError::None ||
+            (error=read_u32_field(reader,&scope.disabled))!=TicketError::None ||
+            (error=read_u32_field(reader,&scope.permission_ceiling))!=TicketError::None) return error;
+        policy.scopes.push_back(std::move(scope));
+    }
+    if (reader.offset()!=payload.size()) return TicketError::Malformed;
+    if ((error=validate_control_policy(policy))!=TicketError::None) return error;
+    *out=std::move(policy);
+    return TicketError::None;
+}
+
+bool ControlPolicyGuard::apply(const ControlPolicy& verified, std::string* error) {
+    const auto fail=[error](const char* reason){if(error)*error=reason;return false;};
+    if (validate_control_policy(verified)!=TicketError::None) return fail("invalid control policy snapshot");
+    if (serial_!=0 && verified.host_id!=host_id_) return fail("control policy belongs to another host");
+    if (verified.serial<serial_) return fail("control policy serial moved backwards");
+    if (verified.serial==serial_ && verified.scopes!=scopes_) return fail("conflicting control policies share a serial");
+    // Known subjects require a tombstone when a binding is withdrawn. A
+    // snapshot cannot drop their v2 gate by simply omitting the subject.
+    for (const auto& old:scopes_) {
+        const auto found=std::lower_bound(verified.scopes.begin(),verified.scopes.end(),old.subject,
+            [](const auto& scope,const auto& subject){return scope.subject<subject;});
+        if (found==verified.scopes.end() || found->subject!=old.subject) return fail("control policy omitted a known subject tombstone");
+    }
+    serial_=verified.serial;
+    host_id_=verified.host_id;
+    scopes_=verified.scopes;
+    return true;
+}
+
+bool ControlPolicyGuard::allows(const AccessTicket& ticket, uint32_t* ceiling, std::string* error) const {
+    if (ceiling) *ceiling=0;
+    const auto fail=[error](const char* reason){if(error)*error=reason;return false;};
+    if (serial_!=0 && ticket.host_id!=host_id_) return fail("control role ticket belongs to another host");
+    const auto found=std::lower_bound(scopes_.begin(),scopes_.end(),ticket.subject,
+        [](const auto& scope,const auto& subject){return scope.subject<subject;});
+    if (found==scopes_.end() || found->subject!=ticket.subject) {
+        if (ticket.control_role_revision!=std::array<uint8_t,32>{}) return fail("control role policy is not available for this account");
+        if (ceiling) *ceiling=0x0000ffbf;
+        return true;
+    }
+    if (ticket.control_role_revision!=found->revision) return fail("access ticket does not match the current control role revision");
+    if (ceiling) {
+        *ceiling=found->permission_ceiling;
+        if ((*ceiling&0x0001)==0) *ceiling&=~uint32_t{0x1000|0x2000};
+    }
+    return true;
 }
 
 TicketReplayGuard::TicketReplayGuard(size_t capacity) : capacity_(capacity == 0 ? 1 : capacity) {}
@@ -484,8 +605,9 @@ TicketError AccessTicketVerifier::inspect(const std::vector<uint8_t>& signed_tic
         return TicketError::UnknownKey;
     }
     std::vector<uint8_t> message;
-    message.reserve(std::strlen(kDomainPrefix) + 1 + payload.size());
-    message.insert(message.end(), kDomainPrefix, kDomainPrefix + std::strlen(kDomainPrefix) + 1);
+    const char* domain = payload[0] == 2 ? kControlRoleDomainPrefix : kDomainPrefix;
+    message.reserve(std::strlen(domain) + 1 + payload.size());
+    message.insert(message.end(), domain, domain + std::strlen(domain) + 1);
     message.insert(message.end(), payload.begin(), payload.end());
     const uint8_t* signature = signed_ticket.data() + payload_size;
     if (!verify_ed25519(message, signature, pinned->second.data())) {
@@ -524,6 +646,28 @@ TicketError AccessTicketVerifier::commit(const AccessTicket& ticket, int64_t now
             return TicketError::ReplayFull;
     }
     return TicketError::ReplayFull;
+}
+
+TicketError AccessTicketVerifier::inspect_control_policy(const std::vector<uint8_t>& signed_policy,
+                                                         const std::string& expected_host_id,
+                                                         ControlPolicy* out) const {
+    if (!out) return TicketError::Malformed;
+    *out={};
+    if (signed_policy.size()<35+kTicketSignatureSize || signed_policy.size()>kControlPolicyMaxSigned) return TicketError::Malformed;
+    const auto size=signed_policy.size()-kTicketSignatureSize;
+    std::vector<uint8_t> payload(signed_policy.begin(),signed_policy.begin()+size);
+    ControlPolicy policy;
+    auto error=decode_control_policy(payload,&policy);
+    if (error!=TicketError::None) return error;
+    const auto pinned=keys_.find(policy.key_id);
+    if (pinned==keys_.end()) return TicketError::UnknownKey;
+    std::vector<uint8_t> message(kControlPolicyDomainPrefix,kControlPolicyDomainPrefix+sizeof(kControlPolicyDomainPrefix));
+    message.insert(message.end(),payload.begin(),payload.end());
+    if (!verify_ed25519(message,signed_policy.data()+size,pinned->second.data())) return TicketError::Signature;
+    if (issuer_.empty() || policy.issuer!=issuer_) return TicketError::Issuer;
+    if (expected_host_id.empty() || policy.host_id!=expected_host_id || audience_!="device:"+expected_host_id) return TicketError::Host;
+    *out=std::move(policy);
+    return TicketError::None;
 }
 
 TicketError AccessTicketVerifier::verify(const std::vector<uint8_t>& signed_ticket,

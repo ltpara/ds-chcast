@@ -189,7 +189,7 @@ func TestTicketDecodeRejectsMalformed(t *testing.T) {
 		name string
 		data []byte
 	}{
-		{"unknown version", append([]byte{FormatVersion + 1}, payload[1:]...)},
+		{"unknown version", append([]byte{ControlRoleFormatVersion + 1}, payload[1:]...)},
 		{"unknown algorithm", append([]byte{payload[0], AlgorithmEd25519 + 1}, payload[2:]...)},
 		{"reserved flags", append([]byte{payload[0], payload[1], 0, 1}, payload[4:]...)},
 		{"trailing byte", append(append([]byte(nil), payload...), 0)},

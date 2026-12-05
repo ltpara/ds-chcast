@@ -38,6 +38,10 @@ ds-chcastbuildpf-gui.ini
 /server/server.pid
 /.hostdiff.txt
 /.hs_review.diff
+# Scratch streams that chast-quic verify leaves behind if a run is killed.
+/.chast-quic-verify-*.bin
+# Local ad-hoc experiments, unrelated to the product sources.
+/test-temp/
 
 # Certificates, private keys, logs and audit spools produced by local runs.
 # These are runtime material; a development tree must never publish them.

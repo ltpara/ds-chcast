@@ -170,6 +170,12 @@ void test_event_parse() {
     check(event.policy.permission_ceiling == 7, "the pushed policy ceiling is kept");
 
     check(chast::host::parse_tunnel_event(
+              R"({"event":"control_policy","device_policy":{"mode":"open","policy_version":2,"control_policy":"SIGNED-POLICY"}})", event),
+          "a control policy application notification parses");
+    check(event.has_policy && event.policy.control_policy == "SIGNED-POLICY",
+          "the exact signed control policy reaches its native consumer");
+
+    check(chast::host::parse_tunnel_event(
               R"({"event":"revoke","kid":"k-2026-11","reason":"rotation"})", event),
           "a revoke event parses");
     check_text(event.kid, "k-2026-11", "the revoked kid is kept");
@@ -293,6 +299,10 @@ void test_command_line() {
           "the audit spool is passed for the agent to forward");
 
     settings.policy_state = "C:\\ProgramData\\chast\\host.policy.json";
+    settings.access_issuer = "chast.example";
+    settings.access_kid = "primary";
+    settings.access_public_key = "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg";
+    settings.access_keys.push_back({"rotation", "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"});
     const std::wstring with_policy =
         chast::host::tunnel_command_line(L"chast-tunnel.exe", settings, 4433, "");
     check(contains(with_policy, L"--policy-state C:\\ProgramData\\chast\\host.policy.json"),
@@ -300,6 +310,53 @@ void test_command_line() {
     check(contains(with_policy,
                    L"--live-state C:\\ProgramData\\chast\\host.policy.json.live-connections"),
           "the live connection snapshot sits beside the policy cache");
+    check(contains(with_policy,L"--access-issuer chast.example") &&
+          contains(with_policy,L"--access-pin primary:A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg") &&
+          contains(with_policy,L"--access-pin rotation:A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"),
+          "the agent receives the same primary and rotation access pins as its native host");
+
+    {
+        const std::string key_a = "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg";
+        const std::string key_b = "B6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg";
+        chast::HostSettings pins = settings;
+        pins.access_kid = " primary ";
+        pins.access_public_key = key_a;
+        pins.access_keys.clear();
+        pins.access_keys.push_back({"primary", key_a});
+        pins.access_keys.push_back({" rotation", key_a + " "});
+        pins.access_keys.push_back({"rotation", key_b});
+        const std::wstring line =
+            chast::host::tunnel_command_line(L"chast-tunnel.exe", pins, 4433, "");
+        auto count = [&line](const std::wstring& part) {
+            size_t found = 0;
+            for (size_t at = line.find(part); at != std::wstring::npos;
+                 at = line.find(part, at + part.size())) {
+                ++found;
+            }
+            return found;
+        };
+        check(count(L"--access-pin ") == 2 &&
+                  count(L"--access-pin primary:" + std::wstring(key_a.begin(), key_a.end())) == 1 &&
+                  count(L"--access-pin rotation:" + std::wstring(key_b.begin(), key_b.end())) == 1,
+              "access pins are trimmed and a repeated kid is passed once with its last key");
+
+        pins.access_kid = "primary";
+        pins.access_public_key.clear();
+        pins.access_keys.clear();
+        pins.access_keys.push_back({"rotation", key_a});
+        const std::wstring half =
+            chast::host::tunnel_command_line(L"chast-tunnel.exe", pins, 4433, "");
+        check(!contains(half, L"--access-pin primary") &&
+                  contains(half, L"--access-pin rotation:" + std::wstring(key_a.begin(), key_a.end())),
+              "a half-configured primary pin is skipped instead of failing the agent");
+
+        pins.access_kid.clear();
+        pins.access_keys.clear();
+        const std::wstring none =
+            chast::host::tunnel_command_line(L"chast-tunnel.exe", pins, 4433, "");
+        check(!contains(none, L"--access-issuer") && !contains(none, L"--access-pin"),
+              "an issuer without any usable pin is not passed to the agent");
+    }
 
     settings.policy_ack = "C:\\ProgramData\\chast\\host.policy-ack.json";
     const std::wstring with_ack =

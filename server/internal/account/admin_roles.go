@@ -23,6 +23,8 @@ const (
 	PermissionDevicesPolicyWrite     = "devices.policy.write"
 	PermissionConnectionsRead        = "connections.read"
 	PermissionConnectionsDisconnect  = "connections.disconnect"
+	PermissionControlRolesRead       = "control_roles.read"
+	PermissionControlRolesWrite      = "control_roles.write"
 	PermissionAuditRead              = "audit.read"
 	PermissionAccountsRead           = "accounts.read"
 	PermissionAccountsWrite          = "accounts.write"
@@ -96,6 +98,8 @@ func AllPermissions() []string {
 		PermissionAuditRead,
 		PermissionConnectionsDisconnect,
 		PermissionConnectionsRead,
+		PermissionControlRolesRead,
+		PermissionControlRolesWrite,
 		PermissionDevicesDelete,
 		PermissionDevicesEmergencyAccess,
 		PermissionDevicesPolicyRead,
@@ -151,7 +155,7 @@ func PermissionAllowedForTokenResource(permission, resource string) bool {
 	case TokenResourceAudit:
 		return permission == PermissionAuditRead
 	case TokenResourceAccounts:
-		return permission == PermissionAccountsRead || permission == PermissionAccountsWrite || permission == PermissionRolesRead || permission == PermissionRolesWrite
+		return permission == PermissionAccountsRead || permission == PermissionAccountsWrite || permission == PermissionRolesRead || permission == PermissionRolesWrite || permission == PermissionControlRolesRead || permission == PermissionControlRolesWrite
 	case TokenResourceGroups:
 		return permission == PermissionGroupsRead || permission == PermissionGroupsWrite
 	case TokenResourceRecordings:
@@ -516,12 +520,23 @@ func permissionSetContains(keys []string, want string) bool {
 	return false
 }
 
+// AccountManagementPermissions preserves the v33 global governance invariant.
+// Adding optional runtime control-role management must not suddenly disqualify
+// an existing named administrator or automatically grant it the new keys.
+func AccountManagementPermissions() []string {
+	out := []string{}
+	for _, key := range AllPermissions() {
+		if key != PermissionControlRolesRead && key != PermissionControlRolesWrite {
+			out = append(out, key)
+		}
+	}
+	return out
+}
+
 // ensureLastManagementAdmin checks the post-mutation state of the current
-// transaction. A manager must hold the complete global catalogue, possibly
-// through several bindings, so it can restore an administrator without
-// exceeding its own permission ceiling. Scoped assignments do not protect the
-// deployment because they cannot manage every account. No users is allowed so
-// a fresh deployment can bootstrap its first account as admin.
+// transaction. A manager must retain every global account/console governance
+// permission, possibly through several bindings. Scoped assignments cannot
+// protect the deployment. New deployments may bootstrap their first admin.
 func ensureLastManagementAdmin(tx *sql.Tx) error {
 	var total int
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&total); err != nil {
@@ -562,7 +577,7 @@ func ensureLastManagementAdmin(tx *sql.Tx) error {
 	}
 	for _, held := range grants {
 		complete := true
-		for _, key := range AllPermissions() {
+		for _, key := range AccountManagementPermissions() {
 			complete = complete && held[key]
 		}
 		if complete {

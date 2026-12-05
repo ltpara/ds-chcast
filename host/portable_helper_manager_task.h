@@ -36,6 +36,7 @@ class PortableHelperElevatedManagerTask final : public chast::IElevationTask {
   // bounded Stop/exit cleanup continues on a background thread so the viewer
   // control loop is not held behind the RPC.
   void cancel() override;
+  chast::ElevationCleanupStatus cleanup_status() const override;
 
   bool ready() const;
   bool CaptureFrame(PortableHelperCapturedFrame* frame, std::string* error);

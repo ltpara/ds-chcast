@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -26,6 +27,7 @@
 #include <vector>
 
 #include "chast/host_server.h"
+#include "host_media_stub.h"
 #include "chast/security.h"
 #include "clipboard_stub.h"
 
@@ -98,12 +100,14 @@ struct ControlState {
     std::mutex mutex;
     std::vector<std::pair<chast::HostAction, bool>> calls;
     std::atomic<bool> fail_next{false};
+    std::atomic<bool> fail_unblock{false};
 
     std::function<bool(chast::HostAction, bool, std::string*)> hook() {
         return [this](chast::HostAction action, bool block_input, std::string* error) {
             std::lock_guard<std::mutex> lock(mutex);
             calls.emplace_back(action, block_input);
-            if (fail_next.exchange(false)) {
+            if (fail_next.exchange(false) ||
+                (fail_unblock.load() && action == chast::HostAction::BlockInput && !block_input)) {
                 *error = "synthetic platform failure";
                 return false;
             }
@@ -187,9 +191,14 @@ struct ClipboardState {
 std::unique_ptr<chast::HostServer> start_host(uint16_t port, const std::filesystem::path& dir,
                                               std::shared_ptr<ControlState> control,
                                               std::shared_ptr<ClipboardState> clipboard,
-                                              std::string* error) {
+                                              std::string* error, uint32_t max_viewers = 1,
+                                              chast::DryRunInputApiResultProvider input_result = {},
+                                              chast::DryRunInputDesktopProvider input_desktop = {},
+                                              std::function<void(chast::HostServerConfig&)> configure = {}) {
     chast::HostServerConfig config;
     config.dry_run_input = true;
+    config.dry_run_input_api_result_provider = std::move(input_result);
+    config.dry_run_input_desktop_provider = std::move(input_desktop);
     use_empty_clipboard(config);
     config.clipboard_read = [clipboard](chast::ClipboardContent& content) {
         return clipboard->read(content);
@@ -201,7 +210,7 @@ std::unique_ptr<chast::HostServer> start_host(uint16_t port, const std::filesyst
     config.settings.port = port;
     config.settings.carrier = false;
     config.settings.tunnel = false;
-    config.settings.max_viewers = 1;
+    config.settings.max_viewers = max_viewers;
     config.settings.allow_input = true;
     config.settings.allow_audio = false;
     config.settings.allow_microphone = false;
@@ -216,6 +225,7 @@ std::unique_ptr<chast::HostServer> start_host(uint16_t port, const std::filesyst
     config.max_consecutive_failures = 3;
     config.log = [](const std::string& line) { std::printf("     host: %s\n", line.c_str()); };
     config.host_control = control->hook();
+    if (configure) configure(config);
     std::unique_ptr<chast::HostServer> server =
         chast::HostServer::create(std::move(config), error);
     if (!server) {
@@ -235,14 +245,15 @@ std::unique_ptr<chast::HostServer> start_host(uint16_t port, const std::filesyst
 std::unique_ptr<chast::QuicSession> connect_viewer(uint16_t port,
                                                    const std::string& fingerprint,
                                                    chast::ServerInfo* info,
-                                                   std::string* error) {
+                                                   std::string* error,
+                                                   chast::SessionMode mode = chast::SessionMode::Desktop) {
     chast::QuicClientConfig config;
     config.host = "127.0.0.1";
     config.port = port;
     config.idle_timeout_ms = 8000;
     config.pinned_fingerprint = fingerprint;
     config.password = password();
-    config.session_mode = chast::SessionMode::Desktop;
+    config.session_mode = mode;
     std::unique_ptr<chast::QuicSession> session =
         chast::QuicSession::create_client(config, error);
     if (!session) {
@@ -275,6 +286,644 @@ bool take_result(chast::QuicSession& session, chast::HostAction action,
             return false;
         },
         timeout);
+}
+
+void failed_block_restoration(const std::filesystem::path& dir) {
+    for (const bool persistent : {false, true}) {
+        auto control = std::make_shared<ControlState>();
+        auto clipboard = std::make_shared<ClipboardState>();
+        clipboard->close();
+        std::string error;
+        const auto port = free_udp_port();
+        auto host = start_host(port, dir, control, clipboard, &error, persistent ? 2 : 1);
+        check(host != nullptr, "input cleanup failure host starts without real platform effects");
+        if (!host) continue;
+        chast::ServerInfo info;
+        auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error);
+        check(viewer != nullptr, "input cleanup failure viewer is admitted");
+        if (viewer) {
+            chast::HostControlResult result;
+            check(viewer->request_host_action(chast::HostAction::BlockInput, true).ok() &&
+                      take_result(*viewer, chast::HostAction::BlockInput, result, std::chrono::seconds(5)) &&
+                      result.code == chast::HostActionCode::Ok && result.block_input,
+                  "synthetic input block is active before cleanup failure");
+            const auto viewers = host->viewers();
+            const uint64_t id = viewers.empty() ? 0 : viewers.back().id;
+            check(id != 0, "cleanup obligation has a real connection ID");
+            control->fail_unblock = persistent;
+            control->fail_next = !persistent;
+            check(host->set_permissions(id, chast::kPermissionAll & ~chast::kPermissionBlockInput),
+                  "live input-block permission is revoked");
+            check(take_result(*viewer, chast::HostAction::BlockInput, result, std::chrono::seconds(5)) &&
+                      result.code == chast::HostActionCode::Failed && result.block_input &&
+                      result.reason == "synthetic platform failure",
+                  "failed restoration reports Failed and keeps the actual block state");
+            check(wait_for([&] { return !viewer->peer_alive(); }, std::chrono::seconds(8)),
+                  "failed restoration closes the viewer instead of declaring successful cleanup");
+            check(wait_for([&] { return control->count(chast::HostAction::BlockInput, false) >= 2; },
+                           std::chrono::seconds(5)),
+                  "session teardown retries a failed release on its owning thread");
+            if (persistent) {
+                check(wait_for([&] {
+                    const auto pending = host->resource_cleanup();
+                    return pending.size() == 1 && pending[0].connection_id == id && pending[0].block_input_pending;
+                }, std::chrono::seconds(5)),
+                      "listener retains the failed input cleanup obligation after its worker departs");
+            } else {
+                check(wait_for([&] { return !host->status().stats.block_input_active &&
+                    host->status().stats.block_input_release_failures == 1; }, std::chrono::seconds(5)),
+                      "successful teardown retry clears the block and preserves the failure count");
+                check(host->resource_cleanup().empty(), "successful retry clears its input cleanup obligation");
+            }
+            viewer->finish_client({}, std::chrono::seconds(1));
+        }
+        host->stop();
+        if (persistent) check(!host->resource_cleanup().empty(),
+                              "stopping the listener does not erase unresolved input cleanup evidence");
+    }
+}
+
+void input_teardown_results(const std::filesystem::path& dir) {
+    for (const bool persistent : {false, true}) {
+        auto control = std::make_shared<ControlState>();
+        auto clipboard = std::make_shared<ClipboardState>();
+        clipboard->close();
+        auto downs = std::make_shared<std::atomic<unsigned>>(0);
+        auto releases = std::make_shared<std::atomic<unsigned>>(0);
+        auto provider = [=](const chast::InputSideEffectIntent& intent) {
+            for (const auto& input : intent.inputs) {
+                if (input.type != INPUT_KEYBOARD) continue;
+                if ((input.ki.dwFlags & KEYEVENTF_KEYUP) != 0) {
+                    const auto attempt = ++*releases;
+                    if (persistent || attempt == 1)
+                        return chast::DryRunInputApiResult{0u, ERROR_ACCESS_DENIED};
+                } else ++*downs;
+            }
+            return chast::DryRunInputApiResult{1u, ERROR_SUCCESS};
+        };
+        std::string error;
+        const auto port = free_udp_port();
+        auto host = start_host(port, dir, control, clipboard, &error, persistent ? 2 : 1, provider);
+        check(host != nullptr, "input teardown result host starts with a dry-run API seam");
+        if (!host) continue;
+        chast::ServerInfo info;
+        auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error);
+        check(viewer != nullptr, "input teardown result viewer is admitted");
+        if (viewer) {
+            chast::InputEvent key;
+            key.kind = chast::InputKind::Key;
+            key.key.hid_usage = 0x04;
+            key.key.action = chast::KeyAction::Down;
+            check(viewer->send_input(key).ok() && wait_for([&] { return downs->load() == 1; },
+                    std::chrono::seconds(5)), "real QUIC input reaches the injector's dry-run boundary");
+            const auto viewers = host->viewers();
+            const uint64_t id = viewers.empty() ? 0 : viewers.back().id;
+            check(host->disconnect_viewer(id), "local disconnect starts actual input teardown");
+            check(wait_for([&] { return !viewer->peer_alive() &&
+                host->status().stats.input_cleanup.thread_joined; }, std::chrono::seconds(10)),
+                  "host final input statistics wait for its injection thread to join");
+            const auto cleanup = host->status().stats.input_cleanup;
+            check(host->status().stats.transport_cleanup.complete(),
+                  "host session teardown records the actual QUIC connection and send-buffer retirement");
+            const auto media = host->status().stats.media_cleanup;
+            check(!media.empty() && std::all_of(media.begin(), media.end(),
+                      [](const auto& result) { return result.complete(); }),
+                  "host final statistics include real per-subscription media retirement");
+            if (persistent) {
+                check(!cleanup.complete() && cleanup.held_keys == 1 &&
+                    cleanup.failed_release_attempts == 3 && releases->load() == 3,
+                      "persistent key-up failure remains in final host statistics");
+                const auto pending = host->resource_cleanup();
+                check(pending.size() == 1 && pending[0].connection_id == id && pending[0].input_pending &&
+                    pending[0].input.thread_joined && pending[0].input.held_keys == 1 &&
+                    !pending[0].transport_pending && pending[0].transport.complete(),
+                      "listener preserves the retired worker's unresolved held-key obligation");
+                auto rejected = connect_viewer(port, host->status().fingerprint, &info, &error);
+                check(!rejected && error.find("previous input cleanup is unresolved") != std::string::npos,
+                      "new admission is specifically refused while prior input cleanup is unresolved");
+            } else {
+                check(cleanup.complete() && cleanup.failed_release_attempts == 1 && releases->load() == 2 &&
+                    host->resource_cleanup().empty(), "transient key-up failure is retried and clears its cleanup obligation");
+                auto replacement = connect_viewer(port, host->status().fingerprint, &info, &error);
+                check(replacement != nullptr, "sequential host admits another viewer after joined cleanup");
+                if (replacement) {
+                    check(replacement->send_input(key).ok() && wait_for([&] { return downs->load() == 2; },
+                        std::chrono::seconds(5)), "replacement viewer uses a fresh working input injector");
+                    const auto replacement_viewers = host->viewers();
+                    if (!replacement_viewers.empty()) host->disconnect_viewer(replacement_viewers.back().id);
+                    replacement->finish_client({}, std::chrono::seconds(1));
+                }
+            }
+            viewer->finish_client({}, std::chrono::seconds(1));
+        }
+        host->stop();
+        if (persistent) check(!host->resource_cleanup().empty(), "host stop does not erase failed key-release evidence");
+    }
+}
+
+// A UAC prompt or lock screen while the viewer holds a key: the key is left on
+// the Default desktop, so the listener refuses new desktop viewers until it
+// is released there. It must heal on its own once Default has input again,
+// and a files-only viewer, which has no input surface, is not refused.
+void input_desktop_switch_recovery(const std::filesystem::path& dir) {
+    auto control = std::make_shared<ControlState>();
+    auto clipboard = std::make_shared<ClipboardState>();
+    clipboard->close();
+    struct Desktop {
+        std::mutex mutex;
+        std::string name = "Default";
+        unsigned downs = 0;
+        unsigned calls = 0;
+        unsigned ups_on_default = 0;
+        unsigned ups_elsewhere = 0;
+        bool fail_recovery = true;
+        void set(const std::string& value) { std::lock_guard lock(mutex); name = value; }
+        std::string get() { std::lock_guard lock(mutex); return name; }
+    };
+    auto desktop = std::make_shared<Desktop>();
+    auto provider = [desktop](const chast::InputSideEffectIntent& intent) {
+        std::lock_guard lock(desktop->mutex);
+        ++desktop->calls;
+        for (const auto& input : intent.inputs) {
+            if (input.type != INPUT_KEYBOARD) continue;
+            if ((input.ki.dwFlags & KEYEVENTF_KEYUP) == 0) ++desktop->downs;
+            else if (desktop->name == "Default") {
+                ++desktop->ups_on_default;
+                if (desktop->fail_recovery) return chast::DryRunInputApiResult{0u, ERROR_ACCESS_DENIED};
+            }
+            else ++desktop->ups_elsewhere;
+        }
+        return chast::DryRunInputApiResult{1u, ERROR_SUCCESS};
+    };
+    const auto counter = [&desktop](unsigned Desktop::*field) -> unsigned {
+        std::lock_guard lock(desktop->mutex);
+        return (*desktop).*field;
+    };
+    std::string error;
+    const auto port = free_udp_port();
+    auto host = start_host(port, dir, control, clipboard, &error, 1, provider,
+                           [desktop] { return desktop->get(); });
+    check(host != nullptr, "desktop-switch host starts with a dry-run input desktop");
+    if (!host) return;
+    chast::ServerInfo info;
+    auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error);
+    check(viewer != nullptr, "desktop-switch viewer is admitted");
+    if (viewer) {
+        chast::InputEvent key;
+        key.kind = chast::InputKind::Key;
+        key.key.hid_usage = 0x04;
+        key.key.action = chast::KeyAction::Down;
+        check(viewer->send_input(key).ok() &&
+                  wait_for([&] { return counter(&Desktop::downs) == 1; }, std::chrono::seconds(5)),
+              "the viewer holds a key on the Default desktop");
+        desktop->set("Winlogon");
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        chast::InputEvent move;
+        move.kind = chast::InputKind::Mouse;
+        move.mouse.action = chast::MouseAction::Move;
+        move.mouse.x = 10;
+        move.mouse.y = 10;
+        const unsigned before = counter(&Desktop::calls);
+        check(viewer->send_input(move).ok() &&
+                  wait_for([&] { return counter(&Desktop::calls) > before; }, std::chrono::seconds(5)),
+              "input follows the session onto the secure desktop");
+        const auto viewers = host->viewers();
+        const uint64_t id = viewers.empty() ? 0 : viewers.back().id;
+        check(host->disconnect_viewer(id), "the viewer is disconnected while the prompt is up");
+        check(wait_for([&] { return !viewer->peer_alive() &&
+            host->status().stats.input_cleanup.thread_joined; }, std::chrono::seconds(10)),
+              "the abandoned-state session's injector joins");
+        const auto cleanup = host->status().stats.input_cleanup;
+        check(!cleanup.complete() && cleanup.abandoned_desktop_states == 1 && cleanup.held_keys == 0 &&
+                  counter(&Desktop::ups_elsewhere) == 0 && counter(&Desktop::ups_on_default) == 0,
+              "the key held on Default stays unresolved and is not lifted on the prompt");
+        const auto pending = host->resource_cleanup();
+        check(pending.size() == 1 && pending[0].input_pending && pending[0].input.abandoned_desktop_states == 1,
+              "the listener keeps the abandoned-desktop input obligation");
+        auto refused = connect_viewer(port, host->status().fingerprint, &info, &error);
+        check(!refused && error.find("previous input cleanup is unresolved") != std::string::npos,
+              "a desktop viewer is refused while the key waits on another desktop");
+        chast::ServerInfo files_info;
+        auto files = connect_viewer(port, host->status().fingerprint, &files_info, &error,
+                                    chast::SessionMode::FileTransfer);
+        check(files != nullptr && (files->permissions() & chast::kPermissionInput) == 0,
+              "a files-only viewer without input is still admitted");
+        if (files) {
+            const auto file_viewers = host->viewers();
+            if (!file_viewers.empty()) host->disconnect_viewer(file_viewers.back().id);
+            files->finish_client({}, std::chrono::seconds(1));
+        }
+        desktop->set("Default");
+        check(wait_for([&] { return counter(&Desktop::ups_on_default) >= 1; }, std::chrono::seconds(6)),
+              "the first post-stop recovery attempts a key-up on Default");
+        const auto failed = host->resource_cleanup();
+        check(failed.size() == 1 && failed[0].input_pending &&
+                  failed[0].input.abandoned_desktop_states == 1,
+              "the host retains the retry closure after a transient recovery failure");
+        { std::lock_guard lock(desktop->mutex); desktop->fail_recovery = false; }
+        check(wait_for([&] { return host->resource_cleanup().empty(); }, std::chrono::seconds(6)),
+              "the obligation heals by itself once Default has input again");
+        check(counter(&Desktop::ups_on_default) >= 2 && counter(&Desktop::ups_elsewhere) == 0,
+              "the abandoned key is retried and released only on the Default desktop");
+        auto replacement = connect_viewer(port, host->status().fingerprint, &info, &error);
+        check(replacement != nullptr, "a desktop viewer is admitted after the recovery");
+        if (replacement) {
+            const auto replacement_viewers = host->viewers();
+            if (!replacement_viewers.empty()) host->disconnect_viewer(replacement_viewers.back().id);
+            replacement->finish_client({}, std::chrono::seconds(1));
+        }
+        viewer->finish_client({}, std::chrono::seconds(1));
+    }
+    host->stop();
+}
+
+struct AudioLifetime {
+    std::atomic<unsigned> voice_active{0}, voice_started{0}, voice_destroyed{0};
+    std::atomic<unsigned> player_active{0}, player_started{0}, player_destroyed{0};
+};
+
+class LifetimeVoice final : public chast::IMicrophoneCapture {
+public:
+    explicit LifetimeVoice(std::shared_ptr<AudioLifetime> state) : state_(std::move(state)) {}
+    ~LifetimeVoice() override { stop(); ++state_->voice_destroyed; }
+    void start() override { if (!running_) { running_ = true; ++state_->voice_active; ++state_->voice_started; } }
+    void stop() override { if (running_) { running_ = false; --state_->voice_active; } }
+    bool take_packet(chast::EncodedAudio&) override { return false; }
+    bool failed() const override { return false; }
+    std::string error() const override { return {}; }
+    chast::AudioInfo info() const override { return host_test::Audio{}.info(); }
+    chast::AudioCaptureStats stats() const override { return {}; }
+private:
+    std::shared_ptr<AudioLifetime> state_;
+    bool running_ = false;
+};
+
+class LifetimePlayer final : public chast::IAudioPlayer {
+public:
+    explicit LifetimePlayer(std::shared_ptr<AudioLifetime> state) : state_(std::move(state)) {}
+    ~LifetimePlayer() override { stop(); ++state_->player_destroyed; }
+    chast::Error start() override {
+        if (!running_) { running_ = true; ++state_->player_active; ++state_->player_started; }
+        return chast::Error::success();
+    }
+    void stop() override { if (running_) { running_ = false; --state_->player_active; } }
+    chast::Error push(const chast::DecodedAudio&) override { return chast::Error::success(); }
+    void set_clock_offset(int64_t) override {}
+    void set_lead_ms(uint32_t) override {}
+    void set_mute(bool) override {}
+    bool muted() const override { return false; }
+    chast::AudioPlayerStats stats() const override { return {}; }
+    std::string error() const override { return {}; }
+private:
+    std::shared_ptr<AudioLifetime> state_;
+    bool running_ = false;
+};
+
+void audio_member_teardown(const std::filesystem::path& dir) {
+    auto state = std::make_shared<AudioLifetime>();
+    auto control = std::make_shared<ControlState>();
+    auto clipboard = std::make_shared<ClipboardState>();
+    std::string error;
+    const auto port = free_udp_port();
+    auto host = start_host(port, dir, control, clipboard, &error, 1, {}, {}, [state](auto& config) {
+        host_test::use_media(config);
+        config.settings.allow_microphone = true;
+        config.voice_capture = [state](const chast::MicrophoneCaptureConfig&, std::string*) {
+            return std::make_unique<LifetimeVoice>(state);
+        };
+        config.microphone_player = [state](const chast::AudioPlayerConfig&, std::string*) {
+            return std::make_unique<LifetimePlayer>(state);
+        };
+    });
+    check(host != nullptr, "audio teardown starts a synthetic host with a sequential listener");
+    if (!host) return;
+    for (unsigned round = 1; round <= 2; ++round) {
+        chast::ServerInfo info;
+        auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error);
+        check(viewer != nullptr, "a sequential viewer starts its own audio pipelines");
+        if (!viewer) break;
+        check(!host->status().stats.transport_cleanup.complete() && !host->status().stats.media_cleanup_observed,
+              "a new live session cannot inherit the prior peer's completed cleanup statistics");
+        const auto audio = host_test::Audio{}.info();
+        check(viewer->start_microphone(audio).ok(), "the peer opens a real microphone transport stream");
+        chast::AudioHeader header;
+        header.sample_rate = audio.sample_rate;
+        header.channels = audio.channels;
+        header.frame_samples = audio.frame_samples;
+        const uint8_t silence[] = {0xf8, 0xff, 0xfe};
+        check(viewer->send_microphone(header, silence, sizeof(silence)).ok() &&
+                  wait_for([&] { return state->player_active == 1; }, std::chrono::seconds(5)),
+              "the host creates the synthetic playback endpoint for this peer");
+        check(viewer->request_voice_call().ok() &&
+                  wait_for([&] { return state->voice_active == 1 && state->voice_started == round; }, std::chrono::seconds(5)),
+              "this peer starts an independently owned synthetic voice capture");
+        const auto id = host->status().connection_id;
+        check(host->disconnect_viewer(id), "local disconnect initiates this peer's audio cleanup");
+        check(wait_for([&] { return state->voice_active == 0 && state->player_active == 0 &&
+                      state->voice_destroyed == round && state->player_destroyed == round; }, std::chrono::seconds(8)),
+              "voice capture and microphone playback actually stop and release before another peer arrives");
+        check(wait_for([&] { return host->status().stats.transport_cleanup.complete(); }, std::chrono::seconds(5)),
+              "audio teardown reaches the final transport callback barrier");
+        const auto results = host->status().stats.media_cleanup;
+        for (const char* resource : {"microphone_playback", "voice_capture"}) {
+            check(std::any_of(results.begin(), results.end(), [&](const auto& result) {
+                      return result.resource == resource && result.complete(); }),
+                  "completed audio ownership is included in the ended session's cleanup evidence");
+        }
+        viewer.reset();
+    }
+    host->stop();
+}
+
+struct RestoreState {
+    std::atomic<unsigned> factories{0}, restores{0};
+    std::atomic<bool> removed{false}, fail{true};
+};
+class TestWallpaper final : public chast::WallpaperRemoval {
+public:
+    explicit TestWallpaper(std::shared_ptr<RestoreState> state) : state_(std::move(state)) {
+        ++state_->factories; state_->removed = true;
+    }
+    bool active() const override { return active_; }
+    bool restore(std::string* error) override {
+        if (!active_) return true;
+        ++state_->restores;
+        if (state_->fail) { if (error) *error = "synthetic restore failure"; return false; }
+        active_ = false; state_->removed = false; return true;
+    }
+private:
+    std::shared_ptr<RestoreState> state_;
+    bool active_ = true;
+};
+class PendingCleanupTask final : public chast::IElevationTask {
+public:
+    std::atomic<bool> requested{false}, cancelled{false}, finished{false};
+    chast::ElevationState poll() override {
+        return {0, cancelled ? chast::ElevationCode::Cancelled : chast::ElevationCode::Pending, {}};
+    }
+    void commit() override {}
+    void cancel() override { cancelled = true; }
+    chast::ElevationCleanupStatus cleanup_status() const override {
+        chast::ElevationCleanupStatus result;
+        result.supported = true;
+        result.cancellation_requested = cancelled;
+        result.startup_finished = result.calls_drained = finished;
+        result.no_external_effects = true;
+        return result;
+    }
+};
+
+void restoration_and_helper_ledger(const std::filesystem::path& dir) {
+    auto state = std::make_shared<RestoreState>();
+    auto task = std::make_shared<PendingCleanupTask>();
+    auto control = std::make_shared<ControlState>();
+    auto clipboard = std::make_shared<ClipboardState>();
+    // This case observes helper/wallpaper retirement. Let unrelated clipboard
+    // reads return; the separate clipboard cases deliberately hold them open.
+    clipboard->close();
+    std::string error;
+    const auto port = free_udp_port();
+    auto host = start_host(port, dir, control, clipboard, &error, 2, {}, {}, [state, task](auto& config) {
+        host_test::use_media(config);
+        config.settings.remove_wallpaper = true;
+        config.settings.wallpaper_state.clear();
+        config.wallpaper_remover = [state](std::string*) { return std::make_unique<TestWallpaper>(state); };
+        config.elevation_state = [] { return chast::ElevationState{0, chast::ElevationCode::Available, {}}; };
+        config.request_elevation = [task](const chast::ElevationRequestContext&) { task->requested = true; return task; };
+    });
+    check(host != nullptr, "restore ledger starts with synthetic wallpaper and helper boundaries");
+    if (!host) return;
+    chast::ServerInfo info;
+    auto first = connect_viewer(port, host->status().fingerprint, &info, &error);
+    check(first != nullptr, "the first wallpaper lease viewer is admitted");
+    if (!first) return;
+    const auto first_id = host->status().connection_id;
+    check(first->request_elevation(811).ok() && wait_for([&] { return task->requested.load(); }, std::chrono::seconds(5)),
+          "the first viewer starts a synthetic pending helper launch");
+    auto second = connect_viewer(port, host->status().fingerprint, &info, &error);
+    check(second != nullptr, "a second viewer shares the wallpaper baseline");
+    if (!second) return;
+    const auto second_id = host->status().connection_id;
+    check(state->factories == 1, "multi-viewer host creates only one wallpaper removal owner");
+    check(host->disconnect_viewer(first_id) && wait_for([&] { return !first->peer_alive(); }, std::chrono::seconds(5)),
+          "the first viewer ends while its helper launch cleanup remains pending");
+    check(state->removed && state->restores == 0,
+          "first viewer teardown preserves the remaining viewer's removed wallpaper");
+    check(host->disconnect_viewer(second_id) && wait_for([&] {
+        const auto pending = host->resource_cleanup();
+        return std::any_of(pending.begin(), pending.end(), [&](const auto& item) { return item.connection_id == second_id && item.wallpaper_pending; });
+    }, std::chrono::seconds(6)), "the last viewer retains a failed wallpaper restore in the listener ledger");
+    const auto pending = host->resource_cleanup();
+    check(std::any_of(pending.begin(), pending.end(), [&](const auto& item) { return item.connection_id == first_id && item.elevation_pending; }),
+          "successful input and media teardown do not erase an unresolved old helper task");
+    task->finished = true;
+    check(wait_for([&] {
+        const auto current = host->resource_cleanup();
+        return std::none_of(current.begin(), current.end(), [&](const auto& item) { return item.connection_id == first_id; }) &&
+            std::any_of(current.begin(), current.end(), [&](const auto& item) { return item.connection_id == second_id && item.wallpaper_pending; });
+    }, std::chrono::seconds(5)), "helper completion cannot erase another connection's pending wallpaper restoration");
+    state->fail = false;
+    check(wait_for([&] { return !state->removed && host->resource_cleanup().empty(); }, std::chrono::seconds(6)),
+          "the listener retries and clears wallpaper cleanup only after the backend confirms restoration");
+    first.reset(); second.reset(); host->stop();
+}
+
+void file_receiver_cleanup_ledger(const std::filesystem::path& dir, bool late_cancel) {
+    const auto root = dir / (late_cancel ? "file-receiver-late-cancel" : "file-receiver-cleanup");
+    std::filesystem::create_directories(root);
+    auto control = std::make_shared<ControlState>();
+    auto clipboard = std::make_shared<ClipboardState>(); clipboard->close();
+    std::string error;
+    const auto port = free_udp_port();
+    auto host = start_host(port, root, control, clipboard, &error, 2, {}, {}, [](auto& config) {
+        config.settings.allow_file_transfer = true;
+    });
+    check(host != nullptr, "file cleanup ledger starts an isolated host");
+    if (!host) return;
+    chast::ServerInfo info;
+    auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error, chast::SessionMode::FileTransfer);
+    check(viewer && wait_for([&] { return host->status().connection_id != 0; }, std::chrono::seconds(5)),
+          "file cleanup owner is admitted");
+    if (!viewer) return;
+    const auto id = host->status().connection_id;
+    chast::FileOffer offer;
+    offer.transfer_id = 6101; offer.name = "ledger.bin"; offer.size = 3;
+    check(chast::sha256(reinterpret_cast<const uint8_t*>("abc"), 3, offer.sha256) && viewer->offer_file(offer).ok(),
+          "viewer offers an isolated file for cleanup tracking");
+    chast::FileAnswer answer;
+    check(wait_for([&] { return viewer->take_file_answer(answer); }, std::chrono::seconds(5)) && answer.code == chast::FileCode::Ok,
+          "file cleanup receiver is created and accepts the offer");
+    std::filesystem::path part, sidecar;
+    for (const auto& entry : std::filesystem::directory_iterator(root / "receive" / ".chast-partial")) {
+        if (entry.path().extension() == L".part") part = entry.path();
+        if (entry.path().extension() == L".chast") sidecar = entry.path();
+    }
+    check(viewer->send_file_data(offer.transfer_id, reinterpret_cast<const uint8_t*>("ab"), 2).ok(),
+          "viewer sends an incomplete file prefix");
+    if (late_cancel) {
+        check(wait_for([&] {
+            std::error_code ec;
+            return std::filesystem::file_size(part, ec) == 2 && !ec;
+        }, std::chrono::seconds(5)), "the delayed-cancel test reaches a classified file stream and persisted prefix");
+        viewer->cancel_file_upload(offer.transfer_id);
+        chast::FileResult failed;
+        check(wait_for([&] { return viewer->take_file_result(failed); }, std::chrono::seconds(5)) && failed.code == chast::FileCode::IoError,
+              "the stream fails before the delayed explicit cancellation reaches the host");
+    }
+    HANDLE blocked = CreateFileW(sidecar.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    check(blocked != INVALID_HANDLE_VALUE, "a real open sidecar blocks receiver cleanup");
+    if (blocked == INVALID_HANDLE_VALUE) return;
+    check(viewer->send_file_cancel(offer.transfer_id, chast::FileCode::Cancelled, "cleanup test").ok(),
+          "viewer requests explicit discard without racing the stream abort");
+    chast::FileResult answer_result;
+    check(wait_for([&] { return viewer->take_file_result(answer_result); }, std::chrono::seconds(5)) &&
+              answer_result.code == chast::FileCode::Cancelled, "host acknowledges cancellation while retaining cleanup evidence");
+    viewer->cancel_file_upload(offer.transfer_id);
+    check(host->disconnect_viewer(id) && wait_for([&] { return host->viewers().empty(); }, std::chrono::seconds(6)),
+          "the file receiver's viewer ends while physical cleanup is blocked");
+    check(wait_for([&] {
+        const auto rows = host->resource_cleanup();
+        return std::any_of(rows.begin(), rows.end(), [&](const auto& item) {
+            return item.connection_id == id && item.file_receive_pending && item.input.complete() && item.transport.complete();
+        });
+    }, std::chrono::seconds(6)), "the receiver failure remains after actual input and transport completion barriers");
+    const auto retained = host->resource_cleanup();
+    check(std::any_of(retained.begin(), retained.end(), [&](const auto& item) {
+        return item.connection_id == id && item.file_receive_pending && item.input.complete() && item.transport.complete() &&
+            std::any_of(item.file_receivers.begin(), item.file_receivers.end(), [&](const auto& result) {
+                return result.transfer_id == offer.transfer_id && result.calls_drained && result.file_closed &&
+                    result.hash_closed && !result.complete(); });
+    }), "successful input and transport cleanup cannot erase the old receiver's failure");
+    auto next = connect_viewer(port, host->status().fingerprint, &info, &error, chast::SessionMode::FileTransfer);
+    check(next && wait_for([&] { return host->status().connection_id != 0 && host->status().connection_id != id; }, std::chrono::seconds(5)),
+          "a new viewer gets a distinct connection while the old file cleanup remains pending");
+    if (next) {
+        const auto next_id = host->status().connection_id;
+        host->disconnect_viewer(next_id);
+        check(wait_for([&] { return host->viewers().empty(); }, std::chrono::seconds(6)),
+              "the unrelated viewer finishes its own session");
+        const auto pending = host->resource_cleanup();
+        check(std::any_of(pending.begin(), pending.end(), [&](const auto& item) { return item.connection_id == id && item.file_receive_pending; }),
+              "the new viewer's completed cleanup does not remove the old receiver's obligation");
+    }
+    CloseHandle(blocked);
+    check(wait_for([&] {
+        const auto pending = host->resource_cleanup();
+        return std::none_of(pending.begin(), pending.end(), [&](const auto& item) { return item.connection_id == id; });
+    }, std::chrono::seconds(6)) && !std::filesystem::exists(part) && !std::filesystem::exists(sidecar),
+          "listener cleanup retry deletes the owned artifacts before clearing the old connection record");
+    viewer.reset(); next.reset(); host->stop();
+}
+
+void file_source_cleanup_flow(const std::filesystem::path& dir) {
+    using namespace chast;
+    const auto root = dir / "file-source-cleanup";
+    const auto receive = root / "receive";
+    std::filesystem::create_directories(receive);
+    const std::string content(16384, 's');
+    const auto source = receive / "source.bin";
+    { std::ofstream file(source, std::ios::binary); file << content; }
+    auto control = std::make_shared<ControlState>();
+    auto clipboard = std::make_shared<ClipboardState>(); clipboard->close();
+    std::string error;
+    const auto port = free_udp_port();
+    auto host = start_host(port, root, control, clipboard, &error, 1, {}, {}, [](auto& config) {
+        config.settings.allow_file_transfer = true;
+    });
+    check(host != nullptr, "file source cleanup starts an isolated file host");
+    if (!host) return;
+    ServerInfo info;
+    auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error, SessionMode::FileTransfer);
+    check(viewer && wait_for([&] { return host->status().connection_id != 0; }, std::chrono::seconds(5)),
+          "file source cleanup admits a file-only peer");
+    if (!viewer) return;
+    const auto id = host->status().connection_id;
+    check(viewer->file_transfer_id_available(9001) && viewer->reserve_file_transfer_id(9001) &&
+              !viewer->reserve_file_transfer_id(9001) && !viewer->file_transfer_id_available(9001),
+          "pending source ID reservation is atomic and excludes a duplicate reservation");
+    viewer->release_file_transfer_id(9001);
+    check(viewer->file_transfer_id_available(9001), "retiring a pending source releases its ID reservation");
+    FileOffer upload;
+    upload.transfer_id = 1; upload.name = "other-direction.bin"; upload.size = 3;
+    sha256(reinterpret_cast<const uint8_t*>("abc"), 3, upload.sha256);
+    check(viewer->offer_file(upload).ok(), "the peer reserves transfer ID one for an incoming upload");
+    FileAnswer upload_answer;
+    check(wait_for([&] { return viewer->take_file_answer(upload_answer); }, std::chrono::seconds(5)) &&
+              upload_answer.code == FileCode::Ok, "the independent incoming upload is accepted");
+    auto request = [&](uint32_t request_id) -> uint32_t {
+        FileDownloadResult result;
+        if (!viewer->request_file_download(request_id, "source.bin").ok() ||
+            !wait_for([&] { return viewer->take_file_download_result(result); }, std::chrono::seconds(5)) ||
+            result.code != FileCode::Ok) return 0;
+        return result.transfer_id;
+    };
+    const auto early_id = request(101);
+    check(early_id != 0 && early_id != upload.transfer_id,
+          "host download allocation avoids an active peer upload ID");
+    if (!early_id) { host->stop(); return; }
+    check(viewer->send_file_cancel(early_id, FileCode::Cancelled, "cancel before accepting an offer").ok() &&
+              wait_for([&] { return host->status().stats.file_send_cancels == 1; }, std::chrono::seconds(5)),
+          "early download cancellation reaches the queued, hashing or offered source task");
+    const auto offered_id = request(102);
+    FileOffer offered;
+    check(offered_id && wait_for([&] {
+        while (viewer->take_file_offer(offered)) if (offered.transfer_id == offered_id) return true;
+        return false;
+    }, std::chrono::seconds(5)), "a later independent source task reaches its real QUIC offer");
+    check(offered_id && viewer->send_file_cancel(offered_id, FileCode::Cancelled, "cancel offered source").ok() &&
+              wait_for([&] { return host->status().stats.file_send_cancels == 2; }, std::chrono::seconds(5)),
+          "offered source cancellation is counted once and closes the local source obligation");
+    const auto success_id = request(103);
+    FileOffer successful;
+    check(success_id && wait_for([&] {
+        while (viewer->take_file_offer(successful)) if (successful.transfer_id == success_id) return true;
+        return false;
+    }, std::chrono::seconds(5)) && successful.sha256 == [&] {
+        std::array<uint8_t, 32> value{};
+        sha256(reinterpret_cast<const uint8_t*>(content.data()), content.size(), value); return value;
+    }(), "a new source hashes independently after the prior cancellations");
+    check(success_id && viewer->send_file_answer(success_id, FileCode::Ok).ok(),
+          "the peer accepts a source for actual sending");
+    std::string received;
+    FileUploadState state;
+    check(wait_for([&] {
+        FileChunk chunk;
+        while (viewer->receive_file_chunk(chunk, std::chrono::milliseconds(0)).ok()) {
+            if (chunk.transfer_id == success_id) received.append(reinterpret_cast<const char*>(chunk.data.data()), chunk.data.size());
+        }
+        return viewer->file_upload_state(success_id, state) && state.finished;
+    }, std::chrono::seconds(5)) && state.error.empty() && received == content,
+          "real QUIC sending drains all source bytes and the FIN");
+    check(wait_for([&] {
+        const auto rows = host->resource_cleanup();
+        return std::any_of(rows.begin(), rows.end(), [&](const auto& row) {
+            return row.connection_id == id && row.file_receive_pending && !row.file_source_pending &&
+                std::any_of(row.file_sources.begin(), row.file_sources.end(), [&](const auto& value) {
+                    return value.transfer_id == success_id && value.complete();
+                });
+        });
+    }, std::chrono::seconds(5)), "source completion cannot erase the independent unfinished receiver obligation");
+    check(viewer->send_file_result(success_id, FileCode::Ok, received.size()).ok() &&
+              wait_for([&] { return host->status().stats.files_sent == 1; }, std::chrono::seconds(5)),
+          "the host records successful sending after the peer confirms its result");
+    check(viewer->send_file_data(upload.transfer_id, reinterpret_cast<const uint8_t*>("abc"), 3).ok() &&
+              viewer->finish_file_upload(upload.transfer_id).ok(),
+          "cancelling outgoing sources leaves the independent peer upload usable");
+    FileResult upload_result;
+    check(wait_for([&] { return viewer->take_file_result(upload_result); }, std::chrono::seconds(5)) &&
+              upload_result.transfer_id == upload.transfer_id && upload_result.code == FileCode::Ok,
+          "the unaffected upload publishes successfully after download cancellation");
+    check(host->disconnect_viewer(id) && wait_for([&] { return host->viewers().empty(); }, std::chrono::seconds(6)),
+          "the file source owner ends its actual session");
+    check(wait_for([&] {
+        const auto stats = host->status().stats;
+        return stats.file_source_cleanup_observed && stats.file_source_cleanup.size() == 3 &&
+            std::all_of(stats.file_source_cleanup.begin(), stats.file_source_cleanup.end(), [](const auto& item) { return item.complete(); });
+    }, std::chrono::seconds(5)), "final per-connection statistics retain completed source IO, worker joins and access release");
+    std::ifstream file(source, std::ios::binary);
+    check(std::string(std::istreambuf_iterator<char>(file), {}) == content,
+          "sender cleanup preserves the original source file");
+    viewer.reset(); host->stop();
 }
 
 }  // namespace
@@ -474,6 +1123,11 @@ int main() {
                           return (viewer->permissions() & chast::kPermissionClipboard) == 0;
                       }, std::chrono::seconds(5)),
                       "clipboard revocation responds while a read is blocked");
+                check(wait_for([&] {
+                    const auto pending = host->resource_cleanup();
+                    return pending.size() == 1 && pending[0].clipboard_pending;
+                }, std::chrono::seconds(5)),
+                      "live clipboard revocation retains a pending backend cleanup obligation");
                 clipboard->set("copy while permission was off");
                 clipboard->release(4);
                 host->set_permissions(chast::kPermissionAll);
@@ -531,6 +1185,13 @@ int main() {
             check(control->count(chast::HostAction::BlockInput, false) >= 3,
                   "the session end unblocked the platform backend");
             if (clipboard->has_started(10)) {
+                check(wait_for([&] {
+                    const auto pending = host->resource_cleanup();
+                    return !pending.empty() && pending[0].clipboard_pending;
+                }, std::chrono::seconds(5)),
+                      "departed session retains its blocked clipboard cleanup obligation");
+                const auto old_cleanup = host->resource_cleanup();
+                const uint64_t old_cleanup_id = old_cleanup.empty() ? 0 : old_cleanup[0].connection_id;
                 viewer = connect_viewer(port, fingerprint, &info, &error);
                 check(viewer != nullptr,
                       "a new viewer connects while the old clipboard read is blocked");
@@ -541,7 +1202,20 @@ int main() {
                                           std::chrono::seconds(5)) &&
                               result.code == chast::HostActionCode::Ok,
                           "the new viewer's controls do not wait for the old read");
+                    bool owner_preserved = true;
+                    const auto ownership_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(750);
+                    do {
+                        const auto pending = host->resource_cleanup();
+                        owner_preserved = pending.size() == 1 && pending[0].connection_id == old_cleanup_id &&
+                                          pending[0].clipboard_pending;
+                        if (!owner_preserved) break;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    } while (std::chrono::steady_clock::now() < ownership_deadline);
+                    check(owner_preserved,
+                          "replacement viewer cannot inherit the old connection's pending clipboard call");
                     clipboard->release(10);
+                    check(wait_for([&] { return host->resource_cleanup().empty(); }, std::chrono::seconds(5)),
+                          "old clipboard cleanup completes while the replacement viewer remains connected");
                     check(wait_for([&] { return clipboard->has_started(11); },
                                    std::chrono::seconds(5)),
                           "the new session takes its own clipboard baseline");
@@ -565,6 +1239,14 @@ int main() {
         check(!clipboard->timed_out, "all slow clipboard reads were released by the test");
         host.reset();
     }
+    failed_block_restoration(dir);
+    input_teardown_results(dir);
+    input_desktop_switch_recovery(dir);
+    audio_member_teardown(dir);
+    restoration_and_helper_ledger(dir);
+    file_receiver_cleanup_ledger(dir, false);
+    file_receiver_cleanup_ledger(dir, true);
+    file_source_cleanup_flow(dir);
     WSACleanup();
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);

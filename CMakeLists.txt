@@ -591,6 +591,9 @@ if(CHAST_BUILD_TESTS)
     add_executable(chast-dump tools/dump.cc tools/crash_handler.cc)
     target_link_libraries(chast-dump PRIVATE chast.dxgi dbghelp)
 
+    # Opt-in debugger fault fixture, excluded from product builds and CTest.
+    add_executable(chast-crash-fixture EXCLUDE_FROM_ALL tests/windows_crash_fixture.cc)
+
     # Elementary-stream decoder harness: proves the receiver's VPL path
     # without a network or a capture device.
     add_executable(chast-decode tools/decode.cc tools/crash_handler.cc)
@@ -819,6 +822,8 @@ if(CHAST_BUILD_TESTS)
     target_link_libraries(chast-desktop-stream-test PRIVATE chast.host)
     add_executable(chast-recording-disk-test tests/recording_disk_test.cc)
     target_link_libraries(chast-recording-disk-test PRIVATE chast.host)
+    add_executable(chast-wallpaper-lease-test tests/wallpaper_lease_test.cc)
+    target_link_libraries(chast-wallpaper-lease-test PRIVATE chast.host)
     # Shipping mode logic with an in-memory OS boundary; never changes displays.
     add_executable(chast-display-mode-test tests/display_mode_test.cc)
     target_include_directories(chast-display-mode-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -1135,6 +1140,7 @@ if(CHAST_BUILD_TESTS)
     add_test(NAME shared_capturer COMMAND chast-shared-capturer-test)
     set_tests_properties(shared_capturer PROPERTIES TIMEOUT 60)
     add_test(NAME recording_disk COMMAND chast-recording-disk-test)
+    add_test(NAME wallpaper_lease COMMAND chast-wallpaper-lease-test)
     set_tests_properties(recording_disk PROPERTIES TIMEOUT 30)
     add_test(NAME host_display_mode_recovery COMMAND chast-host-parity-test --display-modes)
     add_test(NAME host_display_topology_recovery COMMAND chast-host-parity-test --topology-recovery)
@@ -1517,6 +1523,7 @@ if(CHAST_BUILD_TESTS)
         host_parity
         desktop_stream
         recording_disk
+        wallpaper_lease
         host_display_mode_recovery
         host_display_topology_recovery
         display_mode
@@ -1579,9 +1586,9 @@ if(CHAST_BUILD_TESTS)
     )
     list(LENGTH CHAST_REVIEWED_NONDESTRUCTIVE_TESTS
          CHAST_REVIEWED_NONDESTRUCTIVE_TEST_COUNT)
-    if(NOT CHAST_REVIEWED_NONDESTRUCTIVE_TEST_COUNT EQUAL 96)
+    if(NOT CHAST_REVIEWED_NONDESTRUCTIVE_TEST_COUNT EQUAL 97)
         message(FATAL_ERROR
-            "The reviewed non-destructive CTest allowlist must contain 96 tests")
+            "The reviewed non-destructive CTest allowlist must contain 97 tests")
     endif()
     foreach(test_name IN LISTS CHAST_REVIEWED_NONDESTRUCTIVE_TESTS)
         if(NOT test_name IN_LIST CHAST_TESTS)

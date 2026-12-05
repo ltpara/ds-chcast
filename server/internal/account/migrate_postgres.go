@@ -47,6 +47,9 @@ var accountPostgresMigrations = func() []schemamig.Migration {
 	list[30].Apply = applyAlarmEmailNotificationsPostgres
 	list[31].Apply = applyAccountInvitationsPostgres
 	list[32].Apply = applyLoginDevicesPostgres
+	list[33].Apply = applyControlRoles
+	list[34].Apply = applyControlRolePolicies
+	list[35].Apply = applyControlRoleRecovery
 	return list
 }()
 

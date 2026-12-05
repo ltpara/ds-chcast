@@ -1,6 +1,7 @@
 #include "chast/host_security.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <string_view>
 
 #include "chast/host_settings.h"
@@ -194,6 +195,9 @@ void HostSecurity::set_config(Config config) {
         totp_valid_ = parse_totp_secret(config.totp_secret, key);
     }
 
+    if (config.device_id!=config_.device_id || config.access_issuer!=config_.access_issuer) {
+        control_policies_=ControlPolicyGuard{};
+    }
     config_ = std::move(config);
     tickets_.reset();
     const bool primary_complete =
@@ -380,6 +384,11 @@ HostSecurity::Result HostSecurity::evaluate(const ClientHello& hello,
     // credential check so a refusal neither confirms a password nor consumes a
     // failure slot.
     PermissionMask managed_mask = kPermissionAll;
+    const bool role_ticket=ticket_request && !ticket_request->signed_ticket.empty() && ticket_request->signed_ticket[0]==2;
+    if (role_ticket && config_.policy_state.empty()) {
+        result=deny(AccessDenial::Declined,"a control-role ticket requires a centrally managed device");
+        result.peer_address=peer_address;result.peer_ip=ip;return result;
+    }
     {
         const ManagedPolicyState marker = read_managed_policy_state(config_.policy_state);
         if (!marker.readable) {
@@ -389,6 +398,17 @@ HostSecurity::Result HostSecurity::evaluate(const ClientHello& hello,
             result.peer_address = peer_address;
             result.peer_ip = ip;
             return result;
+        }
+        std::string journal_error;
+        if (!refresh_control_journal_locked(false, &journal_error) ||
+            (control_policies_.initialized() && !marker.managed)) {
+            result=deny(AccessDenial::Declined,journal_error.empty()
+                ? "the known control policy requires its managed marker" : journal_error);
+            result.peer_address=peer_address;result.peer_ip=ip;return result;
+        }
+        if (role_ticket && !marker.managed) {
+            result=deny(AccessDenial::Declined,"a control-role ticket requires a centrally managed device");
+            result.peer_address=peer_address;result.peer_ip=ip;return result;
         }
         if (marker.managed) {
             if (!tickets_) {
@@ -430,6 +450,14 @@ HostSecurity::Result HostSecurity::evaluate(const ClientHello& hello,
                 result.peer_ip = ip;
                 return result;
             }
+            uint32_t role_ceiling=0;
+            std::string role_error;
+            if (!refresh_control_policy_locked(marker.control_policy,&role_error) ||
+                !control_policies_.allows(ticket,&role_ceiling,&role_error)) {
+                result=deny(AccessDenial::Declined,role_error);
+                result.peer_address=peer_address;result.peer_ip=ip;
+                return result;
+            }
             bool challenged = false;
             for (uint8_t byte : ticket_request->host_nonce) {
                 if (byte != 0) {
@@ -469,13 +497,14 @@ HostSecurity::Result HostSecurity::evaluate(const ClientHello& hello,
                 result.peer_ip = ip;
                 return result;
             }
-            managed_mask = ticket.permissions & marker.permission_ceiling;
+            managed_mask = ticket.permissions & marker.permission_ceiling & role_ceiling;
             result.via_access_ticket = true;
             result.ticket_subject = ticket.subject;
             result.ticket_id = ticket.id;
             result.ticket_key_id = ticket.key_id;
             result.ticket_expires_at = ticket.expires_at;
             result.ticket_policy_version = ticket.policy_version;
+            result.ticket_control_role_revision=ticket.control_role_revision;
             result.ticket_client_key = ticket.client_public_key;
         }
     }
@@ -775,6 +804,10 @@ HostSecurity::RenewalResult HostSecurity::renew_ticket(
     if (ticket.policy_version != marker.policy_version) {
         return refuse("the access ticket does not match the current device policy version");
     }
+    uint32_t role_ceiling=0;
+    std::string role_error;
+    if (!refresh_control_policy_locked(marker.control_policy,&role_error) ||
+        !control_policies_.allows(ticket,&role_ceiling,&role_error)) return refuse(role_error);
     if (ticket.subject != session_subject) {
         return refuse("the access ticket names a different subject");
     }
@@ -817,13 +850,83 @@ HostSecurity::RenewalResult HostSecurity::renew_ticket(
     }
     result.accepted = true;
     result.permissions =
-        ticket.permissions & marker.permission_ceiling & config_.default_permissions;
+        ticket.permissions & marker.permission_ceiling & config_.default_permissions & role_ceiling;
     result.expires_at = ticket.expires_at;
     result.subject = ticket.subject;
     result.ticket_id = ticket.id;
     result.policy_version = ticket.policy_version;
+    result.control_role_revision=ticket.control_role_revision;
     result.key_id = ticket.key_id;
     return result;
+}
+
+bool HostSecurity::apply_control_policy_locked(const std::vector<uint8_t>& signed_policy, std::string* error) {
+    if (!tickets_) {if(error)*error="no trusted access-ticket key is configured for the control policy";return false;}
+    ControlPolicy policy;
+    const auto accepted=tickets_->inspect_control_policy(signed_policy,config_.device_id,&policy);
+    if (accepted!=TicketError::None) {if(error)*error=std::string("control policy refused: ")+ticket_error_text(accepted);return false;}
+    return control_policies_.apply(policy,error);
+}
+
+bool HostSecurity::refresh_control_journal_locked(bool required, std::string* error) {
+    const auto fail=[error](const char* reason){if(error)*error=reason;return false;};
+    if (config_.policy_state.empty()) return !required && !control_policies_.initialized();
+    const auto path=config_.policy_state+".control-policy";
+    std::error_code ec;
+    const bool exists=std::filesystem::exists(std::filesystem::path(std::u8string(path.begin(),path.end())),ec);
+    if(ec) return fail("the control policy journal cannot be read");
+    if(!exists) {
+        if(required || control_policies_.initialized()) return fail("the known control policy journal is missing");
+        return true;
+    }
+    const auto journal=read_managed_policy_state(path);
+    if(!journal.readable || !journal.managed || journal.control_policy.empty())
+        return fail("the control policy journal is incomplete or unreadable");
+    std::vector<uint8_t> signed_policy;
+    if(journal.control_policy.size()>(kControlPolicyMaxSigned*4/3+4) ||
+        !decode_ticket_base64url(journal.control_policy,&signed_policy))
+        return fail("the control policy journal cannot be decoded");
+    return apply_control_policy_locked(signed_policy,error);
+}
+
+bool HostSecurity::refresh_control_policy_locked(const std::string& encoded_policy, std::string* error) {
+    if(!refresh_control_journal_locked(!encoded_policy.empty(),error)) return false;
+    if (encoded_policy.empty()) {
+        if (!control_policies_.initialized()) return true;
+        if(error)*error="the known control role policy is missing";
+        return false;
+    }
+    std::vector<uint8_t> signed_policy;
+    if (encoded_policy.size()>(kControlPolicyMaxSigned*4/3+4) || !decode_ticket_base64url(encoded_policy,&signed_policy)) {
+        if(error)*error="the control role policy cannot be decoded";
+        return false;
+    }
+    return apply_control_policy_locked(signed_policy,error);
+}
+
+bool HostSecurity::apply_control_policy(const std::vector<uint8_t>& signed_policy, std::string* error) {
+    std::lock_guard lock(mutex_);
+    const auto marker=read_managed_policy_state(config_.policy_state);
+    std::vector<uint8_t> persisted;
+    if (!marker.readable || !marker.managed || marker.control_policy.empty() ||
+        !decode_ticket_base64url(marker.control_policy,&persisted) || persisted!=signed_policy) {
+        if(error)*error="control policy does not match the persisted managed state";
+        return false;
+    }
+    return refresh_control_policy_locked(marker.control_policy,error);
+}
+
+bool HostSecurity::control_role_allows(const std::string& subject,const std::array<uint8_t,32>& revision,
+                                      uint32_t* ceiling,std::string* error) {
+    std::lock_guard lock(mutex_);
+    const auto marker=read_managed_policy_state(config_.policy_state);
+    if (!marker.readable || !marker.managed || !refresh_control_policy_locked(marker.control_policy,error)) {
+        if(error && error->empty()) *error="the managed control role state is unavailable";
+        return false;
+    }
+    AccessTicket ticket;
+    ticket.host_id=config_.device_id;ticket.subject=subject;ticket.control_role_revision=revision;
+    return control_policies_.allows(ticket,ceiling,error);
 }
 
 void HostSecurity::note_connected(const Result& result, int64_t now_unix) {

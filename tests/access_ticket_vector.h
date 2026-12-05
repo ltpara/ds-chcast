@@ -86,6 +86,9 @@ inline void append_field(std::vector<uint8_t>* out, const std::string& value) {
 
 inline std::vector<uint8_t> encode(const chast::AccessTicket& ticket) {
     std::vector<uint8_t> out{1, 1, 0, 0};
+    bool role_bound = false;
+    for (uint8_t value:ticket.control_role_revision) role_bound=role_bound||value!=0;
+    if (role_bound) out[0]=2;
     append_field(&out, ticket.issuer);
     append_field(&out, ticket.audience);
     append_field(&out, ticket.key_id);
@@ -95,6 +98,7 @@ inline std::vector<uint8_t> encode(const chast::AccessTicket& ticket) {
     out.insert(out.end(), ticket.client_public_key.begin(), ticket.client_public_key.end());
     append_u32(&out, ticket.permissions);
     append_u32(&out, ticket.policy_version);
+    if (role_bound) out.insert(out.end(),ticket.control_role_revision.begin(),ticket.control_role_revision.end());
     append_u64(&out, static_cast<uint64_t>(ticket.issued_at));
     append_u64(&out, static_cast<uint64_t>(ticket.not_before));
     append_u64(&out, static_cast<uint64_t>(ticket.expires_at));
@@ -106,6 +110,7 @@ inline std::vector<uint8_t> sign_ticket(const Seed& issuer_seed,
                                         const std::vector<uint8_t>& envelope) {
     std::vector<uint8_t> message{'c', 'h', 'a', 's', 't', '-', 'a', 'c', 'c', 'e', 's',
                                  's', '-', 't', 'i', 'c', 'k', 'e', 't', '-', 'v', '1', 0};
+    if (!envelope.empty() && envelope[0]==2) message[message.size()-2]='2';
     message.insert(message.end(), envelope.begin(), envelope.end());
     std::vector<uint8_t> signature;
     if (!ed25519_sign(issuer_seed, message, &signature)) {
@@ -113,6 +118,30 @@ inline std::vector<uint8_t> sign_ticket(const Seed& issuer_seed,
     }
     std::vector<uint8_t> out = envelope;
     out.insert(out.end(), signature.begin(), signature.end());
+    return out;
+}
+
+inline std::vector<uint8_t> encode_control_policy(const chast::ControlPolicy& policy) {
+    std::vector<uint8_t> out{'C','R','P','1',1,0,0,0};
+    append_field(&out,policy.issuer);append_field(&out,policy.key_id);append_field(&out,policy.host_id);
+    append_u64(&out,policy.serial);append_u64(&out,static_cast<uint64_t>(policy.issued_at));
+    append_u16(&out,policy.scopes.size());
+    for (const auto& scope:policy.scopes) {
+        append_field(&out,scope.subject);
+        out.insert(out.end(),scope.revision.begin(),scope.revision.end());
+        append_u32(&out,scope.enabled);append_u32(&out,scope.disabled);append_u32(&out,scope.permission_ceiling);
+    }
+    return out;
+}
+
+inline std::vector<uint8_t> sign_control_policy(const Seed& seed,const chast::ControlPolicy& policy) {
+    const char domain[]="chast-control-policy-v1";
+    auto out=encode_control_policy(policy);
+    std::vector<uint8_t> message(domain,domain+sizeof(domain));
+    message.insert(message.end(),out.begin(),out.end());
+    std::vector<uint8_t> signature;
+    if (!ed25519_sign(seed,message,&signature)) return {};
+    out.insert(out.end(),signature.begin(),signature.end());
     return out;
 }
 

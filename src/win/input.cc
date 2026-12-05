@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cwchar>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -15,6 +17,33 @@
 namespace chast {
 
 namespace {
+
+// Name of the desktop the calling thread is attached to, or empty.
+std::string thread_desktop_name() {
+    HDESK desktop = GetThreadDesktop(GetCurrentThreadId());
+    if (desktop == nullptr) return {};
+    DWORD needed = 0;
+    GetUserObjectInformationW(desktop, UOI_NAME, nullptr, 0, &needed);
+    if (needed < sizeof(wchar_t)) return {};
+    std::wstring wide(needed / sizeof(wchar_t), L'\0');
+    if (!GetUserObjectInformationW(desktop, UOI_NAME, wide.data(), needed, &needed)) return {};
+    wide.resize(std::wcslen(wide.c_str()));
+    if (wide.empty()) return {};
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()),
+                                          nullptr, 0, nullptr, nullptr);
+    if (bytes <= 0) return {};
+    std::string name(static_cast<size_t>(bytes), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), name.data(),
+                        bytes, nullptr, nullptr);
+    return name;
+}
+
+// Desktop names compare like Win32 does (case-insensitively). Two unreadable
+// names are not a known change.
+bool same_desktop(const std::string& a, const std::string& b) {
+    if (a.empty() || b.empty()) return a.empty() && b.empty();
+    return _stricmp(a.c_str(), b.c_str()) == 0;
+}
 
 struct ScanMapping {
     uint16_t usage;
@@ -510,7 +539,8 @@ std::unique_ptr<InputInjector> InputInjector::create(bool dry_run, std::string* 
     std::function<bool()> ime_open_provider,
     std::function<void(const char*)> release_trace_observer,
     InputSideEffectObserver side_effect_observer,
-    DryRunInputApiResultProvider dry_run_api_result_provider) {
+    DryRunInputApiResultProvider dry_run_api_result_provider,
+    DryRunInputDesktopProvider dry_run_desktop_provider) {
     if (static_cast<bool>(side_effect_observer.prepare) !=
         static_cast<bool>(side_effect_observer.complete)) {
         if (error != nullptr) {
@@ -526,6 +556,7 @@ std::unique_ptr<InputInjector> InputInjector::create(bool dry_run, std::string* 
     injector->ime_open_provider_ = std::move(ime_open_provider);
     injector->side_effect_observer_ = std::move(side_effect_observer);
     injector->dry_run_api_result_provider_ = std::move(dry_run_api_result_provider);
+    if (dry_run) injector->dry_run_desktop_provider_ = std::move(dry_run_desktop_provider);
     try {
         injector->thread_ = std::thread(&InputInjector::run, injector.get());
     } catch (const std::exception& e) {
@@ -594,7 +625,8 @@ bool InputInjector::prepare_side_effect(InputSideEffectIntent& intent) {
         // The test boundary never reaches a desktop. Give journal tests a
         // deterministic synthetic desktop identity instead of depending on
         // the caller's Window Station or interactive desktop permissions.
-        intent.input_desktop_name = "Default";
+        intent.input_desktop_name = dry_run_desktop_provider_ && !attached_desktop_.empty()
+            ? attached_desktop_ : std::string("Default");
         try {
             if (side_effect_observer_.prepare(intent)) return true;
         } catch (...) {
@@ -660,28 +692,180 @@ void InputInjector::follow_input_desktop_if_due() {
     }
     desktop_check_due_ = false;
     last_desktop_follow_ = now;
-    std::string error;
+    std::string name;
     bool switched = false;
-    if (!follow_input_desktop(&error, &switched)) {
+    if (!attach_input_desktop(name, switched)) {
         // A tray host cannot open Winlogon; events keep going to the old
         // desktop (and are dropped there) until the user comes back.
         return;
     }
-    if (switched) {
-        // Keys and buttons belong to the desktop they were pressed on. The
-        // new one starts with everything up, so forget the old state and let
-        // the peer's next modifier bitmap press what is still held.
+    enter_desktop(name, switched);
+}
+
+bool InputInjector::attach_input_desktop(std::string& name, bool& switched) {
+    switched = false;
+    if (dry_run_ && dry_run_desktop_provider_) {
+        name = dry_run_desktop_provider_();
+        return true;
+    }
+    std::string error;
+    if (!follow_input_desktop(&error, &switched)) return false;
+    name = thread_desktop_name();
+    return true;
+}
+
+void InputInjector::enter_desktop(const std::string& name, bool switched, bool stopped_retry) {
+    if (!desktop_known_) {
+        // The first look happens before the first event: nothing is held.
+        desktop_known_ = true;
+        attached_desktop_ = name;
+        return;
+    }
+    // Two unreadable names only count as a change when the thread moved.
+    if (same_desktop(name, attached_desktop_) && !(switched && name.empty())) {
+        if (stopped_retry) recover_desktop_state(name, true);
+        return;
+    }
+    // Keys and buttons belong to the desktop they were pressed on and can
+    // only be lifted there. The new one starts with everything up, so set the
+    // old state aside for its desktop and let the peer's next modifier bitmap
+    // press what is still held. The OS may cancel injected contacts with the
+    // old desktop; lifting them on the new one would create phantom touches
+    // there, so they wait for their own desktop as well.
+    if (has_held_input()) abandon_current_desktop_state();
+    held_keys_.clear();
+    held_buttons_ = 0;
+    locks_seeded_ = false;
+    for (TouchSlot& slot : touch_slots_) {
+        slot = TouchSlot{};
+    }
+    pen_down_ = false;
+    fallback_pointer_ = FallbackPointer::None;
+    attached_desktop_ = name;
+    recover_desktop_state(name, stopped_retry);
+}
+
+void InputInjector::abandon_current_desktop_state() {
+    auto state = attached_desktop_.empty()
+        ? abandoned_.end()
+        : std::find_if(abandoned_.begin(), abandoned_.end(), [this](const DesktopState& entry) {
+              return same_desktop(entry.desktop, attached_desktop_);
+          });
+    if (state == abandoned_.end()) {
+        abandoned_.emplace_back();
+        state = std::prev(abandoned_.end());
+        state->desktop = attached_desktop_;
+    }
+    state->buttons |= held_buttons_;
+    for (const HeldKey& key : held_keys_) {
+        const bool present = std::any_of(state->keys.begin(), state->keys.end(),
+            [&key](const HeldKey& kept) { return kept.legacy == key.legacy && kept.usage == key.usage; });
+        if (!present) state->keys.push_back(key);
+    }
+    for (size_t i = 0; i < touch_slots_.size(); ++i) {
+        if (touch_slots_[i].used && !state->touch[i].used) state->touch[i] = touch_slots_[i];
+    }
+    if (pen_down_ && !state->pen_down) {
+        state->pen_down = true;
+        state->pen_x = pen_x_;
+        state->pen_y = pen_y_;
+        state->pen_pressure = pen_pressure_;
+        state->pen_flags = pen_flags_;
+        state->pen_tilt_x = pen_tilt_x_;
+        state->pen_tilt_y = pen_tilt_y_;
+    }
+    if (fallback_pointer_ != FallbackPointer::None && state->fallback == FallbackPointer::None) {
+        state->fallback = fallback_pointer_;
+        state->fallback_contact = fallback_contact_;
+    }
+}
+
+void InputInjector::recover_desktop_state(const std::string& name, bool stopped_retry) {
+    if (name.empty()) return;
+    const auto found = std::find_if(abandoned_.begin(), abandoned_.end(),
+        [&name](const DesktopState& entry) { return same_desktop(entry.desktop, name); });
+    if (found == abandoned_.end()) return;
+    DesktopState state = std::move(*found);
+    abandoned_.erase(found);
+    // The live state is empty here (the previous desktop's was just set
+    // aside), so the old state becomes this desktop's held state again.
+    held_buttons_ = state.buttons;
+    held_keys_ = std::move(state.keys);
+    touch_slots_ = state.touch;
+    pen_down_ = state.pen_down;
+    pen_x_ = state.pen_x;
+    pen_y_ = state.pen_y;
+    pen_pressure_ = state.pen_pressure;
+    pen_flags_ = state.pen_flags;
+    pen_tilt_x_ = state.pen_tilt_x;
+    pen_tilt_y_ = state.pen_tilt_y;
+    fallback_pointer_ = state.fallback;
+    fallback_contact_ = state.fallback_contact;
+    // A release of its own: the item that triggered this follow keeps its
+    // own side-effect accounting.
+    const uint32_t count = operation_side_effect_count_;
+    const bool succeeded = operation_side_effects_succeeded_;
+    operation_side_effect_count_ = 0;
+    operation_side_effects_succeeded_ = true;
+    release_for_cleanup();
+    const bool released = !has_held_input() && operation_side_effects_succeeded_ &&
+        !side_effect_observer_failed_;
+    operation_side_effect_count_ = count;
+    operation_side_effects_succeeded_ = succeeded;
+    // Whatever could not be lifted stays held on this desktop, where the
+    // ordinary release paths retry it and the cleanup status reports it.
+    if (released) {
+        ++recovered_desktop_states_;
+    } else if (stopped_retry && has_held_input()) {
+        // This release was attempted only after stop(), so it did not get
+        // stop's bounded retries. Keep its original desktop obligation for
+        // a later retry; ordinary current-desktop failures stay unchanged.
+        abandon_current_desktop_state();
         held_keys_.clear();
         held_buttons_ = 0;
-        locks_seeded_ = false;
-        // The OS cancels injected contacts with the old desktop; attempting
-        // to lift them on the new one would create phantom touches there.
-        for (TouchSlot& slot : touch_slots_) {
-            slot = TouchSlot{};
-        }
+        for (TouchSlot& slot : touch_slots_) slot = TouchSlot{};
         pen_down_ = false;
         fallback_pointer_ = FallbackPointer::None;
     }
+}
+
+InputCleanupStatus InputInjector::retry_abandoned_release() {
+    std::lock_guard stop_lock(stop_mutex_);
+    {
+        std::lock_guard lock(stats_mutex_);
+        // A running injector retries on its own thread when it gets back to
+        // the desktop; an unknown observer result forbids further effects.
+        if (!cleanup_status_.thread_joined || !cleanup_status_.effects_known ||
+            cleanup_status_.abandoned_desktop_states == 0) {
+            return cleanup_status_;
+        }
+    }
+    try {
+        // A fresh thread: the caller's own desktop must not change, and the
+        // joined injection thread is gone. join() hands the injector's
+        // thread-owned state over and back.
+        std::thread worker(&InputInjector::retry_on_input_desktop, this);
+        worker.join();
+    } catch (const std::exception&) {
+        // No thread, so nothing was attempted; the status is unchanged.
+    }
+    return cleanup_status();
+}
+
+void InputInjector::retry_on_input_desktop() {
+    operation_side_effect_count_ = 0;
+    operation_side_effects_succeeded_ = true;
+    try {
+        std::string name;
+        bool switched = false;
+        // Only the name decides: this thread starts on the process desktop,
+        // not on the one the injection thread last used.
+        if (attach_input_desktop(name, switched)) enter_desktop(name, false, true);
+    } catch (...) {
+        side_effect_observer_failed_ = true;
+        ++cleanup_failed_release_attempts_;
+    }
+    publish_cleanup();
 }
 
 InputInjector::~InputInjector() {
@@ -782,11 +966,9 @@ void InputInjector::release_held() {
 }
 
 void InputInjector::stop() {
+    std::lock_guard stop_lock(stop_mutex_);
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (stopping_) {
-            return;
-        }
         // Events already queued still get applied: an event that arrived just
         // before the disconnect is not stale, and dropping a ButtonUp here
         // would leave the click half-done.
@@ -796,6 +978,8 @@ void InputInjector::stop() {
     if (thread_.joinable()) {
         thread_.join();
     }
+    std::lock_guard stats_lock(stats_mutex_);
+    cleanup_status_.thread_joined = true;
 }
 
 InputStats InputInjector::stats() const {
@@ -803,10 +987,49 @@ InputStats InputInjector::stats() const {
     return stats_;
 }
 
+InputCleanupStatus InputInjector::cleanup_status() const {
+    std::lock_guard lock(stats_mutex_);
+    return cleanup_status_;
+}
+
+bool InputInjector::has_held_input() const {
+    return !held_keys_.empty() || held_buttons_ != 0 || pen_down_ ||
+        fallback_pointer_ != FallbackPointer::None ||
+        std::any_of(touch_slots_.begin(), touch_slots_.end(), [](const auto& slot) { return slot.used; });
+}
+
+void InputInjector::publish_cleanup() {
+    InputCleanupStatus snapshot;
+    snapshot.effects_known = !side_effect_observer_failed_;
+    snapshot.held_keys = held_keys_.size();
+    snapshot.held_buttons = held_buttons_;
+    snapshot.touch_contacts = std::count_if(touch_slots_.begin(), touch_slots_.end(),
+                                           [](const auto& slot) { return slot.used; });
+    snapshot.pen_down = pen_down_;
+    snapshot.fallback_pointer = fallback_pointer_ != FallbackPointer::None;
+    snapshot.abandoned_desktop_states = abandoned_.size();
+    snapshot.recovered_desktop_states = recovered_desktop_states_;
+    snapshot.release_attempts = cleanup_release_attempts_;
+    snapshot.failed_release_attempts = cleanup_failed_release_attempts_;
+    std::lock_guard lock(stats_mutex_);
+    // Only stop() publishes the join; a later retry must not hide it.
+    snapshot.thread_joined = cleanup_status_.thread_joined;
+    cleanup_status_ = snapshot;
+}
+
+void InputInjector::release_for_cleanup() {
+    ++cleanup_release_attempts_;
+    release_all();
+    if (has_held_input() || !operation_side_effects_succeeded_ || side_effect_observer_failed_)
+        ++cleanup_failed_release_attempts_;
+}
+
 void InputInjector::run() {
     std::unique_lock<std::mutex> lock(mutex_);
     for (;;) {
-        cv_.wait_for(lock, std::chrono::seconds(10),
+        // While input waits on another desktop, look for the switch back even
+        // when no event arrives, so it is released soon after the user returns.
+        cv_.wait_for(lock, abandoned_.empty() ? std::chrono::seconds(10) : std::chrono::seconds(1),
                      [this] { return stopping_ || !queue_.empty(); });
         std::deque<Pending> batch;
         batch.swap(queue_);
@@ -823,7 +1046,7 @@ void InputInjector::run() {
                         if (dry_run_ && release_trace_observer_) {
                             release_trace_observer_("release_all_begin");
                         }
-                        release_all();
+                        release_for_cleanup();
                         if (dry_run_ && release_trace_observer_) {
                             release_trace_observer_("release_all_end");
                         }
@@ -839,7 +1062,9 @@ void InputInjector::run() {
                     // and let the external recovery owner retain prior intents.
                     operation_side_effects_succeeded_ = false;
                     side_effect_observer_failed_ = true;
+                    if (pending.release) ++cleanup_failed_release_attempts_;
                 }
+                publish_cleanup();
                 if (pending.completion != nullptr)
                     pending.completion->set_value(
                         operation_side_effect_count_ != 0 &&
@@ -858,13 +1083,38 @@ void InputInjector::run() {
             if (held.legacy) apply_legacy_key({KeyAction::Up, held.usage});
             else apply_key({KeyAction::Up, held.usage});
         }
+        if (!abandoned_.empty()) {
+            operation_side_effect_count_ = 0;
+            operation_side_effects_succeeded_ = true;
+            try {
+                follow_input_desktop_if_due();
+            } catch (...) {
+                side_effect_observer_failed_ = true;
+                ++cleanup_failed_release_attempts_;
+            }
+        }
+        publish_cleanup();
         lock.lock();
         if (stopping_ && queue_.empty()) {
             break;
         }
     }
     lock.unlock();
-    release_all();
+    // Retry only on this injector's current desktop and owning thread. An
+    // unknown observer result permanently prohibits further side effects.
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        operation_side_effect_count_ = 0;
+        operation_side_effects_succeeded_ = true;
+        try {
+            release_for_cleanup();
+        } catch (...) {
+            side_effect_observer_failed_ = true;
+            ++cleanup_failed_release_attempts_;
+        }
+        publish_cleanup();
+        if (!has_held_input() || side_effect_observer_failed_) break;
+        if (attempt != 2) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
 }
 
 void InputInjector::apply(const InputEvent& event) {

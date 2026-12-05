@@ -19,9 +19,10 @@ const (
 	// revocation events are rare, so a reconnect that lands after a long
 	// outage still sees the recent ones; an overflowing agent falls back to
 	// the policy carried by its next registration.
-	hostEventHistory     = 64
-	hostEventDefaultWait = 25 * time.Second
-	hostEventMaxWait     = 55 * time.Second
+	hostEventHistory         = 64
+	hostEventDefaultWait     = 25 * time.Second
+	hostEventMaxWait         = 55 * time.Second
+	hostControlProbeInterval = 2 * time.Second
 )
 
 // hostEvent is one statement delivered to a host over the event stream.
@@ -46,31 +47,57 @@ type hostEvent struct {
 }
 
 type hostEventsResponse struct {
-	Events []hostEvent `json:"events"`
-	Cursor uint64      `json:"cursor"`
+	Events                   []hostEvent       `json:"events"`
+	Cursor                   uint64            `json:"cursor"`
+	DevicePolicy             *hostDevicePolicy `json:"device_policy,omitempty"`
+	ControlPolicy            string            `json:"control_policy,omitempty"`
+	ControlPolicyUnavailable bool              `json:"control_policy_unavailable,omitempty"`
 }
 
 // hostEventHub is the in-memory fan-out for hosts that keep a long poll open.
 // Events are not durable: the registration response carries the authoritative
 // policy, and the 65 s ticket lease (plus refused issuance) bounds the damage
 // of a missed key revocation. The hub only shortens that window.
+//
+// Wakeups are per host: a statement for one host, or a role-policy change on
+// it, wakes only that host's long polls. A global wakeup would make every v2
+// subscriber re-run its database probe on any host's event.
 type hostEventHub struct {
 	mu      sync.Mutex
 	seq     uint64
 	hosts   map[string][]hostEvent
-	changed chan struct{}
+	changed map[string]chan struct{}
 }
 
 func newHostEventHub() *hostEventHub {
 	return &hostEventHub{
 		hosts:   make(map[string][]hostEvent),
-		changed: make(chan struct{}),
+		changed: make(map[string]chan struct{}),
 	}
 }
 
-func (h *hostEventHub) notifyLocked() {
-	close(h.changed)
-	h.changed = make(chan struct{})
+// changedLocked returns the channel closed on the next wakeup for hostID.
+func (h *hostEventHub) changedLocked(hostID string) chan struct{} {
+	ch, ok := h.changed[hostID]
+	if !ok {
+		ch = make(chan struct{})
+		h.changed[hostID] = ch
+	}
+	return ch
+}
+
+func (h *hostEventHub) notifyLocked(hostID string) {
+	if ch, ok := h.changed[hostID]; ok {
+		close(ch)
+		delete(h.changed, hostID)
+	}
+}
+
+func (h *hostEventHub) notifyAllLocked() {
+	for hostID, ch := range h.changed {
+		close(ch)
+		delete(h.changed, hostID)
+	}
 }
 
 func (h *hostEventHub) publish(hostID string, event hostEvent) {
@@ -85,7 +112,7 @@ func (h *hostEventHub) publish(hostID string, event hostEvent) {
 		queue = queue[len(queue)-hostEventHistory:]
 	}
 	h.hosts[hostID] = queue
-	h.notifyLocked()
+	h.notifyLocked(hostID)
 	h.mu.Unlock()
 }
 
@@ -106,7 +133,7 @@ func (h *hostEventHub) publishAll(event hostEvent) {
 		}
 		h.hosts[hostID] = queue
 	}
-	h.notifyLocked()
+	h.notifyAllLocked()
 	h.mu.Unlock()
 }
 
@@ -122,6 +149,22 @@ func (h *hostEventHub) publishAll(event hostEvent) {
 // connection would still hold this handler (and an httptest server's Close)
 // until the full poll timeout.
 func (h *hostEventHub) wait(ctx context.Context, hostID string, after uint64, timeout time.Duration) ([]hostEvent, uint64) {
+	return h.waitControl(ctx, hostID, after, timeout, nil)
+}
+
+// wakeControl wakes only the long polls of hosts whose committed role-policy
+// serial changed. The account store calls it after each such commit.
+func (h *hostEventHub) wakeControl(changed map[string]uint64) {
+	h.mu.Lock()
+	for hostID := range changed {
+		h.notifyLocked(hostID)
+	}
+	h.mu.Unlock()
+}
+
+// A missed/local-only wakeup cannot hide a durable policy change. Only v2
+// subscribers use this bounded database probe; legacy polls keep their path.
+func (h *hostEventHub) waitControl(ctx context.Context, hostID string, after uint64, timeout time.Duration, probe func() bool) ([]hostEvent, uint64) {
 	h.mu.Lock()
 	_, subscribed := h.hosts[hostID]
 	if !subscribed || after > h.seq {
@@ -134,6 +177,12 @@ func (h *hostEventHub) wait(ctx context.Context, hostID string, after uint64, ti
 
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
+	var probeTicks <-chan time.Time
+	if probe != nil {
+		ticker := time.NewTicker(hostControlProbeInterval)
+		defer ticker.Stop()
+		probeTicks = ticker.C
+	}
 	for {
 		h.mu.Lock()
 		cursor := h.seq
@@ -143,14 +192,18 @@ func (h *hostEventHub) wait(ctx context.Context, hostID string, after uint64, ti
 				pending = append(pending, event)
 			}
 		}
-		changed := h.changed
+		changed := h.changedLocked(hostID)
 		h.mu.Unlock()
 
 		if len(pending) > 0 {
 			return pending, pending[len(pending)-1].Seq
 		}
+		if probe != nil && probe() {
+			return nil, cursor
+		}
 		select {
 		case <-changed:
+		case <-probeTicks:
 		case <-ctx.Done():
 			return nil, cursor
 		case <-deadline.C:
@@ -213,9 +266,32 @@ func (s *server) hostEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	msg := identity.HostEventsSubscribeMessage(hostID, after, timestamp)
+	controlQuery, controlProtocol := query["control_serial"]
+	var controlSerial uint64
+	if controlProtocol {
+		if len(controlQuery) != 1 {
+			writeError(w, http.StatusBadRequest, "control_serial must occur exactly once")
+			return
+		}
+		controlSerial, err = strconv.ParseUint(controlQuery[0], 10, 64)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "control_serial must be an unsigned integer")
+			return
+		}
+		msg = identity.HostEventsControlSubscribeMessage(hostID, after, controlSerial, timestamp)
+	}
 	if !identity.Verify(pub, msg, query.Get("signature")) {
 		writeError(w, http.StatusUnauthorized, "subscription signature was not accepted")
 		return
+	}
+	// Check before the event hub: pending key revocations can bypass its
+	// probe, but must never bypass rollback detection or authorize CRP1.
+	var controlCursorErr error
+	if controlProtocol && s.cfg.Accounts != nil {
+		controlCursorErr = s.cfg.Accounts.ObserveControlRoleHostPolicySerial(hostID, controlSerial)
+		if controlCursorErr != nil {
+			s.cfg.Logger.Warn("host control role cursor unavailable", "id", hostID, "error", controlCursorErr)
+		}
 	}
 
 	waitFor := hostEventDefaultWait
@@ -231,12 +307,58 @@ func (s *server) hostEvents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	events, cursor := s.eventHub.wait(r.Context(), hostID, after, waitFor)
+	var probe func() bool
+	if controlProtocol {
+		probe = func() bool { return s.controlPolicyDeliverable(hostID, controlSerial) }
+	}
+	events, cursor := s.eventHub.waitControl(r.Context(), hostID, after, waitFor, probe)
 	if events == nil {
 		events = []hostEvent{}
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, hostEventsResponse{Events: events, Cursor: cursor})
+	response := hostEventsResponse{Events: events, Cursor: cursor}
+	if controlProtocol {
+		state, err := s.hostPolicies(hostID)
+		if controlCursorErr != nil || err != nil || state.controlErr != nil || (state.control == "" && controlSerial != 0) {
+			// Key revocations must still be delivered when the role signer is
+			// retired/unavailable. This flag never authorizes policy removal.
+			response.ControlPolicyUnavailable = true
+		} else if state.control != "" {
+			response.DevicePolicy, response.ControlPolicy = state.device, state.control
+		}
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+// controlPolicyDeliverable is the v2 long-poll probe. It returns true only when
+// answering now would hand the host a snapshot it can apply. A serial the host
+// cannot receive (no usable signer, unreadable row) waits for the next tick or
+// the poll deadline instead of returning at once, which would make the agent
+// re-poll in a tight loop. A database serial behind the host's verified one
+// means the database was restored from a backup; isolate it rather than
+// promoting old authorization content above the host's high-water mark.
+func (s *server) controlPolicyDeliverable(hostID string, hostSerial uint64) bool {
+	if s.cfg.Accounts == nil {
+		return false
+	}
+	serial, err := s.cfg.Accounts.ControlRoleHostPolicySerial(hostID)
+	if err != nil {
+		s.cfg.Logger.Debug("control role serial probe", "id", hostID, "error", err)
+		return false
+	}
+	if serial == hostSerial {
+		return false
+	}
+	if serial < hostSerial {
+		err := s.cfg.Accounts.ObserveControlRoleHostPolicySerial(hostID, hostSerial)
+		s.cfg.Logger.Warn("host holds a newer control role serial than the database; recovery required",
+			"id", hostID, "host_serial", hostSerial, "database_serial", serial, "error", err)
+		return false
+	}
+	if serial == 0 {
+		return false
+	}
+	return s.accessIssuer != nil && !s.accessIssuerRevoked()
 }
 
 type revokedAccessKidView struct {
@@ -303,6 +425,8 @@ func (s *server) revokeAccessKid(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not revoke the access key")
 		return
 	}
+	// Never hand out a cached snapshot signed before this revocation.
+	s.controlPolicies.clear()
 	s.recordAudit(r, actor, account.AuditAccessKidRevoke,
 		"revoked access key "+record.Kid+": "+record.Reason, true)
 	if s.eventHub != nil {

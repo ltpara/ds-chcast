@@ -7,11 +7,13 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <string>
 #include <vector>
 
 #include "chast/file_transfer.h"
 #include "chast/security.h"
+#include "../src/host/file_send_cleanup.h"
 
 namespace {
 
@@ -49,6 +51,223 @@ size_t partial_count(const std::filesystem::path& root, const std::wstring& exte
         }
     }
     return count;
+}
+
+std::filesystem::path partial_path(const std::filesystem::path& root, const wchar_t* extension) {
+    for (const auto& entry : std::filesystem::directory_iterator(root / ".chast-partial"))
+        if (entry.path().extension() == extension) return entry.path();
+    return {};
+}
+
+bool physical_file_id(const std::filesystem::path& path, std::array<uint64_t, 2>& id) {
+    HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool known = GetFileInformationByHandle(file, &info) != FALSE;
+    CloseHandle(file);
+    if (known) id = {info.dwVolumeSerialNumber, (static_cast<uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow};
+    return known;
+}
+
+void test_cleanup_results(const std::filesystem::path& base, bool published) {
+    using namespace chast;
+    const auto directory = base / (published ? "cleanup-published" : "cleanup-abort");
+    FileReceiveOptions options;
+    options.directory = directory.string(); options.name = "result.bin";
+    options.size = 3; options.sha256 = digest_of("abc"); options.transfer_id = 5101;
+    uint64_t offset = 0; std::string error;
+    FileCleanupObservation result;
+    auto receiver = FileReceiver::create(options, &offset, &error, &result);
+    check(receiver && !result.complete() && !FileCleanupObservation{}.complete(),
+          "an active or unknown receiver cannot prove cleanup");
+    if (!receiver) return;
+    const auto part = partial_path(directory, L".part"), sidecar = partial_path(directory, L".chast");
+    HANDLE blocked = CreateFileW(sidecar.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    check(blocked != INVALID_HANDLE_VALUE, "cleanup test holds a real sidecar handle without delete sharing");
+    if (blocked == INVALID_HANDLE_VALUE) return;
+    check(receiver->write(reinterpret_cast<const uint8_t*>("abc"), published ? 3 : 2, &error),
+          "receiver writes actual isolated partial bytes");
+    std::string final;
+    if (published) check(receiver->finish(final, &error) && read_file(directory / "result.bin") == "abc",
+                         "publication succeeds even while independent sidecar cleanup remains pending");
+    else check(!receiver->abort(false, &error), "a real sharing failure prevents completed discard cleanup");
+    const auto pending = result.status();
+    check(pending.cleanup_requested && pending.calls_drained && pending.file_closed && pending.hash_closed &&
+              !pending.artifacts_resolved && !pending.complete() && !pending.error.empty(),
+          "failed cleanup reports actual closed resources and retains unresolved artifacts");
+    const auto attempts = pending.cleanup_attempts;
+    receiver.reset();
+    check(result.status().cleanup_attempts == attempts && !result.complete(),
+          "endpoint destruction preserves the failure without an unobserved retry");
+    CloseHandle(blocked);
+    check(result.retry() && result.complete() && !std::filesystem::exists(part) && !std::filesystem::exists(sidecar) &&
+              result.status().disposition == (published ? FileCleanupDisposition::Published : FileCleanupDisposition::Removed),
+          "a retained cleanup owner verifies deletion after the blocker is released");
+    if (published) check(read_file(directory / "result.bin") == "abc", "cleanup never removes the published final file");
+}
+
+void test_cleanup_replaced_identity(const std::filesystem::path& base) {
+    using namespace chast;
+    const auto directory = base / "cleanup-replaced-identity";
+    FileReceiveOptions options;
+    options.directory = directory.string(); options.name = "identity.bin";
+    options.size = 3; options.sha256 = digest_of("abc");
+    uint64_t offset = 0; std::string error;
+    FileCleanupObservation result;
+    auto receiver = FileReceiver::create(options, &offset, &error, &result);
+    check(receiver != nullptr, "replacement test creates its receiver");
+    if (!receiver) return;
+    const auto sidecar = partial_path(directory, L".chast"), part = partial_path(directory, L".part");
+    const auto original = read_file(sidecar);
+    HANDLE blocked = CreateFileW(sidecar.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    check(blocked != INVALID_HANDLE_VALUE, "replacement test blocks initial deletion");
+    if (blocked == INVALID_HANDLE_VALUE) return;
+    check(!receiver->abort(false, &error), "replacement test retains a pending original claim");
+    receiver.reset(); CloseHandle(blocked);
+    auto moved = sidecar; moved += L".original";
+    check(MoveFileExW(sidecar.c_str(), moved.c_str(), 0) != FALSE, "the isolated original claim moves out of its path");
+    { std::ofstream output(sidecar, std::ios::binary); output.write(original.data(), original.size()); }
+    std::array<uint64_t, 2> owned{}, replacement{};
+    check(physical_file_id(moved, owned) && physical_file_id(sidecar, replacement) && owned != replacement &&
+              !result.retry() && !result.status().retryable && !result.complete() && read_file(sidecar) == original &&
+              std::filesystem::exists(part) && std::filesystem::exists(moved),
+          "even an identical nonce cannot authorize deleting a replacement filesystem object");
+}
+
+void test_cleanup_new_generation(const std::filesystem::path& base) {
+    using namespace chast;
+    const auto directory = base / "cleanup-generation";
+    FileReceiveOptions options;
+    options.directory = directory.string(); options.name = "claim.bin";
+    options.size = 3; options.sha256 = digest_of("abc"); options.transfer_id = 5201;
+    uint64_t offset = 0; std::string error;
+    FileCleanupObservation old_result;
+    auto old = FileReceiver::create(options, &offset, &error, &old_result);
+    check(old != nullptr, "generation test creates its first receiver");
+    if (!old) return;
+    check(old->write(reinterpret_cast<const uint8_t*>("ab"), 2, &error), "first generation writes an incomplete prefix");
+    const auto sidecar = partial_path(directory, L".chast");
+    const auto old_claim = read_file(sidecar);
+    std::array<uint64_t, 2> old_identity{}, new_identity{};
+    check(physical_file_id(sidecar, old_identity), "generation test records the original filesystem identity");
+    HANDLE blocked = CreateFileW(sidecar.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    check(blocked != INVALID_HANDLE_VALUE, "generation test blocks old cleanup");
+    if (blocked == INVALID_HANDLE_VALUE) return;
+    check(!old->abort(false, &error), "old generation retains a failed discard obligation");
+    old.reset(); CloseHandle(blocked);
+    options.allow_resume = true; options.transfer_id = 5202;
+    FileCleanupObservation next_result;
+    auto next = FileReceiver::create(options, &offset, &error, &next_result);
+    check(next && offset == 2 && read_file(sidecar) != old_claim,
+          "resuming takes a fresh cleanup claim even when the files are reused");
+    if (!next) return;
+    check(physical_file_id(sidecar, new_identity) && old_identity == new_identity,
+          "the regression actually reuses the same filesystem file ID with a different generation");
+    check(!old_result.retry() && !old_result.status().retryable && !old_result.complete() &&
+              std::filesystem::exists(sidecar),
+          "a stale cleanup task cannot delete another transfer generation's metadata or bytes");
+    std::string final;
+    check(next->write(reinterpret_cast<const uint8_t*>("c"), 1, &error) && next->finish(final, &error) &&
+              read_file(directory / "claim.bin") == "abc" && next_result.complete() && old_result.status().transfer_id == 5201,
+          "the new receiver completes independently while old unresolved evidence retains its identity");
+    const auto attempts = next_result.status().cleanup_attempts;
+    check(!next->write(reinterpret_cast<const uint8_t*>("z"), 1, &error) && !next->finish(final, &error) &&
+              next_result.complete() && next_result.status().cleanup_attempts == attempts,
+          "rejected calls after retirement cannot reopen the completed receiver proof");
+}
+
+void test_late_discard(const std::filesystem::path& base) {
+    using namespace chast;
+    const auto directory = base / "cleanup-late-discard";
+    FileReceiveOptions options;
+    options.directory = directory.string(); options.name = "late.bin";
+    options.size = 3; options.sha256 = digest_of("abc"); options.transfer_id = 5301;
+    uint64_t offset = 0; std::string error;
+    auto receiver = FileReceiver::create(options, &offset, &error);
+    check(receiver != nullptr, "late discard creates a receiver");
+    if (!receiver) return;
+    auto original = receiver->observe_cleanup();
+    check(receiver->write(reinterpret_cast<const uint8_t*>("ab"), 2, &error) && receiver->abort(true, &error) && original.complete(),
+          "a stream failure can retire into a verified preserved partial");
+    const auto sidecar = partial_path(directory, L".chast"), part = partial_path(directory, L".part");
+    HANDLE blocked = CreateFileW(sidecar.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    check(blocked != INVALID_HANDLE_VALUE, "late-discard test blocks deletion after the original retirement");
+    if (blocked == INVALID_HANDLE_VALUE) return;
+    auto discard = receiver->discard_preserved();
+    check(original.complete() && original.status().disposition == FileCleanupDisposition::ResumePreserved &&
+              !discard.complete() && discard.status().resource == "file_receive_discard",
+          "late explicit discard owns new evidence without reopening the completed retirement proof");
+    receiver.reset(); CloseHandle(blocked);
+    check(discard.retry() && discard.complete() && original.complete() && !std::filesystem::exists(part) && !std::filesystem::exists(sidecar),
+          "late discard survives the receiver and completes only after its own verified deletion");
+}
+
+void test_filesystem_pending_delete(const std::filesystem::path& base) {
+    using namespace chast;
+    const auto directory = base / "cleanup-delete-pending";
+    FileReceiveOptions options;
+    options.directory = directory.string(); options.name = "pending.bin";
+    options.size = 3; options.sha256 = digest_of("abc");
+    uint64_t offset = 0; std::string error;
+    auto receiver = FileReceiver::create(options, &offset, &error);
+    check(receiver != nullptr, "pending-deletion test creates an isolated receiver");
+    if (!receiver) return;
+    auto result = receiver->observe_cleanup();
+    const auto sidecar = partial_path(directory, L".chast");
+    HANDLE reader = CreateFileW(sidecar.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, 0, nullptr);
+    check(reader != INVALID_HANDLE_VALUE, "an external reader permits delete sharing but keeps the file object open");
+    if (reader == INVALID_HANDLE_VALUE) return;
+    check(!receiver->abort(false, &error) && result.status().file_closed && !result.complete(),
+          "accepted delete disposition and closed own handles do not fabricate physical deletion completion");
+    receiver.reset();
+    check(!result.retry() && !result.complete(), "filesystem deletion remains pending while the external reader is alive");
+    CloseHandle(reader);
+    check(result.retry() && result.complete() && GetFileAttributesW(sidecar.c_str()) == INVALID_FILE_ATTRIBUTES &&
+              GetLastError() == ERROR_FILE_NOT_FOUND,
+          "only confirmed namespace removal completes the retained deletion obligation");
+}
+
+void test_legacy_and_cancelled_resume(const std::filesystem::path& base) {
+    using namespace chast;
+    const auto directory = base / "cleanup-resume";
+    const std::string prefix(2 * 1024 * 1024, 'x'), payload = prefix + "tail";
+    FileReceiveOptions options;
+    options.directory = directory.string(); options.name = "resume.bin";
+    options.size = payload.size(); options.sha256 = digest_of(payload);
+    uint64_t offset = 0; std::string error;
+    auto receiver = FileReceiver::create(options, &offset, &error);
+    check(receiver != nullptr, "cancelled-resume test creates a receiver");
+    if (!receiver) return;
+    check(receiver->write(reinterpret_cast<const uint8_t*>(prefix.data()), prefix.size(), &error) && receiver->abort(true, &error),
+          "a validated partial and sidecar are preserved with closed file and hash handles");
+    receiver.reset();
+    const auto sidecar = partial_path(directory, L".chast");
+    auto legacy = read_file(sidecar);
+    check(legacy.size() == 66, "the preserved sidecar has the current bounded encoding");
+    if (legacy.size() != 66) return;
+    legacy[9] = 1; legacy.resize(50);
+    { std::ofstream output(sidecar, std::ios::binary | std::ios::trunc); output.write(legacy.data(), legacy.size()); }
+    options.allow_resume = true;
+    unsigned checks = 0;
+    options.cancelled = [&] { return ++checks >= 3; };
+    FileCleanupObservation cancelled;
+    receiver = FileReceiver::create(options, &offset, &error, &cancelled);
+    check(!receiver && offset == 0 && checks >= 3 && cancelled.complete() &&
+              cancelled.status().disposition == FileCleanupDisposition::ResumePreserved &&
+              !std::filesystem::exists(directory / "resume.bin"),
+          "cancelled resume hashing closes all resources and publishes neither receiver nor partial digest");
+    options.cancelled = {};
+    FileCleanupObservation completed;
+    receiver = FileReceiver::create(options, &offset, &error, &completed);
+    check(receiver && offset == prefix.size() && read_file(sidecar)[9] == 2,
+          "legacy resume metadata upgrades and remains usable after cancellation");
+    if (!receiver) return;
+    std::string final;
+    check(receiver->write(reinterpret_cast<const uint8_t*>("tail"), 4, &error) && receiver->finish(final, &error) &&
+              completed.complete() && read_file(directory / "resume.bin") == payload,
+          "the resumed file is digest-verified and has completed publication cleanup");
 }
 
 void test_sanitize() {
@@ -91,6 +310,127 @@ void test_sha256_file(const std::filesystem::path& directory) {
     check(digest[0] == 0xba && digest[1] == 0x78 && digest[2] == 0x16 &&
               digest[3] == 0xbf,
           "sha256_file matches the published SHA-256 of abc");
+    check(!chast::sha256_file(path.string(), size, digest, &error, [] { return true; }) &&
+              size == 0 && digest == std::array<uint8_t, 32>{},
+          "a cancelled hash never opens or publishes an authorization-ready digest");
+    {
+        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        const std::string chunk(1024 * 1024, 'x');
+        output.write(chunk.data(), chunk.size());
+        output.write(chunk.data(), chunk.size());
+    }
+    unsigned boundaries = 0;
+    check(!chast::sha256_file(path.string(), size, digest, &error, [&] { return ++boundaries == 5; }) &&
+              size == 0 && digest == std::array<uint8_t, 32>{} && boundaries == 5,
+          "cancellation at a read boundary stops a partially consumed file without publishing its digest");
+    check(chast::sha256_file(path.string(), size, digest, &error) && size == 2 * 1024 * 1024,
+          "the cancelled file handle is released and a later independent hash still succeeds");
+}
+
+bool source_exclusively_available(const std::filesystem::path& path) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(file);
+    return true;
+}
+
+void test_source_reader(const std::filesystem::path& directory) {
+    using namespace chast;
+    const auto path = directory / "source-reader.bin";
+    { std::ofstream file(path, std::ios::binary); file << "abcdef"; }
+    std::string error;
+    FileCleanupObservation observation;
+    auto reader = FileReader::open(path.string(), &error, &observation, 7201);
+    check(reader && !observation.complete() && !source_exclusively_available(path),
+          "an actual source handle keeps cleanup pending and prevents exclusive reopening");
+    if (!reader) return;
+    std::array<uint8_t, 8> bytes{};
+    size_t got = 0;
+    check(reader->read(bytes.data(), 3, got, &error) && got == 3 && bytes[0] == 'a' &&
+              reader->seek(1, &error) && reader->read(bytes.data(), 2, got, &error) && got == 2 && bytes[0] == 'b',
+          "the source reader reads real bytes and seeks for retry or resume");
+    unsigned boundaries = 0;
+    check(!reader->read(bytes.data(), bytes.size(), got, &error, [&] { return ++boundaries == 2; }) && got == 0,
+          "a cancellation after ReadFile never returns authorized bytes");
+    uint64_t size = 0;
+    std::array<uint8_t, 32> digest{};
+    check(reader->hash(size, digest, &error) && size == 6 && digest == digest_of("abcdef") &&
+              reader->hash(size, digest, &error) && digest == digest_of("abcdef"),
+          "hashing rewinds the source and closes the previous provider before hashing again");
+    check(reader->close(&error) && observation.complete() && source_exclusively_available(path),
+          "source cleanup confirms both the actual file and hash provider have closed");
+    reader.reset();
+    check(observation.complete() && observation.retry() && read_file(path) == "abcdef",
+          "completed source evidence survives its endpoint and never deletes the original file");
+    FileCleanupObservation cancelled;
+    check(!sha256_file(path.string(), size, digest, &error, [] { return true; }, &cancelled, 7202) &&
+              size == 0 && digest == std::array<uint8_t, 32>{} && cancelled.complete(),
+          "cancelled source hashing publishes no digest and confirms cleanup even before open");
+}
+
+void test_source_worker_cleanup(const std::filesystem::path& directory) {
+    using namespace chast;
+    const auto path = directory / "source-worker.bin";
+    { std::ofstream file(path, std::ios::binary); file << std::string(1024 * 1024, 'w'); }
+    auto context = std::make_shared<FileSendCleanup>(7301, "source-worker.bin");
+    auto observation = context->observe();
+    std::atomic<unsigned> released{0};
+    auto token = std::shared_ptr<void>(new int(1), [&released](void* value) { delete static_cast<int*>(value); ++released; });
+    std::weak_ptr<void> token_lifetime = token;
+    auto lease = context->access(std::move(token));
+    auto retained_snapshot = lease;
+    std::promise<void> entered, release, finished;
+    auto entered_future = entered.get_future();
+    auto release_future = release.get_future().share();
+    auto finished_future = finished.get_future();
+    check(context->worker_started(), "a new source task records a real worker obligation");
+    std::atomic<bool> hash_cancelled{false};
+    std::thread worker([&, worker_access = lease] () mutable {
+        std::string error;
+        FileCleanupObservation file_cleanup;
+        auto reader = FileReader::open(path.string(), &error, &file_cleanup, 7301, true);
+        context->add(file_cleanup);
+        if (reader) {
+            unsigned boundaries = 0;
+            uint64_t size = 1;
+            std::array<uint8_t, 32> digest{};
+            const bool ok = reader->hash(size, digest, &error, [&] {
+                if (++boundaries == 3) { entered.set_value(); release_future.wait(); }
+                return context->cancelled();
+            });
+            hash_cancelled = !ok && size == 0 && digest == std::array<uint8_t, 32>{};
+            reader->close(&error);
+        } else entered.set_value();
+        worker_access.reset();
+        context->worker_finished();
+        finished.set_value();
+    });
+    check(entered_future.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+          "the controlled worker reaches an actual source hash read boundary");
+    context->retire(); lease.reset();
+    const auto pending = observation.status();
+    check(!pending.complete() && !pending.calls_drained && !pending.worker_joined && !pending.access_released &&
+              !source_exclusively_available(path) && !observation.retry(),
+          "a cancelled source remains pending while real IO, its worker and access snapshots are held");
+    release.set_value();
+    check(finished_future.wait_for(std::chrono::seconds(5)) == std::future_status::ready && hash_cancelled,
+          "cooperative cancellation closes the real hash without publishing its digest");
+    check(!observation.complete() && !observation.status().worker_joined,
+          "worker completion alone cannot claim the thread was actually joined");
+    worker.join(); context->worker_joined();
+    check(!observation.complete() && !observation.status().access_released && !token_lifetime.expired(),
+          "a joined worker cannot erase a still-held access snapshot");
+    retained_snapshot.reset();
+    check(observation.complete() && token_lifetime.expired() && released == 1 && source_exclusively_available(path),
+          "cleanup evidence retains no token and completes only after actual IO, join and final access release");
+    auto next = std::make_shared<FileSendCleanup>(7302, "source-worker.bin");
+    auto next_observation = next->observe();
+    { auto preflight = next->call(); next->retire();
+      check(!next_observation.complete(), "a preflight call remains pending after cancellation until it returns"); }
+    check(next_observation.complete() && observation.complete() && !next->worker_started(),
+          "a retired preflight cannot restart work or reopen a previous generation's completed evidence");
+    next->deadline(FileSendCleanup::deadline_value(std::chrono::steady_clock::now()));
+    check(next->cancelled(), "source cancellation observes a monotonic ticket deadline");
 }
 
 void test_receiver(const std::filesystem::path& directory) {
@@ -740,6 +1080,15 @@ int main() {
     test_sanitize_directory();
     if (!directory.empty()) {
         test_sha256_file(directory);
+        test_source_reader(directory);
+        test_source_worker_cleanup(directory);
+        test_cleanup_results(directory, false);
+        test_cleanup_results(directory, true);
+        test_cleanup_new_generation(directory);
+        test_late_discard(directory);
+        test_filesystem_pending_delete(directory);
+        test_cleanup_replaced_identity(directory);
+        test_legacy_and_cancelled_resume(directory);
         test_receiver(directory);
         test_nested_receiver(directory);
         test_receive_target(directory);

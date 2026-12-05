@@ -236,10 +236,18 @@ void main() {
     expect(tester.widget<InkWell>(recordButton).onTap, isNotNull);
     await tester.tap(find.byTooltip('录制到本地（保存为 MP4）').first);
     await tester.pump();
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 100)),
-    );
-    await tester.pump();
+    // Reserving the recording path performs real asynchronous filesystem IO.
+    // Wait for the command rather than assuming it finishes within 100 ms.
+    for (
+      int attempt = 0;
+      attempt < 60 && calls['setRecording'] == null;
+      attempt++
+    ) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump();
+    }
     await nextPoll();
     expect(calls['setRecording'], 1);
     expect(recordingPath, isNotEmpty);

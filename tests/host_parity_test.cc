@@ -23,6 +23,8 @@
 #include "chast/decoder.h"
 #include "clipboard_stub.h"
 #include "host_media_stub.h"
+#include "../src/host/display_mode_recovery.h"
+#include "../src/host/display_topology_recovery.h"
 #include "service_control.h"
 #include "elevation_handoff.h"
 #include "portable_helper_protocol.h"
@@ -257,6 +259,7 @@ public:
     ElevationState poll() override { return manager_->poll(); }
     void commit() override { manager_->commit(); }
     void cancel() override { manager_->cancel(); }
+    ElevationCleanupStatus cleanup_status() const override { return manager_->cleanup_status(); }
     bool capture_ready() const override { return manager_->ready(); }
 
     bool capture_frame(ElevationCaptureFrame* frame,
@@ -1540,7 +1543,7 @@ void portable_helper_input_journal_file_store() {
     scope.connection_id[0] = 0xA4;
     scope.windows_session_id = 9;
     scope.generation = 25;
-    auto store = detail::open_portable_helper_input_journal_file_store_for_test(
+    auto store = chast::host::detail::open_portable_helper_input_journal_file_store_for_test(
         scope, directory.wstring(), &error);
     require(store != nullptr, "open a scoped store in the protected test directory");
     if (!store) return;
@@ -1558,7 +1561,7 @@ void portable_helper_input_journal_file_store() {
     require(store->Load(&loaded, &found, &error) && found && !loaded.pending,
             "load validates and decodes the protected initial image");
 
-    auto competing_store = detail::open_portable_helper_input_journal_file_store_for_test(
+    auto competing_store = chast::host::detail::open_portable_helper_input_journal_file_store_for_test(
         scope, directory.wstring(), &error);
     PortableHelperInputJournalImage fresh;
     fresh.scope = scope;
@@ -1580,7 +1583,7 @@ void portable_helper_input_journal_file_store() {
     journal.reset();
     store.reset();
 
-    store = detail::open_portable_helper_input_journal_file_store_for_test(
+    store = chast::host::detail::open_portable_helper_input_journal_file_store_for_test(
         scope, directory.wstring(), &error);
     require(store != nullptr, "reopen the store after simulating a worker crash");
     if (!store) return;
@@ -1612,7 +1615,7 @@ void portable_helper_input_journal_file_store() {
             "recovered released file record cannot reactivate its generation");
     store.reset();
     auto released_replay_store =
-        detail::open_portable_helper_input_journal_file_store_for_test(
+        chast::host::detail::open_portable_helper_input_journal_file_store_for_test(
             scope, directory.wstring(), &error);
     fresh = {};
     fresh.scope = scope;
@@ -1622,7 +1625,7 @@ void portable_helper_input_journal_file_store() {
 
     PortableHelperInputJournalScope cleanup_scope = scope;
     cleanup_scope.generation += 10;
-    auto cleanup_store = detail::open_portable_helper_input_journal_file_store_for_test(
+    auto cleanup_store = chast::host::detail::open_portable_helper_input_journal_file_store_for_test(
         cleanup_scope, directory.wstring(), &error);
     require(cleanup_store != nullptr,
             "open a separate generation for cleanup transaction recovery");
@@ -1652,7 +1655,7 @@ void portable_helper_input_journal_file_store() {
     cleanup_journal.reset();
     cleanup_store.reset();
 
-    cleanup_store = detail::open_portable_helper_input_journal_file_store_for_test(
+    cleanup_store = chast::host::detail::open_portable_helper_input_journal_file_store_for_test(
         cleanup_scope, directory.wstring(), &error);
     require(cleanup_store != nullptr,
             "reopen the durable generation for independent cleanup");
@@ -1733,7 +1736,7 @@ void portable_helper_input_journal_file_store() {
 
     PortableHelperInputJournalScope live_scope = scope;
     live_scope.generation += 2;
-    auto live_store = detail::open_portable_helper_input_journal_file_store_for_test(
+    auto live_store = chast::host::detail::open_portable_helper_input_journal_file_store_for_test(
         live_scope, directory.wstring(), &error);
     require(live_store != nullptr, "open an isolated generation for observer integration");
     if (!live_store) return;
@@ -1777,7 +1780,7 @@ void portable_helper_input_journal_file_store() {
 
     PortableHelperInputJournalScope corrupt_scope = scope;
     ++corrupt_scope.generation;
-    auto corrupt_store = detail::open_portable_helper_input_journal_file_store_for_test(
+    auto corrupt_store = chast::host::detail::open_portable_helper_input_journal_file_store_for_test(
         corrupt_scope, directory.wstring(), &error);
     PortableHelperInputJournalImage corrupt_initial;
     corrupt_initial.scope = corrupt_scope;
@@ -1798,7 +1801,7 @@ void portable_helper_input_journal_file_store() {
         if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
         require(corrupted, "corrupt an isolated journal record for fail-closed coverage");
     }
-    corrupt_store = detail::open_portable_helper_input_journal_file_store_for_test(
+    corrupt_store = chast::host::detail::open_portable_helper_input_journal_file_store_for_test(
         corrupt_scope, directory.wstring(), &error);
     require(corrupt_store != nullptr &&
                 !corrupt_store->Load(&loaded, &found, &error),
@@ -1818,7 +1821,7 @@ void portable_helper_input_journal_file_store() {
     const auto create_generation = [&](
         const PortableHelperInputJournalScope& generation_scope,
         bool leave_possible_key) {
-      auto generation_store = detail::open_portable_helper_input_journal_file_store_for_test(
+      auto generation_store = chast::host::detail::open_portable_helper_input_journal_file_store_for_test(
           generation_scope, teardown_directory.wstring(), &error);
       if (!generation_store) return false;
       auto generation_journal = std::make_unique<PortableHelperInputJournal>(
@@ -1847,12 +1850,12 @@ void portable_helper_input_journal_file_store() {
     require(create_generation(teardown_held, true) &&
                 create_generation(teardown_idle, false),
             "create held and idle generations before instance teardown");
-    require(!detail::remove_released_portable_helper_input_journals_for_test(
+    require(!chast::host::detail::remove_released_portable_helper_input_journals_for_test(
                 scope.instance_id, teardown_directory.wstring(), &error),
             "instance teardown refuses to delete any journal while a generation is not released");
     const auto release_generation = [&] (
         const PortableHelperInputJournalScope& generation_scope) {
-      auto generation_store = detail::open_portable_helper_input_journal_file_store_for_test(
+      auto generation_store = chast::host::detail::open_portable_helper_input_journal_file_store_for_test(
           generation_scope, teardown_directory.wstring(), &error);
       if (!generation_store) return false;
       return recover_portable_helper_input_journal(
@@ -1864,14 +1867,14 @@ void portable_helper_input_journal_file_store() {
     };
     require(release_generation(teardown_held) && release_generation(teardown_idle),
             "both generations receive durable released tombstones before teardown");
-    auto teardown_lock_blocker = detail::open_portable_helper_input_journal_file_store_for_test(
+    auto teardown_lock_blocker = chast::host::detail::open_portable_helper_input_journal_file_store_for_test(
         teardown_held, teardown_directory.wstring(), &error);
     require(teardown_lock_blocker != nullptr &&
-                !detail::remove_released_portable_helper_input_journals_for_test(
+                !chast::host::detail::remove_released_portable_helper_input_journals_for_test(
                     scope.instance_id, teardown_directory.wstring(), &error),
             "instance teardown defers lock removal while a journal store handle remains open");
     teardown_lock_blocker.reset();
-    require(detail::remove_released_portable_helper_input_journals_for_test(
+    require(chast::host::detail::remove_released_portable_helper_input_journals_for_test(
                 scope.instance_id, teardown_directory.wstring(), &error),
             "instance teardown retries and removes only verified released journal artifacts");
     WIN32_FIND_DATAW remaining_artifact{};
@@ -1892,7 +1895,7 @@ void portable_helper_input_journal_file_store() {
     const bool invalid_created = invalid_file != INVALID_HANDLE_VALUE;
     if (invalid_created) CloseHandle(invalid_file);
     require(invalid_created &&
-                !detail::remove_released_portable_helper_input_journals_for_test(
+                !chast::host::detail::remove_released_portable_helper_input_journals_for_test(
                     scope.instance_id, teardown_directory.wstring(), &error),
             "instance teardown rejects unknown journal-shaped artifacts");
 }
@@ -1938,7 +1941,7 @@ int portable_helper_cleanup_journal_child(int argc, char** argv) {
     }
 
     std::string error;
-    auto store = detail::open_portable_helper_input_journal_file_store_for_test(
+    auto store = chast::host::detail::open_portable_helper_input_journal_file_store_for_test(
         scope, directory.wstring(), &error);
     if (!store) {
       CloseHandle(reached);
@@ -2061,7 +2064,7 @@ int portable_helper_cleanup_pipe_child(int argc, char** argv) {
     }
 
     const auto recover = [&](std::string* recovery_error) {
-      auto store = detail::open_portable_helper_input_journal_file_store_for_test(
+      auto store = chast::host::detail::open_portable_helper_input_journal_file_store_for_test(
           scope, directory.wstring(), recovery_error);
       if (!store) return false;
       const std::wstring marker_path =
@@ -2120,7 +2123,7 @@ int portable_helper_cleanup_pipe_child(int argc, char** argv) {
       return recovered;
     };
 
-    const bool completed = detail::run_portable_helper_input_cleanup_worker_transaction(
+    const bool completed = chast::host::detail::run_portable_helper_input_cleanup_worker_transaction(
         *channel, scope, recover, &error);
     channel.reset();
     CloseHandle(reached);
@@ -2157,7 +2160,7 @@ void portable_helper_cleanup_worker_crash_recovery() {
                 secure_random(scope.connection_id.data(), scope.connection_id.size()),
             "create an isolated journal scope for cleanup child crash recovery");
     std::string error;
-    auto store = detail::open_portable_helper_input_journal_file_store_for_test(
+    auto store = chast::host::detail::open_portable_helper_input_journal_file_store_for_test(
         scope, directory.wstring(), &error);
     require(store != nullptr, "open the isolated cleanup crash journal");
     if (!store) return;
@@ -2258,7 +2261,7 @@ void portable_helper_cleanup_worker_crash_recovery() {
 
     require(run_child("pause", true),
             "terminate the cleanup child after its simulated release but before tombstone commit");
-    store = detail::open_portable_helper_input_journal_file_store_for_test(
+    store = chast::host::detail::open_portable_helper_input_journal_file_store_for_test(
         scope, directory.wstring(), &error);
     PortableHelperInputJournalImage loaded;
     bool found = false;
@@ -2269,7 +2272,7 @@ void portable_helper_cleanup_worker_crash_recovery() {
 
     require(run_child("complete", false),
             "restart cleanup in a child process and durably commit the released tombstone");
-    store = detail::open_portable_helper_input_journal_file_store_for_test(
+    store = chast::host::detail::open_portable_helper_input_journal_file_store_for_test(
         scope, directory.wstring(), &error);
     require(store != nullptr && store->Load(&loaded, &found, &error) && found &&
                 loaded.released && loaded.possible.keys.empty(),
@@ -2319,7 +2322,7 @@ void portable_helper_cleanup_worker_pipe_ack_loss() {
                 secure_random(scope.connection_id.data(), scope.connection_id.size()),
             "create a unique instance and connection scope for cleanup pipe testing");
     const auto initialize_held_journal = [&] {
-      auto backing = detail::open_portable_helper_input_journal_file_store_for_test(
+      auto backing = chast::host::detail::open_portable_helper_input_journal_file_store_for_test(
           scope, directory.wstring(), &error);
       if (!backing) return false;
       auto journal = std::make_unique<PortableHelperInputJournal>(scope,
@@ -2447,7 +2450,7 @@ void portable_helper_cleanup_worker_pipe_ack_loss() {
             "forced cleanup-child exit is confirmed at the pre-tombstone boundary");
     child.reset();
 
-    auto store = detail::open_portable_helper_input_journal_file_store_for_test(
+    auto store = chast::host::detail::open_portable_helper_input_journal_file_store_for_test(
         scope, directory.wstring(), &error);
     PortableHelperInputJournalImage loaded;
     bool found = false;
@@ -2472,7 +2475,7 @@ void portable_helper_cleanup_worker_pipe_ack_loss() {
             "restarted cleanup child confirms durable recovery success");
     endpoint.reset();
     child.reset();
-    store = detail::open_portable_helper_input_journal_file_store_for_test(
+    store = chast::host::detail::open_portable_helper_input_journal_file_store_for_test(
         scope, directory.wstring(), &error);
     require(store != nullptr && store->Load(&loaded, &found, &error) && found &&
                 loaded.released && loaded.possible.keys.empty(),
@@ -2503,7 +2506,7 @@ void portable_helper_cleanup_worker_pipe_ack_loss() {
             "worker transaction reports failure when the post-commit ACK is lost");
     child.reset();
 
-    store = detail::open_portable_helper_input_journal_file_store_for_test(
+    store = chast::host::detail::open_portable_helper_input_journal_file_store_for_test(
         scope, directory.wstring(), &error);
     require(store != nullptr && store->Load(&loaded, &found, &error) && found &&
                 loaded.released && loaded.possible.keys.empty(),
@@ -4749,7 +4752,8 @@ void portable_helper_manager_process_exit_monitor() {
     std::string exit_notice;
     std::string diagnostic;
     std::string supervision_error;
-    const bool supervised = detail::supervise_aborted_portable_helper_manager(
+    auto lifecycle = std::make_shared<PortableHelperManagerLifecycle>();
+    const bool supervised = chast::host::detail::supervise_aborted_portable_helper_manager(
         &child.hProcess, true, 10,
         [&](const std::string& notice) {
           if (notice.find("manager process exit observed") != std::string::npos) {
@@ -4762,12 +4766,15 @@ void portable_helper_manager_process_exit_monitor() {
             SetEvent(pending_event);
           }
         },
-        &diagnostic, &supervision_error);
+        &diagnostic, &supervision_error, lifecycle);
     require(supervised && child.hProcess == nullptr,
             "aborted manager supervision transfers a live process handle to the exit monitor");
     require(WaitForSingleObject(pending_event, 0) == WAIT_OBJECT_0 &&
                 diagnostic.find("grant_sent=true") != std::string::npos,
             "aborted manager supervision reports that cleanup remains pending");
+    { std::lock_guard lock(lifecycle->mutex);
+      require(!lifecycle->process_exited && !lifecycle->stop_acknowledged,
+              "transferring process ownership does not fabricate exit or helper cleanup acknowledgement"); }
     if (!supervised && child.hProcess != nullptr) {
         TerminateProcess(child.hProcess, ERROR_CANCELLED);
         (void)WaitForSingleObject(child.hProcess, 5000);
@@ -4795,6 +4802,9 @@ void portable_helper_manager_process_exit_monitor() {
                     std::string::npos &&
                 notice.find("exit_code=23") != std::string::npos,
             "manager exit monitor reports the exact process after it exits");
+    { std::lock_guard lock(lifecycle->mutex);
+      require(lifecycle->process_exited && !lifecycle->stop_acknowledged,
+              "process exit evidence remains distinct from correlated helper cleanup acknowledgement"); }
 }
 
 void portable_helper_elevated_manager_parent_session() {
@@ -4996,6 +5006,8 @@ void portable_helper_elevated_manager_parent_session() {
     require(!manager_task->ready() && task_process != nullptr &&
                 WaitForSingleObject(task_process, 5000) == WAIT_OBJECT_0,
             "background task cancellation completes helper cleanup and manager exit");
+    require(until([&] { return manager_task->cleanup_status().complete(); }, 5s),
+            "manager cleanup result waits for startup completion, RPC exit, Stop ACK and process exit");
     CloseHandle(task_process);
 
     PortableHelperInstanceId slow_instance{};
@@ -5048,6 +5060,8 @@ void portable_helper_elevated_manager_parent_session() {
         WaitForSingleObject(slow_capture_started, 5000) == WAIT_OBJECT_0;
     const auto cancel_started = std::chrono::steady_clock::now();
     slow_task->cancel();
+    require(!slow_task->cleanup_status().complete() && !slow_task->cleanup_status().calls_drained,
+            "in-flight helper RPC keeps cancellation cleanup explicitly pending");
     const auto cancel_elapsed = std::chrono::steady_clock::now() - cancel_started;
     DWORD slow_child_wait = slow_process != nullptr
         ? WaitForSingleObject(slow_process, 5000) : WAIT_FAILED;
@@ -5063,6 +5077,8 @@ void portable_helper_elevated_manager_parent_session() {
     require(slow_child_wait == WAIT_OBJECT_0 && slow_capture_succeeded.load() &&
                 !slow_task->ready(),
             "background cancellation drains the capture RPC before Stop ACK and manager exit");
+    require(until([&] { return slow_task->cleanup_status().complete(); }, 5s),
+            "helper cleanup becomes complete only after the delayed RPC and process retire");
 
     PortableHelperInstanceId failed_cleanup_instance{};
     PortableHelperConnectionId failed_cleanup_connection{};
@@ -5103,6 +5119,8 @@ void portable_helper_elevated_manager_parent_session() {
         [failed_cleanup_lifetime](std::string*) { return true; }, &error,
         std::move(failed_cleanup_launcher),
         [cleanup_observation](const std::string& cleanup_error) {
+          if (cleanup_error.find("elevated manager could not confirm helper cleanup") ==
+              std::string::npos) return;
           std::lock_guard lock(cleanup_observation->mutex);
           ++cleanup_observation->calls;
           cleanup_observation->error = cleanup_error;
@@ -5146,6 +5164,18 @@ void portable_helper_elevated_manager_parent_session() {
                 failed_cleanup_state.reason.find("helper cleanup pending") !=
                     std::string::npos,
             "permanent cleanup failure stops after three attempts and remains observable");
+    require(until([&] {
+      return failed_cleanup_task->cleanup_status().process_exit_observed;
+    }, 5s), "a retained ready session observes child exit after a failed Stop ACK");
+    const auto failed_cleanup_result = failed_cleanup_task->cleanup_status();
+    require(!failed_cleanup_result.cleanup_acknowledged &&
+                !failed_cleanup_result.complete() && !failed_cleanup_result.error.empty(),
+            "child exit without its cleanup ACK retains the unresolved helper obligation");
+    const auto failure_reason = failed_cleanup_task->poll().reason;
+    failed_cleanup_task->cancel();
+    failed_cleanup_task->cancel();
+    require(failed_cleanup_task->poll().reason == failure_reason,
+            "repeated cancellation retains terminal cleanup evidence without growing diagnostics");
     failed_cleanup_task.reset();
     require(until([&] { return retained_cleanup_lifetime.expired(); }, 10s),
             "failed Stop releases the session and revalidator after the task is dropped");
@@ -5328,6 +5358,8 @@ void portable_helper_elevated_manager_parent_session() {
     const bool cancellation_visible_before_launcher_return =
         launch_window_observed &&
         cancelled_task->poll().code == ElevationCode::Cancelled;
+    require(!cancelled_task->cleanup_status().complete() && !cancelled_task->cleanup_status().startup_finished,
+            "a cancelled UAC launch that has not returned cannot be reported cleaned up");
     {
       std::lock_guard lock(cancelled_launch_mutex);
       allow_cancelled_launcher_return = true;
@@ -8033,6 +8065,12 @@ struct TopologyResultState {
     std::atomic<bool> reject{false}, skipped{false}, armed{false}, changed{false}, confirmed{false};
     std::atomic<unsigned> arms{0}, attempts{0}, destroyed{0};
 };
+DisplayCleanupStatus pending_display_result(HostServer& host, uint64_t connection, const char* resource) {
+    for (const auto& entry : host.resource_cleanup()) if (entry.connection_id == connection) {
+        for (const auto& result : entry.displays) if (result.resource == resource) return result;
+    }
+    return {};
+}
 class HostTopologyBackend final : public DisplayPrivacyBackend {
 public:
     explicit HostTopologyBackend(std::shared_ptr<TopologyResultState> state) : state_(std::move(state)) {}
@@ -8080,6 +8118,7 @@ void host_topology_results(bool privacy, bool skipped, bool depart, bool stop_li
     f.start();
     auto owner = f.connect();
     require(picture(*owner, 640), "topology owner has a working memory-backed picture");
+    const auto owner_id = f.host->status().connection_id;
     if (privacy) {
         require(owner->set_privacy_mode(true).ok(), "request memory virtual-display privacy over production QUIC");
         bool enabled = false; PrivacyModeCode code; std::string reason;
@@ -8101,6 +8140,10 @@ void host_topology_results(bool privacy, bool skipped, bool depart, bool stop_li
         require(until([&] { return f.host->viewers().empty() && f.host->status().display_recovery.topology_pending == 1; }, 5s),
                 "listener retains failed topology after the owner exits");
         require(state->destroyed == 0, "pending topology backend survives its connection");
+        const auto cleanup = pending_display_result(*f.host, owner_id, "display_topology");
+        require(cleanup.observed && cleanup.owner_released && cleanup.restoration_required &&
+                !cleanup.complete() && !cleanup.error.empty(),
+                "the departed connection retains its independent topology cleanup obligation");
         if (stop_listener) {
             require(stopped.wait_for(4s) == std::future_status::ready, "shutdown has a bounded topology retry scheduling budget");
             stopped.get();
@@ -8116,6 +8159,8 @@ void host_topology_results(bool privacy, bool skipped, bool depart, bool stop_li
                     "stopped listener collects only the confirmed guardian outcome");
             require(state->attempts == attempts && state->destroyed == 1,
                     "status collection releases the departed backend without invoking a display write");
+            require(!pending_display_result(*f.host, owner_id, "display_topology").observed,
+                    "confirmed guardian completion clears the stopped connection's topology obligation");
         } else {
             auto observer = f.connect(SessionMode::Desktop, kPermissionAll & ~kPermissionInput & ~kPermissionPrivacyMode);
             require(picture(*observer, 640), "view-only observer streams while topology recovery is pending");
@@ -8129,6 +8174,8 @@ void host_topology_results(bool privacy, bool skipped, bool depart, bool stop_li
                     observed.topology_reason.empty() && observed.restored == 0 && observed.skipped == 0,
                     "another connection observes exactly one topology outcome without changing mode counters");
             require(until([&] { return state->destroyed == 1; }), "completed departed topology releases its backend");
+            require(!pending_display_result(*f.host, owner_id, "display_topology").observed,
+                    "another viewer's successful cleanup does not stand in for the old topology result");
             finish(observer);
         }
     } else {
@@ -8152,6 +8199,12 @@ void host_topology_results(bool privacy, bool skipped, bool depart, bool stop_li
     const auto final = f.host->status().display_recovery;
     require(final.topology_restored == (skipped ? 0u : 1u) && final.topology_skipped == (skipped ? 1u : 0u) && final.topology_pending == 0,
             "teardown and repeated status polling never double-count topology completion");
+    if (!depart) require(until([&] {
+        const auto stats = f.host->status().stats;
+        return stats.display_cleanup_observed && std::any_of(stats.display_cleanup.begin(), stats.display_cleanup.end(),
+            [&](const auto& result) { return result.resource == "display_topology" && result.complete() &&
+                result.outcome == (skipped ? DisplayCleanupOutcome::PreservedExternal : DisplayCleanupOutcome::Restored); });
+    }), "ended session statistics distinguish restored topology from preserved external layout");
 }
 void host_topology_suite() {
     for (bool privacy : {false, true}) for (bool skipped : {false, true}) {
@@ -8168,6 +8221,7 @@ struct HostModeBackend final : IDisplayModeBackend {
     std::atomic<unsigned> writes{0}, restore_attempts{0};
     std::atomic<bool> reject_apply{false}, reject_restore{false}, fail_readback{false};
     std::atomic<bool> fail_capture_in_new_mode{false}, replace_right_on_restore{false};
+    std::function<void()> restore_hook;
     bool fail_query_once = false;
     explicit HostModeBackend(std::shared_ptr<host_test::MediaState> left,
                              std::shared_ptr<host_test::MediaState> right) : media{left, right} {
@@ -8209,6 +8263,7 @@ struct HostModeBackend final : IDisplayModeBackend {
         const auto i = static_cast<size_t>(found - outputs.begin());
         const bool restore = mode.dmPelsWidth == (i ? 800u : 640u);
         if (restore) ++restore_attempts;
+        if (restore && restore_hook) restore_hook();
         if ((restore && reject_restore) || (!restore && reject_apply)) {
             if (error) *error = restore ? "simulated mode restore refusal" : "simulated mode apply refusal";
             return false;
@@ -8385,6 +8440,7 @@ void host_mode_departed_recovery() {
     HostModeFixture f;
     auto viewer = f.fixture.connect(SessionMode::Desktop, kPermissionAll, {}, 0);
     require(picture(*viewer, 640), "departing mode owner starts at original size");
+    const auto owner_id = f.fixture.host->status().connection_id;
     set_test_mode(*viewer, 1101, DisplayModeCode::Ok);
     require(picture(*viewer, 1024), "departing owner applies temporary mode");
     f.backend->reject_restore = true;
@@ -8394,6 +8450,10 @@ void host_mode_departed_recovery() {
     const auto pending = f.fixture.host->status();
     require(pending.display_mode_recoveries_pending == 1 && !pending.display_mode_recovery_error.empty(),
             "listener status retains the departed viewer's unresolved mode");
+    const auto cleanup = pending_display_result(*f.fixture.host, owner_id, "display_mode");
+    require(cleanup.observed && cleanup.owner_released && cleanup.restoration_required &&
+            cleanup.outcome == DisplayCleanupOutcome::Failed && !cleanup.complete() && !cleanup.error.empty(),
+            "input and media completion cannot erase the departed connection's failed mode result");
     require(until([&] { return f.fixture.media->capture_created == f.fixture.media->capture_destroyed &&
             f.fixture.media->encoder_created == f.fixture.media->encoder_destroyed; }),
             "pending restore retains no viewer media resources");
@@ -8411,6 +8471,8 @@ void host_mode_departed_recovery() {
             "successful retry clears pending recovery status");
     require(f.fixture.host->status().display_recovery.restored == 1,
             "departed restoration contributes one completed result");
+    require(!pending_display_result(*f.fixture.host, owner_id, "display_mode").observed,
+            "only the confirmed mode retry clears the departed connection's cleanup record");
     require(until([&] { return observer->take_display_recovery_state(observed) && observed.pending == 0; }) &&
             observed.restored == 1 && observed.reason.empty(), "host retry publishes completion to another connection");
     finish(observer);
@@ -8560,6 +8622,91 @@ void host_mode_no_write_ownership(bool current) {
     require(f.backend->writes == 1, "old no-write session does not restore the new owner's mode");
     finish(next);
     require(until([&] { return f.backend->displays()[0].width == 640; }), "new writer restores original baseline");
+}
+
+void display_mode_cleanup_observations() {
+    DisplayCleanupObservation result;
+    std::weak_ptr<HostModeBackend> backend_lifetime;
+    {
+        auto backend = std::make_shared<HostModeBackend>(
+            std::make_shared<host_test::MediaState>(), std::make_shared<host_test::MediaState>());
+        backend_lifetime = backend;
+        DisplayModeRecovery recovery(backend);
+        auto session = recovery.open();
+        result = session->observe();
+        std::string error;
+        bool busy = false, changed = false;
+        require(!DisplayCleanupObservation{}.complete() && !result.complete(),
+                "unknown and still-owned display mode results cannot prove cleanup");
+        require(session->save(backend->displays()[0], &error, &busy) && !busy &&
+                    session->apply({1024, 768, 60, false}, &error, &changed) && changed,
+                "mode cleanup observation uses the real mode owner with a synthetic platform");
+        backend->reject_restore = true;
+        require(session->release(&error) == ModeRestore::Failed,
+                "failed mode release retains its restoration obligation");
+        session.reset();
+        auto failed = result.status();
+        require(failed.owner_released && failed.restoration_required && !failed.complete() &&
+                    failed.outcome == DisplayCleanupOutcome::Failed && !failed.error.empty(),
+                "mode result survives endpoint destruction with its real failure");
+        backend->reject_restore = false;
+        std::promise<void> entered, release;
+        auto released = release.get_future().share();
+        backend->restore_hook = [&] { entered.set_value(); (void)released.wait_for(5s); };
+        auto worker = std::async(std::launch::async, [&] { recovery.retry([](const std::string&) {}, true); });
+        const bool entered_restore = entered.get_future().wait_for(2s) == std::future_status::ready;
+        auto read = std::async(std::launch::async, [&] { return result.status(); });
+        const bool read_ready = read.wait_for(200ms) == std::future_status::ready;
+        release.set_value();
+        worker.get();
+        const auto during = read.get();
+        require(entered_restore && read_ready && during.in_progress && !during.complete(),
+                "result queries remain responsive while the mode restoration API is in flight");
+        backend->restore_hook = {};
+        require(result.complete() && result.status().outcome == DisplayCleanupOutcome::Restored &&
+                    backend->displays()[0].width == 640,
+                "verified mode retry publishes completion to the old result token");
+        const auto first_id = result.status().recovery_id;
+        auto next = recovery.open();
+        auto next_result = next->observe();
+        require(next_result.status().recovery_id != first_id && !next_result.complete() && result.complete(),
+                "new mode owners cannot reopen a completed previous connection's proof");
+        next.reset();
+        require(next_result.complete() && !next_result.status().restoration_required,
+                "a never-applied mode releases without claiming an OS restoration");
+    }
+    require(backend_lifetime.expired() && result.complete(),
+            "retaining completed mode evidence does not retain its backend");
+}
+
+void display_topology_cleanup_observations() {
+    DisplayTopologyRecovery recovery;
+    auto state = std::make_shared<TopologyResultState>();
+    auto backend = recovery.track(std::make_unique<HostTopologyBackend>(state));
+    auto result = DisplayTopologyRecovery::observe_cleanup(*backend);
+    std::string error;
+    require(!result.complete() && backend->arm(&error) && backend->isolate(&error),
+            "topology observation starts with a real owned synthetic change");
+    state->reject = true;
+    require(!backend->restore(&error), "unconfirmed topology restoration remains pending");
+    backend.reset();
+    require(result.status().owner_released && !result.complete() && state->destroyed == 0,
+            "departed topology evidence retains the obligation without owning the backend");
+    state->confirmed = state->skipped = true;
+    require(recovery.status().pending == 0 && result.complete() && state->destroyed == 1 &&
+                result.status().outcome == DisplayCleanupOutcome::PreservedExternal,
+            "confirmed external-layout preservation releases the backend before completing evidence");
+    auto next_state = std::make_shared<TopologyResultState>();
+    auto next = recovery.track(std::make_unique<HostTopologyBackend>(next_state));
+    auto next_result = DisplayTopologyRecovery::observe_cleanup(*next);
+    require(next->arm(&error) && !next_result.complete() && result.complete(),
+            "another topology owner cannot inherit or invalidate a completed old result");
+    require(next->restore(&error) && !next_result.complete(),
+            "restoration while the topology owner is still alive is not final retirement");
+    next.reset();
+    require(next_result.complete() && next_state->destroyed == 1 &&
+                next_result.status().outcome == DisplayCleanupOutcome::Unchanged,
+            "an armed but unchanged topology has explicit unchanged retirement evidence");
 }
 
 void display_control_topology() {
@@ -10072,10 +10219,12 @@ int main(int argc, char** argv) {
         WSACleanup(); return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--topology-recovery") {
+        run("topology cleanup result ownership", display_topology_cleanup_observations);
         run("host topology outcomes across connections", host_topology_suite);
         WSACleanup(); return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--display-modes") {
+        run("mode cleanup result ownership and in-flight observation", display_mode_cleanup_observations);
         for (const auto* kind : {"normal", "apply", "readback", "capture", "encoder"})
             run(kind, [&] { host_mode_failure(kind); });
         run("restore before switch", [] { host_mode_restore_before_selection(false); });
@@ -10198,6 +10347,7 @@ int main(int argc, char** argv) {
     run("multiple display backpressure and fair recovery", multiple_displays_backpressure);
     run("multiple display independent cursors", multiple_display_cursors);
     run("multiple display topology changes", multiple_display_topology);
+    run("mode cleanup result ownership and in-flight observation", display_mode_cleanup_observations);
     for (const auto* kind : {"normal", "apply", "readback", "capture", "encoder"})
         run(kind, [&] { host_mode_failure(kind); });
     run("restore before switch", [] { host_mode_restore_before_selection(false); });
@@ -10217,6 +10367,7 @@ int main(int argc, char** argv) {
     run("unchanged mode releases reservation", [] { host_mode_no_write_ownership(true); });
     run("refused mode releases reservation", [] { host_mode_no_write_ownership(false); });
     run("display controls reject stale topology", display_control_topology);
+    run("topology cleanup result ownership", display_topology_cleanup_observations);
     run("host topology outcomes across connections", host_topology_suite);
     run("display topology changes during capture initialization", display_topology_during_open);
     run("multiple display isolated recovery", multiple_display_recovery_isolation);

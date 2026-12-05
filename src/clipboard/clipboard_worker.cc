@@ -26,6 +26,7 @@ struct ClipboardWorker::State {
     std::condition_variable cv;
     bool stopped = false;
     bool active = false;
+    uint64_t active_generation = 0;
     uint64_t generation = 0;
     std::optional<Job> job;
     std::optional<Result> result;
@@ -50,6 +51,7 @@ ClipboardWorker::ClipboardWorker(ClipboardBackend backend) : state_(std::make_sh
             auto job = std::move(*state->job);
             state->job.reset();
             state->active = true;
+            state->active_generation = job.generation;
             const auto backend = state->backend;
             lock.unlock();
             Result result;
@@ -141,12 +143,27 @@ ClipboardWorker::~ClipboardWorker() {
 }
 
 void ClipboardWorker::Cancel() {
+    CancelAndObserve();
+}
+
+ClipboardWorker::Cancellation ClipboardWorker::CancelAndObserve() {
     std::lock_guard lock(state_->mutex);
     if (state_->published) state_->published->Cancel();
     state_->published.reset();
     ++state_->generation;
     state_->job.reset();
     state_->result.reset();
+    Cancellation cancellation;
+    cancellation.state_ = state_;
+    cancellation.generation_ = state_->generation;
+    return cancellation;
+}
+
+bool ClipboardWorker::Cancellation::complete() const {
+    const auto state = state_.lock();
+    if (!state) return true; // the executor's state only dies after its call returned
+    std::lock_guard lock(state->mutex);
+    return !state->active || state->active_generation >= generation_;
 }
 
 void ClipboardWorker::SetBackend(ClipboardBackend backend) {

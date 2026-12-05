@@ -94,6 +94,14 @@ func alarmClassification(event AuditEvent) (category, severity, code, summary st
 		if event.Success {
 			return "access", "warning", "admin_access_changed", "管理员角色或权限绑定已变更", true
 		}
+	case AuditControlRoleCreate, AuditControlRoleUpdate, AuditControlRoleDelete:
+		if event.Success {
+			return "access", "warning", "control_role_definition_changed", "远控能力角色定义已变更", true
+		}
+	case AuditControlRoleBind, AuditControlRoleUnbind:
+		if event.Success {
+			return "access", "warning", "control_role_binding_changed", "远控能力角色绑定已变更", true
+		}
 	case AuditDevicePolicyUpdate, AuditDevicePolicyDelete, AuditDeviceDisable, AuditDeviceEnable:
 		if event.Success {
 			return "access", "warning", "host_access_changed", "主机准入策略或设备状态已变更", true
@@ -205,7 +213,10 @@ func (s *Store) AlarmEventsForFilterBefore(groupID string, filter AlarmFilter, b
 		}
 	}
 	if hostID := strings.TrimSpace(filter.HostID); hostID != "" {
-		clauses = append(clauses, "host_id = ? COLLATE NOCASE")
+		// Host IDs are ASCII. alarm_events has ordinary TEXT columns on
+		// PostgreSQL, so stripping SQLite's COLLATE NOCASE would lose the
+		// comparison contract. Use an explicit portable case fold instead.
+		clauses = append(clauses, "LOWER(host_id) = LOWER(?)")
 		args = append(args, hostID)
 	}
 	clauses, args = addTimeBounds(clauses, args, "created_at", filter.Bounds)

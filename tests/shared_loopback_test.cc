@@ -332,7 +332,33 @@ void test_bounded_obsolete_drain() {
 }
 } // namespace
 
+void test_audio_cleanup_observation() {
+    chast::SharedLoopback pool;
+    std::string error;
+    auto subscribe = [&] {
+        return pool.subscribe([](std::string*) {
+            return std::make_unique<SyntheticCapture>(std::vector<uint64_t>{now_ms()});
+        }, &error);
+    };
+    auto first = subscribe(), second = subscribe();
+    first->start(); second->start();
+    const auto first_cleanup = chast::SharedLoopback::observe_cleanup(*first);
+    const auto second_cleanup = chast::SharedLoopback::observe_cleanup(*second);
+    check(!first_cleanup.complete(), "active audio cannot be reported released");
+    first.reset();
+    check(first_cleanup.complete() && !first_cleanup.status().source_stop_required,
+          "one audio subscriber retires without stopping another viewer's sound");
+    chast::EncodedAudio packet;
+    check(second->take_packet(packet), "the surviving audio subscriber keeps receiving packets");
+    second.reset();
+    check(second_cleanup.complete() && second_cleanup.status().source_thread_joined,
+          "the last audio subscriber observes capture stop and destruction");
+    check(first_cleanup.complete() && !first_cleanup.status().source_stop_required,
+          "completed audio retirement stays completed after the shared source stops");
+}
+
 int main() {
+    test_audio_cleanup_observation();
     test_fanout_and_short_stall();
     test_overflow();
     test_stale_age();

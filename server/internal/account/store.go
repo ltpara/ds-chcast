@@ -368,6 +368,10 @@ type Store struct {
 	// in-memory generation exact.
 	policyGen   uint64
 	policyClean map[string]uint64
+
+	// controlPolicy tracks whether this process has a current host role-policy
+	// materialization and which listeners hear about changed host serials.
+	controlPolicy controlPolicyState
 }
 
 type dialect int
@@ -887,11 +891,21 @@ func (s *Store) DeleteUser(username string) error {
 	username = strings.TrimSpace(username)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tx, err := s.db.Begin()
+	tx, err := s.beginControlRoleMutation()
 	if err != nil {
 		return fmt.Errorf("account store %s: begin delete user: %w", s.path, err)
 	}
 	defer tx.Rollback()
+	var userID string
+	if err := tx.QueryRow(`SELECT id FROM users WHERE username=?`, username).Scan(&userID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrUnknownUser
+		}
+		return err
+	}
+	if err := renewControlRoleSubjectEpochsTx(tx, userID); err != nil {
+		return err
+	}
 	res, err := tx.Exec(`DELETE FROM users WHERE username = ?`, username)
 	if err != nil {
 		return fmt.Errorf("account store %s: delete user: %w", s.path, err)
@@ -906,7 +920,7 @@ func (s *Store) DeleteUser(username string) error {
 	if err := ensureLastManagementAdmin(tx); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitNarrowingControlRoleMutation(tx, "deletion of "+username); err != nil {
 		return fmt.Errorf("account store %s: commit delete user: %w", s.path, err)
 	}
 	return nil
@@ -1129,7 +1143,7 @@ func (s *Store) SetBanned(username string, banned bool) (User, error) {
 	username = strings.TrimSpace(username)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tx, err := s.db.Begin()
+	tx, err := s.beginControlRoleMutation()
 	if err != nil {
 		return User{}, fmt.Errorf("account store %s: begin ban: %w", s.path, err)
 	}
@@ -1148,6 +1162,11 @@ func (s *Store) SetBanned(username string, banned bool) (User, error) {
 	}
 	if err != nil {
 		return User{}, fmt.Errorf("account store %s: find user: %w", s.path, err)
+	}
+	if banned != wasBanned {
+		if err := renewControlRoleSubjectEpochsTx(tx, user.ID); err != nil {
+			return User{}, err
+		}
 	}
 	if _, err := tx.Exec(`UPDATE users SET banned = ? WHERE id = ?`, banned, user.ID); err != nil {
 		return User{}, fmt.Errorf("account store %s: set banned: %w", s.path, err)
@@ -1174,7 +1193,13 @@ func (s *Store) SetBanned(username string, banned bool) (User, error) {
 			return User{}, fmt.Errorf("account store %s: drop security key challenges: %w", s.path, err)
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	// A ban only removes access, so a failed role-policy refresh is deferred
+	// rather than blocking it. Lifting a ban widens access and fails closed.
+	commit := s.commitControlRoleMutation
+	if banned {
+		commit = func(tx *sql.Tx) error { return s.commitNarrowingControlRoleMutation(tx, "ban of "+user.Username) }
+	}
+	if err := commit(tx); err != nil {
 		return User{}, fmt.Errorf("account store %s: commit ban: %w", s.path, err)
 	}
 	user.Banned = banned

@@ -46,7 +46,12 @@ struct PortableHelperElevatedManagerTask::State {
   Phase phase = Phase::Starting;
   bool cancellation_requested = false;
   bool cleanup_scheduled = false;
+  bool startup_finished = false;
+  std::atomic<uint64_t> active_calls{0};
+  std::shared_ptr<PortableHelperManagerLifecycle> lifecycle =
+      std::make_shared<PortableHelperManagerLifecycle>();
   std::string reason;
+  std::string cleanup_reason;
   std::shared_ptr<PortableHelperElevatedManagerSession> session;
   LifecycleNotice lifecycle_notice;
   std::atomic<uint64_t> next_request_id{1};
@@ -88,6 +93,10 @@ PortableHelperElevatedManagerTask::Start(
         [state, approval = std::move(approval), timeout_ms,
          revalidate = std::move(revalidate), launcher = std::move(launcher),
          process_notice = std::move(process_notice)]() mutable {
+          struct Completion {
+            std::shared_ptr<State> state;
+            ~Completion() { std::lock_guard lock(state->mutex); state->startup_finished = true; }
+          } completion{state};
           std::unique_ptr<PortableHelperElevatedManagerSession> started;
           std::string start_error;
           bool succeeded = false;
@@ -116,7 +125,7 @@ PortableHelperElevatedManagerTask::Start(
             succeeded = PortableHelperElevatedManagerSession::Start(
                 std::move(approval), timeout_ms, std::move(guarded_revalidate),
                 &started, &start_error, std::move(launcher),
-                std::move(process_notice));
+                std::move(process_notice), state->lifecycle);
           } catch (const std::exception& failure) {
             start_error = failure.what();
           } catch (...) {
@@ -188,6 +197,10 @@ chast::ElevationState PortableHelperElevatedManagerTask::poll() {
     std::lock_guard lock(state_->mutex);
     session = state_->session;
     result.reason = state_->reason;
+    if (!state_->cleanup_reason.empty()) {
+      if (!result.reason.empty()) result.reason += "; ";
+      result.reason += state_->cleanup_reason;
+    }
     switch (state_->phase) {
       case State::Phase::Starting:
         result.code = chast::ElevationCode::Pending;
@@ -228,7 +241,40 @@ chast::ElevationState PortableHelperElevatedManagerTask::poll() {
 
 void PortableHelperElevatedManagerTask::commit() {}
 
+chast::ElevationCleanupStatus PortableHelperElevatedManagerTask::cleanup_status() const {
+  chast::ElevationCleanupStatus result;
+  result.supported = true;
+  bool cleanup_scheduled;
+  {
+    std::lock_guard lock(state_->mutex);
+    result.cancellation_requested = state_->cancellation_requested;
+    result.startup_finished = state_->startup_finished;
+    cleanup_scheduled = state_->cleanup_scheduled;
+  }
+  result.calls_drained = !cleanup_scheduled && state_->active_calls.load() == 0;
+  {
+    std::lock_guard lock(state_->lifecycle->mutex);
+    const auto& life = *state_->lifecycle;
+    const bool no_manager = !life.manager_launched && (!life.launch_attempted || life.launch_returned);
+    result.no_external_effects = !life.grant_delivery_attempted && (no_manager || life.process_exited);
+    result.cleanup_acknowledged = life.stop_acknowledged;
+    result.process_exit_observed = life.process_exited;
+    result.error = life.error;
+    if (result.startup_finished && result.cancellation_requested && !result.no_external_effects &&
+        life.process_exited && !life.stop_acknowledged && result.error.empty())
+      result.error = "manager exited without a correlated helper cleanup acknowledgement";
+  }
+  return result;
+}
+
 void PortableHelperElevatedManagerTask::cancel() {
+  bool terminal_exit_failure;
+  {
+    std::lock_guard lock(state_->lifecycle->mutex);
+    const auto& life = *state_->lifecycle;
+    terminal_exit_failure = life.process_exited &&
+        (!life.stop_acknowledged || !life.error.empty());
+  }
   bool schedule_cleanup = false;
   {
     std::lock_guard lock(state_->mutex);
@@ -238,7 +284,7 @@ void PortableHelperElevatedManagerTask::cancel() {
       state_->phase = State::Phase::Cancelled;
     if (state_->reason.empty())
       state_->reason = "the approved viewer request was cancelled";
-    if (state_->session && !state_->cleanup_scheduled) {
+    if (state_->session && !state_->cleanup_scheduled && !terminal_exit_failure) {
       state_->cleanup_scheduled = true;
       schedule_cleanup = true;
     }
@@ -289,6 +335,8 @@ bool PortableHelperElevatedManagerTask::ready() const {
 
 bool PortableHelperElevatedManagerTask::CaptureFrame(
     PortableHelperCapturedFrame* frame, std::string* error) {
+  struct Call { std::atomic<uint64_t>& count; bool admitted = false;
+    ~Call() { if (admitted) --count; } } call{state_->active_calls};
   std::shared_ptr<PortableHelperElevatedManagerSession> session;
   {
     std::lock_guard lock(state_->mutex);
@@ -297,6 +345,7 @@ bool PortableHelperElevatedManagerTask::CaptureFrame(
       return false;
     }
     session = state_->session;
+    ++state_->active_calls; call.admitted = true;
   }
   std::lock_guard session_lock(state_->session_mutex);
   {
@@ -325,6 +374,8 @@ bool PortableHelperElevatedManagerTask::CaptureFrame(
 
 bool PortableHelperElevatedManagerTask::SendInputEvent(
     const chast::InputEvent& event, std::string* error) {
+  struct Call { std::atomic<uint64_t>& count; bool admitted = false;
+    ~Call() { if (admitted) --count; } } call{state_->active_calls};
   std::shared_ptr<PortableHelperElevatedManagerSession> session;
   {
     std::lock_guard lock(state_->mutex);
@@ -333,6 +384,7 @@ bool PortableHelperElevatedManagerTask::SendInputEvent(
       return false;
     }
     session = state_->session;
+    ++state_->active_calls; call.admitted = true;
   }
   std::lock_guard session_lock(state_->session_mutex);
   {
@@ -381,6 +433,7 @@ void PortableHelperElevatedManagerTask::stop_session(
     std::lock_guard lock(state->mutex);
     if (state->session == session) state->session.reset();
     state->cleanup_scheduled = false;
+    state->cleanup_reason.clear();
     return;
   }
 
@@ -399,9 +452,7 @@ void PortableHelperElevatedManagerTask::report_cleanup_pending(
     LifecycleNotice observer;
     {
       std::lock_guard lock(state->mutex);
-      if (!state->reason.empty()) state->reason += "; ";
-      state->reason += "helper cleanup pending: ";
-      state->reason += detail;
+      state->cleanup_reason = "helper cleanup pending: " + detail;
       observer = state->lifecycle_notice;
     }
     if (observer) observer(detail);

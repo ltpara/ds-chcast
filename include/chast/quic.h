@@ -45,6 +45,26 @@
 #include "chast/security.h"
 
 namespace chast {
+namespace detail { class QuicAuxiliaryStreamProbe; }
+
+// Local retirement evidence for one connection. A peer Bye or transport
+// shutdown event alone does not prove callbacks and application sends ended.
+struct QuicTransportCleanupStatus {
+    bool started = false;
+    bool permissions_closed = false;
+    bool connection_closed = false;
+    bool callbacks_drained = false;
+    bool streams_closed = false;
+    bool graceful_shutdown_observed = false;
+    uint64_t pending_sends = 0;
+    uint64_t pending_send_bytes = 0;
+    uint64_t pending_datagrams = 0;
+
+    bool complete() const {
+        return started && permissions_closed && connection_closed && callbacks_drained &&
+            streams_closed && pending_sends == 0 && pending_send_bytes == 0 && pending_datagrams == 0;
+    }
+};
 
 // Why the host is asking the operator. The transport itself never decides
 // this; HostServer annotates the request when it forwards a RequireApproval
@@ -229,6 +249,9 @@ struct QuicServerConfig {
     // Optional dry-run evidence hooks. Leave empty outside isolated tests.
     std::function<void(const INPUT&)> dry_run_input_observer;
     std::function<void(const char*)> input_release_trace;
+    DryRunInputApiResultProvider dry_run_input_api_result_provider;
+    // Dry-run only: names the input desktop instead of following the real one.
+    DryRunInputDesktopProvider dry_run_input_desktop_provider;
     // Called once per Hello by wait_for_client(). This is the policy hook:
     // password/2FA/trusted-device checks and the permission defaults live
     // here. When empty the legacy token gate below applies instead.
@@ -373,6 +396,7 @@ struct FileUploadState {
     uint64_t wire_bytes = 0;     // CFIL body bytes, compressed framing included
     bool compressed = false;     // the sender picked the v2 block stream
     bool finished = false;       // stream ended and every chunk was taken
+    bool peer_cancelled = false; // an explicit FileCancel, independently of a stream error
     std::string error;           // set when the stream broke
 };
 
@@ -816,6 +840,16 @@ public:
     std::vector<InputEvent> take_input_events();
     // Injection counters (events applied, rejected, failed, dropped).
     InputStats input_stats() const;
+    InputCleanupStatus input_cleanup_status() const;
+    // Closes application effects immediately while allowing transport
+    // shutdown and its callbacks to retire through finish_server().
+    Error begin_server_cleanup();
+    QuicTransportCleanupStatus transport_cleanup_status() const;
+    // A retry of input state a desktop switch left behind, for a recovery
+    // owner that outlives this session (see
+    // InputInjector::retry_abandoned_release()). Holds the injector alive.
+    // Empty when this session has no injector.
+    std::function<InputCleanupStatus()> input_cleanup_retry() const;
     // Number of InputRelease messages received (viewer gave up control, lost
     // focus or is closing). Observation hook for tests and tools.
     uint64_t input_release_requests() const;
@@ -1412,6 +1446,7 @@ public:
     // Receiver: transport state of one incoming transfer; false when the id is
     // unknown.
     bool file_upload_state(uint32_t transfer_id, FileUploadState& state) const;
+    bool incoming_file_offer_live(uint32_t transfer_id) const;
     // Receiver: reports the final outcome on the control stream. A code other
     // than Ok aborts the data stream and discards its buffered bytes.
     Error send_file_result(uint32_t transfer_id, FileCode code, uint64_t received,
@@ -1426,6 +1461,10 @@ public:
     // Sender: announces a file on the control stream. The transfer id has to
     // be new for this connection.
     Error offer_file(const FileOffer& offer);
+    // Transfer IDs share a control-message namespace in both directions.
+    bool file_transfer_id_available(uint32_t transfer_id) const;
+    bool reserve_file_transfer_id(uint32_t transfer_id);
+    void release_file_transfer_id(uint32_t transfer_id);
     // Sender: pops the oldest FileAnswer. On Ok the caller reads the local
     // file from the answer's resume offset.
     bool take_file_answer(FileAnswer& answer);
@@ -1554,6 +1593,7 @@ public:
     Error async_error() const;
 
 private:
+    friend class detail::QuicAuxiliaryStreamProbe;
     QuicSession() = default;
 
     Error send_frame_impl(FrameHeader header, const uint8_t* payload, size_t size, bool wait,

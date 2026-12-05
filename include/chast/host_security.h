@@ -143,6 +143,7 @@ public:
         std::string ticket_key_id;
         int64_t ticket_expires_at = 0;
         uint32_t ticket_policy_version = 0;
+        std::array<uint8_t,32> ticket_control_role_revision{};
         // The key the admitted ticket names. A mid-session renewal must
         // present a ticket for this same key; another key belongs to another
         // viewer and cannot extend this session.
@@ -206,6 +207,7 @@ public:
         std::string subject;
         std::string ticket_id;
         uint32_t policy_version = 0;
+        std::array<uint8_t,32> control_role_revision{};
         std::string key_id;
     };
 
@@ -214,6 +216,11 @@ public:
                                const std::vector<uint8_t>& client_nonce,
                                const std::array<uint8_t, kTicketClientKeySize>& session_key,
                                const std::string& session_subject, int64_t now_unix);
+
+    bool apply_control_policy(const std::vector<uint8_t>& signed_policy, std::string* error);
+    bool control_role_allows(const std::string& subject,
+                             const std::array<uint8_t,32>& revision,
+                             uint32_t* ceiling, std::string* error);
 
     // Commits an accepted Result. Must be called exactly once for a connection
     // that proceeds, including one the operator approved; never for a denial.
@@ -281,6 +288,8 @@ private:
     void prune_failures_locked(int64_t now_unix);
     void evict_failure_locked();
     void prune_nonces_locked(int64_t now_unix);
+    bool apply_control_policy_locked(const std::vector<uint8_t>& signed_policy, std::string* error);
+    bool refresh_control_policy_locked(const std::string& encoded_policy, std::string* error);
 
     mutable std::mutex mutex_;
     Config config_;
@@ -298,6 +307,8 @@ private:
     // Built from the administrator pins. Null until all three values decode;
     // a managed host without it refuses every session.
     std::unique_ptr<AccessTicketVerifier> tickets_;
+    ControlPolicyGuard control_policies_;
+    bool refresh_control_journal_locked(bool required, std::string* error);
 };
 
 // Parses one comma-separated CIDR list of either family. Empty or blank text

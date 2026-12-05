@@ -33,6 +33,8 @@ uint64_t drop_stale(std::deque<EncodedAudio>& packets, uint64_t now) {
 }
 
 struct AudioSubscription {
+    std::shared_ptr<detail::MediaSubscriptionCleanup> cleanup = std::make_shared<detail::MediaSubscriptionCleanup>();
+    ~AudioSubscription() { packets.clear(); cleanup->released = true; }
     std::deque<EncodedAudio> packets;
     uint64_t dropped = 0;
     uint64_t stale_dropped = 0;
@@ -40,6 +42,7 @@ struct AudioSubscription {
 };
 }
 struct SharedLoopback::Source {
+    std::shared_ptr<detail::MediaSourceCleanup> cleanup = std::make_shared<detail::MediaSourceCleanup>();
     std::mutex mutex;
     std::unique_ptr<ILoopbackCapture> capture;
     std::vector<std::weak_ptr<AudioSubscription>> subscribers;
@@ -59,7 +62,12 @@ struct SharedLoopback::Source {
             }
         }
     }
-    ~Source() { if (started) capture->stop(); }
+    ~Source() {
+        if (started) capture->stop();
+        capture.reset();
+        std::lock_guard lock(cleanup->mutex);
+        cleanup->joined = true;
+    }
 };
 
 class SharedLoopback::Reader final : public ILoopbackCapture {
@@ -67,6 +75,15 @@ public:
     explicit Reader(std::shared_ptr<Source> source) : source_(std::move(source)) {
         std::lock_guard<std::mutex> lock(source_->mutex);
         source_->subscribers.push_back(sub_);
+        ++source_->cleanup->subscribers;
+    }
+    ~Reader() override {
+        stop();
+        sub_->cleanup->detached = true;
+        --source_->cleanup->subscribers;
+    }
+    MediaCleanupObservation observe_cleanup() const {
+        return detail::observe_media_cleanup(sub_->cleanup, source_->cleanup, "audio");
     }
     void start() override {
         std::lock_guard<std::mutex> lock(source_->mutex);
@@ -163,5 +180,10 @@ std::unique_ptr<ILoopbackCapture> SharedLoopback::subscribe(Factory factory, std
         source_ = source;
     }
     return std::make_unique<Reader>(std::move(source));
+}
+
+MediaCleanupObservation SharedLoopback::observe_cleanup(const ILoopbackCapture& capture) {
+    const auto* reader = dynamic_cast<const Reader*>(&capture);
+    return reader ? reader->observe_cleanup() : MediaCleanupObservation{};
 }
 } // namespace chast

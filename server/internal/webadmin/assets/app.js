@@ -3190,6 +3190,8 @@
     'audit.read': '查看审计',
     'connections.disconnect': '断开连接',
     'connections.read': '查看活动连接',
+    'control_roles.read': '查看远控能力角色',
+    'control_roles.write': '管理远控能力角色',
     'devices.delete': '删除设备身份',
     'devices.emergency_access': '应急访问设备',
     'devices.policy.read': '查看设备策略',

@@ -17,7 +17,7 @@ import (
 
 func assertInstallBusy(t *testing.T, root string) {
 	t.Helper()
-	lock, err := acquireInstallLock(root)
+	lock, err := acquireInstallLock(root, false)
 	if lock != nil {
 		lock.close()
 	}
@@ -39,9 +39,10 @@ func waitInstallWorkerReady(t *testing.T, path string) {
 }
 
 func TestInstallLockCanonicalRootSurvivesCreation(t *testing.T) {
+	isolateInstallLocks(t)
 	fixture := t.TempDir()
 	root := filepath.Join(fixture, "Missing Parent", "Product")
-	lock, err := acquireInstallLock(root)
+	lock, err := acquireInstallLock(root, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +57,7 @@ func TestInstallLockCanonicalRootSurvivesCreation(t *testing.T) {
 	}
 	assertInstallBusy(t, root)
 	lock.close()
-	second, err := acquireInstallLock(root)
+	second, err := acquireInstallLock(root, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,6 +65,7 @@ func TestInstallLockCanonicalRootSurvivesCreation(t *testing.T) {
 }
 
 func TestInstallLockResolvesJunctionAliases(t *testing.T) {
+	isolateInstallLocks(t)
 	fixture := t.TempDir()
 	root := filepath.Join(fixture, "real", "product")
 	if err := os.MkdirAll(root, 0o700); err != nil {
@@ -75,7 +77,7 @@ func TestInstallLockResolvesJunctionAliases(t *testing.T) {
 		t.Fatalf("create test junction: %v (%s)", err, output)
 	}
 	t.Cleanup(func() { os.Remove(alias) })
-	lock, err := acquireInstallLock(root)
+	lock, err := acquireInstallLock(root, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,17 +86,67 @@ func TestInstallLockResolvesJunctionAliases(t *testing.T) {
 }
 
 func TestInstallLocksAllowDifferentRoots(t *testing.T) {
+	isolateInstallLocks(t)
 	fixture := t.TempDir()
-	first, err := acquireInstallLock(filepath.Join(fixture, "first"))
+	first, err := acquireInstallLock(filepath.Join(fixture, "first"), false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer first.close()
-	second, err := acquireInstallLock(filepath.Join(fixture, "second"))
+	second, err := acquireInstallLock(filepath.Join(fixture, "second"), false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	second.close()
+}
+
+func TestInstallTransactionLocksProtectSharedRegistration(t *testing.T) {
+	isolateInstallLocks(t)
+	for _, machine := range []bool{false, true} {
+		t.Run(fmt.Sprintf("machine=%t", machine), func(t *testing.T) {
+			fixture := t.TempDir()
+			first, err := acquireInstallTransactionLock(Options{Root: filepath.Join(fixture, "first"), Machine: machine})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer first.close()
+			other := Options{Root: filepath.Join(fixture, "second"), Machine: machine, AppID: "another-app"}
+			second, err := acquireInstallTransactionLock(other)
+			if second != nil {
+				second.close()
+			}
+			if !errors.Is(err, ErrInstallBusy) {
+				t.Fatalf("shared registration was not locked across roots and AppIDs: %v", err)
+			}
+			// Failing to acquire the shared lock must release the second root.
+			rootOnly, err := acquireInstallLock(other.Root, machine)
+			if err != nil {
+				t.Fatalf("failed acquisition leaked the other root lock: %v", err)
+			}
+			rootOnly.close()
+			first.close()
+			second, err = acquireInstallTransactionLock(other)
+			if err != nil {
+				t.Fatalf("shared lock survived transaction completion: %v", err)
+			}
+			second.close()
+		})
+	}
+}
+
+func TestInstallTransactionLocksSeparateMachineAndUserScopes(t *testing.T) {
+	isolateInstallLocks(t)
+	fixture := t.TempDir()
+	user, err := acquireInstallTransactionLock(Options{Root: filepath.Join(fixture, "user")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer user.close()
+	machine, err := acquireInstallTransactionLock(Options{Root: filepath.Join(fixture, "machine"), Machine: true})
+	if err != nil {
+		t.Fatalf("machine and user registration scopes interfered: %v", err)
+	}
+	machine.close()
 }
 
 func TestInstallLockWorker(t *testing.T) {
@@ -102,7 +154,13 @@ func TestInstallLockWorker(t *testing.T) {
 	if root == "" {
 		return
 	}
-	lock, err := acquireInstallLock(root)
+	var lock *installLock
+	var err error
+	if os.Getenv("CHAST_TEST_INSTALL_LOCK_TRANSACTION") == "1" {
+		lock, err = acquireInstallTransactionLock(Options{Root: root})
+	} else {
+		lock, err = acquireInstallLock(root, false)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,6 +174,7 @@ func TestInstallLockWorker(t *testing.T) {
 }
 
 func TestInstallAndUninstallBlockedUntilOwnerProcessExits(t *testing.T) {
+	isolateInstallLocks(t)
 	fixture := t.TempDir()
 	root := filepath.Join(fixture, "installed")
 	if err := os.Mkdir(root, 0o700); err != nil {
@@ -154,7 +213,7 @@ func TestInstallAndUninstallBlockedUntilOwnerProcessExits(t *testing.T) {
 		t.Fatal(err)
 	}
 	worker.Wait()
-	lock, err := acquireInstallLock(root)
+	lock, err := acquireInstallLock(root, false)
 	if err != nil {
 		t.Fatalf("lock survived owner termination: %v", err)
 	}
@@ -162,6 +221,12 @@ func TestInstallAndUninstallBlockedUntilOwnerProcessExits(t *testing.T) {
 }
 
 func TestUninstallCleanupRetainsLockUntilChildExits(t *testing.T) {
+	isolateInstallLocks(t)
+	t.Run("root", func(t *testing.T) { testCleanupLockInheritance(t, false) })
+	t.Run("transaction", func(t *testing.T) { testCleanupLockInheritance(t, true) })
+}
+
+func testCleanupLockInheritance(t *testing.T, transaction bool) {
 	fixture := t.TempDir()
 	root := filepath.Join(fixture, "installed")
 	if err := os.Mkdir(root, 0o700); err != nil {
@@ -169,7 +234,13 @@ func TestUninstallCleanupRetainsLockUntilChildExits(t *testing.T) {
 	}
 	ready := filepath.Join(fixture, "cleanup-ready")
 	resume := filepath.Join(fixture, "cleanup-resume")
-	lock, err := acquireInstallLock(root)
+	var lock *installLock
+	var err error
+	if transaction {
+		lock, err = acquireInstallTransactionLock(Options{Root: root})
+	} else {
+		lock, err = acquireInstallLock(root, false)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,8 +253,9 @@ func TestUninstallCleanupRetainsLockUntilChildExits(t *testing.T) {
 			"if (-not $target.StartsWith($allowed, [StringComparison]::OrdinalIgnoreCase)) { throw 'Invalid test cleanup target' }\n"+
 			"Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop\n",
 		psQuote(ready), psQuote(resume), psQuote(root), psQuote(fixture))
-	child := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+	child := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive",
 		"-EncodedCommand", encodePowerShell(script))
+	child.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000 | 0x00000200}
 	if err := lock.startCleanup(child); err != nil {
 		t.Fatal(err)
 	}
@@ -194,6 +266,21 @@ func TestUninstallCleanupRetainsLockUntilChildExits(t *testing.T) {
 	waitInstallWorkerReady(t, ready)
 	lock.close()
 	assertInstallBusy(t, root)
+	other := Options{Root: root}
+	contender, err := acquireInstallTransactionLock(other)
+	if contender != nil {
+		contender.close()
+	}
+	if !errors.Is(err, ErrInstallBusy) {
+		t.Fatalf("cleanup did not retain the root lock: %v", err)
+	}
+	if transaction {
+		separate, err := acquireInstallTransactionLock(Options{Root: filepath.Join(fixture, "other")})
+		if err != nil {
+			t.Fatalf("file-only cleanup retained completed registration work: %v", err)
+		}
+		separate.close()
+	}
 	if err := os.WriteFile(resume, []byte("resume"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -203,14 +290,55 @@ func TestUninstallCleanupRetainsLockUntilChildExits(t *testing.T) {
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
 		t.Fatalf("cleanup did not remove its test directory: %v", err)
 	}
-	reacquired, err := acquireInstallLock(root)
+	reacquired, err := acquireInstallTransactionLock(other)
 	if err != nil {
 		t.Fatalf("cleanup left an active lock after exiting: %v", err)
 	}
 	reacquired.close()
 }
 
+func TestDifferentRootInstallAndUninstallBlockedByOwnerProcess(t *testing.T) {
+	isolateInstallLocks(t)
+	fixture := t.TempDir()
+	root := filepath.Join(fixture, "owner")
+	ready := filepath.Join(fixture, "ready")
+	worker := exec.Command(os.Args[0], "-test.run=^TestInstallLockWorker$")
+	worker.Env = append(os.Environ(), "CHAST_TEST_INSTALL_LOCK_ROOT="+root,
+		"CHAST_TEST_INSTALL_LOCK_READY="+ready, "CHAST_TEST_INSTALL_LOCK_TRANSACTION=1")
+	worker.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if err := worker.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		worker.Process.Kill()
+		worker.Wait()
+	}()
+	waitInstallWorkerReady(t, ready)
+	archive := filepath.Join(fixture, "payload.zip")
+	makeOrderedZip(t, archive, []string{"chast_viewer.exe"})
+	opts := Options{Root: filepath.Join(fixture, "contender"), AppID: "another-app", LogPath: filepath.Join(fixture, "contender.log")}
+	if err := Install(openZip(t, archive), opts); !errors.Is(err, ErrInstallBusy) {
+		t.Fatalf("different root install passed a live shared lock: %v", err)
+	}
+	if err := Uninstall(opts); !errors.Is(err, ErrInstallBusy) {
+		t.Fatalf("different root uninstall passed a live shared lock: %v", err)
+	}
+	if _, err := os.Stat(opts.Root); !os.IsNotExist(err) {
+		t.Fatalf("blocked contender created its install root: %v", err)
+	}
+	if err := worker.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	worker.Wait()
+	lock, err := acquireInstallTransactionLock(opts)
+	if err != nil {
+		t.Fatalf("shared lock survived owner process exit: %v", err)
+	}
+	lock.close()
+}
+
 func TestConcurrentInstallCannotBeOverwrittenByAnotherRollback(t *testing.T) {
+	isolateInstallLocks(t)
 	stubInstallPreflight(t)
 	fixture := t.TempDir()
 	root := filepath.Join(fixture, "installed")
@@ -288,6 +416,127 @@ func TestConcurrentInstallCannotBeOverwrittenByAnotherRollback(t *testing.T) {
 	for _, name := range []string{"chast-host.exe", "chast_viewer.exe"} {
 		if body, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(body) != "new release" {
 			t.Fatalf("%s after successful retry = %q, %v", name, body, err)
+		}
+	}
+}
+
+const testInstallLockDirEnv = "CHAST_TEST_INSTALL_LOCK_DIR"
+
+// TestMain keeps every test, and every worker subprocess it starts, off the
+// real machine-wide and per-user install locks: a real installer or an
+// overlapping test run must neither block these tests nor be blocked by them.
+func TestMain(m *testing.M) {
+	created := ""
+	if os.Getenv(testInstallLockDirEnv) == "" {
+		dir, err := os.MkdirTemp("", "chast-install-locks-")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Setenv(testInstallLockDirEnv, dir)
+		created = dir
+	}
+	installLockDirectory = testInstallLockDirectory
+	code := m.Run()
+	if created != "" {
+		os.RemoveAll(created)
+	}
+	os.Exit(code)
+}
+
+func testInstallLockDirectory(machine bool) (string, error) {
+	scope := "user"
+	if machine {
+		scope = "machine"
+	}
+	dir := filepath.Join(os.Getenv(testInstallLockDirEnv), scope)
+	return dir, os.MkdirAll(dir, 0o700)
+}
+
+// isolateInstallLocks gives one test, and the workers it starts with
+// os.Environ(), lock directories no other test or process uses.
+func isolateInstallLocks(t *testing.T) {
+	t.Helper()
+	t.Setenv(testInstallLockDirEnv, t.TempDir())
+}
+
+func TestInstallLocksAreScopedFiles(t *testing.T) {
+	isolateInstallLocks(t)
+	fixture := t.TempDir()
+	for _, machine := range []bool{false, true} {
+		lock, err := acquireInstallTransactionLock(Options{Root: filepath.Join(fixture, "root"), Machine: machine})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir, err := installLockDirectory(machine)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held, err := filepath.Glob(filepath.Join(dir, ".chast-install-*.lock"))
+		if err != nil || len(held) != 2 {
+			t.Fatalf("machine=%t: expected a root and a registration lock file, got %v %v", machine, held, err)
+		}
+		lock.close()
+		// Delete-on-close: a released lock leaves nothing to squat or clean.
+		if left, _ := filepath.Glob(filepath.Join(dir, ".chast-install-*.lock")); len(left) != 0 {
+			t.Fatalf("machine=%t: released locks left files: %v", machine, left)
+		}
+	}
+}
+
+func TestInstallLockDirectoryRefusesLinksAndUntrustedWriters(t *testing.T) {
+	fixture := t.TempDir()
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	private := filepath.Join(fixture, "private")
+	if err := createPrivateDirectory(private); err != nil {
+		t.Fatal(err)
+	}
+	if err := plainLockDirectory(private); err != nil {
+		t.Fatalf("private per-user lock directory refused: %v", err)
+	}
+	descriptor, err := windows.GetNamedSecurityInfo(private, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if control, _, err := descriptor.Control(); err != nil || control&windows.SE_DACL_PROTECTED == 0 ||
+		!strings.Contains(descriptor.String(), user.User.Sid.String()) || strings.Contains(descriptor.String(), ";;;BU)") {
+		t.Fatalf("per-user lock directory DACL: %s", descriptor.String())
+	}
+	// The machine scope trusts only SYSTEM, Administrators and TrustedInstaller
+	// as writers, so a directory a regular user can write is refused.
+	if err := trustedWriterACL(private); err == nil {
+		t.Fatal("machine lock directory writable by a regular user was accepted")
+	}
+	alias := filepath.Join(fixture, "alias")
+	if output, err := runPowerShell(fmt.Sprintf("New-Item -ItemType Junction -Path '%s' -Target '%s' | Out-Null",
+		psQuote(alias), psQuote(private))); err != nil {
+		t.Fatalf("create test junction: %v (%s)", err, output)
+	}
+	t.Cleanup(func() { os.Remove(alias) })
+	if err := plainLockDirectory(alias); err == nil || !strings.Contains(err.Error(), "not a plain directory") {
+		t.Fatalf("junction lock directory was accepted: %v", err)
+	}
+}
+
+func TestDefaultInstallLockDirectories(t *testing.T) {
+	fixture := t.TempDir()
+	stubKnownFolder(t, windows.FOLDERID_LocalAppData, filepath.Join(fixture, "local"))
+	stubKnownFolder(t, windows.FOLDERID_ProgramFiles, filepath.Join(fixture, "programs"))
+	if err := os.MkdirAll(filepath.Join(fixture, "programs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := defaultInstallLockDirectory(false)
+	if err != nil || dir != filepath.Join(fixture, "local", "chast", "install-locks") {
+		t.Fatalf("per-user lock directory = %q, %v", dir, err)
+	}
+	// A "Program Files" that a regular user owns could be squatted, so the
+	// machine scope refuses it instead of creating locks there.
+	if !IsElevated() {
+		if _, err := defaultInstallLockDirectory(true); err == nil || !strings.Contains(err.Error(), "refusing the install lock directory") {
+			t.Fatalf("user-owned machine lock directory accepted: %v", err)
 		}
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -38,15 +39,18 @@ import (
 
 	"github.com/ltpara/ds-chcast/server/internal/account"
 	"github.com/ltpara/ds-chcast/server/internal/liveconn"
+	"github.com/ltpara/ds-chcast/server/internal/processdiag"
 	"github.com/ltpara/ds-chcast/server/internal/strategy"
 	"github.com/ltpara/ds-chcast/server/internal/testutil"
 	"golang.org/x/sys/windows"
 )
 
 type nativeProcess struct {
-	cmd  *exec.Cmd
-	done chan struct{}
-	err  error
+	cmd              *exec.Cmd
+	done             chan struct{}
+	err              error
+	diagnosticsErr   error
+	cleanupRequested atomic.Bool
 }
 
 func startNativeProcess(t *testing.T, dir, name, binary, input string, args ...string) *nativeProcess {
@@ -55,13 +59,26 @@ func startNativeProcess(t *testing.T, dir, name, binary, input string, args ...s
 
 func startNativeProcessWithEnv(t *testing.T, dir, name, binary, input string, extraEnv []string, showWindow bool, args ...string) *nativeProcess {
 	t.Helper()
+	p := &nativeProcess{cmd: exec.Command(binary, args...), done: make(chan struct{})}
+	diagnostics, err := newNativeProcessDiagnostics(p.cmd.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diagnosticsPath := filepath.Join(dir, name+"-process-exit.json")
 	log, err := os.Create(filepath.Join(dir, name+".log"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &nativeProcess{cmd: exec.Command(binary, args...), done: make(chan struct{})}
 	p.cmd.Dir = dir
 	p.cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: !showWindow}
+	// The crash observer attaches before the viewer's first instruction: the
+	// viewer is created suspended and the observer resumes it once attached,
+	// so start-up exceptions are captured too.
+	observeCrashes := os.Getenv("CHAST_NATIVE_VIEWER_CRASH_DIAGNOSTICS") == "1" &&
+		strings.EqualFold(filepath.Base(p.cmd.Path), "chast_viewer.exe")
+	if observeCrashes {
+		p.cmd.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED
+	}
 	if extraEnv != nil {
 		p.cmd.Env = extraEnv
 	}
@@ -71,8 +88,43 @@ func startNativeProcessWithEnv(t *testing.T, dir, name, binary, input string, ex
 		log.Close()
 		t.Fatal(err)
 	}
-	go func() { p.err = p.cmd.Wait(); log.Close(); close(p.done) }()
+	diagnostics.PID = p.cmd.Process.Pid
+	initialWriteErr := diagnostics.save(diagnosticsPath)
+	var crashObserver *processdiag.Session
+	var observerErr error
+	if observeCrashes {
+		// While attached, Windows runs neither WER/LocalDumps nor the
+		// viewer's unhandled-exception filter, so without a dump a crash
+		// leaves only code and address. Diagnostics therefore imply local
+		// second-chance dumps; CHAST_NATIVE_VIEWER_CRASH_DUMPS=0 opts out.
+		crashObserver, observerErr = processdiag.Attach(context.Background(), uint32(p.cmd.Process.Pid),
+			processdiag.Options{OutputDir: dir, CaptureDump: os.Getenv("CHAST_NATIVE_VIEWER_CRASH_DUMPS") != "0",
+				ResumeSuspendedTarget: true})
+		if crashObserver != nil {
+			t.Logf("viewer debugger evidence: %s", crashObserver.Path)
+		}
+		if observerErr != nil {
+			// The viewer never ran; do not leave a suspended process behind.
+			_ = p.cmd.Process.Kill()
+		}
+	}
+	go func() {
+		p.err = p.cmd.Wait()
+		log.Close()
+		diagnostics.finish(p.cmd.ProcessState, p.cleanupRequested.Load())
+		p.diagnosticsErr = diagnostics.save(diagnosticsPath)
+		if crashObserver != nil {
+			p.diagnosticsErr = errors.Join(p.diagnosticsErr, crashObserver.Wait(context.Background()))
+		}
+		close(p.done)
+	}()
 	t.Cleanup(func() { p.stop(t) })
+	if initialWriteErr != nil {
+		t.Fatalf("save process start diagnostics: %v", initialWriteErr)
+	}
+	if observerErr != nil {
+		t.Fatalf("attach viewer crash diagnostics: %v", observerErr)
+	}
 	t.Logf("started %s pid=%d", name, p.cmd.Process.Pid)
 	return p
 }
@@ -81,10 +133,14 @@ func (p *nativeProcess) stop(t *testing.T) {
 	t.Helper()
 	select {
 	case <-p.done:
+		if p.diagnosticsErr != nil {
+			t.Errorf("save process exit diagnostics: %v", p.diagnosticsErr)
+		}
 		return
 	default:
 	}
 	// Only the exact owned process tree; do not match executable names.
+	p.cleanupRequested.Store(true)
 	kill := exec.Command("taskkill", "/PID", strconv.Itoa(p.cmd.Process.Pid), "/T", "/F")
 	kill.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	if err := kill.Run(); err != nil {
@@ -92,6 +148,9 @@ func (p *nativeProcess) stop(t *testing.T) {
 	}
 	select {
 	case <-p.done:
+		if p.diagnosticsErr != nil {
+			t.Errorf("save process exit diagnostics: %v", p.diagnosticsErr)
+		}
 	case <-time.After(10 * time.Second):
 		t.Errorf("owned process %d did not exit", p.cmd.Process.Pid)
 	}

@@ -1,13 +1,18 @@
 #define NOMINMAX
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <future>
+#include <condition_variable>
 #include <map>
 #include <stdexcept>
 #include <thread>
 #include "chast/quic.h"
+#include "chast/clipboard_channel.h"
 #include "../src/host/display_selection.h"
+#include "../src/net/quic_stream_probe.h"
 
 using namespace chast;
 using namespace std::chrono_literals;
@@ -117,15 +122,16 @@ uint16_t free_port() {
 }
 struct Pair {
     std::unique_ptr<QuicSession> host, viewer;
-    Pair(SessionMode mode = SessionMode::Desktop) {
+    Pair(SessionMode mode = SessionMode::Desktop, bool clipboard = false) {
         QuicServerConfig config;
         config.bind_address = "127.0.0.1";
         config.port = free_port();
         config.allow_file_transfer = true;
-        config.authenticate = [](const ClientRequest&) {
+        config.allow_clipboard = clipboard;
+        config.authenticate = [clipboard](const ClientRequest&) {
             ClientAuthResult result;
             result.action = ClientAuthAction::Allow;
-            result.permissions = kPermissionFileTransfer;
+            result.permissions = kPermissionFileTransfer | (clipboard ? kPermissionClipboard : 0);
             return result;
         };
         std::string error;
@@ -158,6 +164,20 @@ struct Pair {
         check(serving.get().ok(), "host announces stream");
     }
 };
+void unclassified_auxiliary_abort() {
+    Pair pair(SessionMode::FileTransfer);
+    auto stream = chast::detail::QuicAuxiliaryStreamProbe::open(*pair.viewer);
+    check(stream && until([&] { return chast::detail::QuicAuxiliaryStreamProbe::pending(*pair.host) != 0; }),
+          "a real peer stream is present before its complete auxiliary header arrives");
+    check(stream->abort_and_wait(3s) && until([&] { return chast::detail::QuicAuxiliaryStreamProbe::pending(*pair.host) == 0; }),
+          "an aborted unclassified auxiliary stream releases its handle and pending bytes");
+    check(pair.host->peer_alive() && pair.viewer->peer_alive() && pair.host->async_error().ok() &&
+              pair.viewer->send_chat("control survived auxiliary abort").ok(),
+          "early auxiliary cancellation cannot terminate the authenticated control connection");
+    std::string chat;
+    check(until([&] { return pair.host->take_chat(chat); }) && chat == "control survived auxiliary abort",
+          "the same control stream delivers messages after the early auxiliary abort");
+}
 void transport() {
     Pair pair;
     const auto permissions = pair.viewer->permissions();
@@ -348,11 +368,192 @@ void file_session() {
 }
 } // namespace
 
+// A sequential server replaces its stopped injector while it resets for the
+// next client. InputRelease is handled before any Hello, so a peer accepted
+// the moment the slot is free reaches the injector at once; the replacement
+// must already be in place then, or that release lands on the stopped one.
+void injector_replacement_during_reset() {
+    std::atomic<unsigned> queued{0};
+    QuicServerConfig config;
+    config.bind_address = "127.0.0.1";
+    config.port = free_port();
+    config.allow_input = true;
+    config.dry_run_input = true;
+    config.input_release_trace = [&queued](const char* stage) {
+        if (std::strcmp(stage, "release_held_queued") == 0) ++queued;
+    };
+    config.authenticate = [](const ClientRequest&) {
+        ClientAuthResult result;
+        result.action = ClientAuthAction::Allow;
+        result.permissions = kPermissionInput;
+        return result;
+    };
+    std::string error;
+    auto host = QuicSession::create_server(config, &error);
+    check(host != nullptr, "create input QUIC server");
+    QuicClientConfig client;
+    client.host = "127.0.0.1";
+    client.port = config.port;
+    client.pinned_fingerprint = host->server_fingerprint();
+    client.requested_permissions = kPermissionInput;
+    for (int round = 0; round < 3; ++round) {
+        auto serving = std::async(std::launch::async, [&] {
+            auto ready = host->wait_for_client(5s);
+            return ready.ok() ? host->announce(description()) : ready;
+        });
+        auto viewer = QuicSession::create_client(client, &error);
+        ServerInfo info;
+        check(viewer && viewer->connect(3s).ok() && viewer->handshake(info, 5s).ok() && serving.get().ok(),
+              "input viewer is served");
+        check(!host->transport_cleanup_status().complete(),
+              "a new live connection cannot inherit its predecessor's completed transport cleanup");
+        const unsigned before = queued.load();
+        check(viewer->release_input().ok() && until([&] { return queued.load() > before; }),
+              "InputRelease reaches the session's injector");
+        viewer.reset();
+        ClientStats stats;
+        bool received = false;
+        host->finish_server(500ms, stats, received);
+        check(host->input_cleanup_status().complete(), "the stopped injector's cleanup is complete");
+        const auto cleanup = host->transport_cleanup_status();
+        check(cleanup.complete() && cleanup.pending_sends == 0 && cleanup.pending_datagrams == 0,
+              "finish waits for the actual connection callback barrier and releases all transport buffers");
+
+        // The next peer dials while the old connection still holds the slot
+        // and sends InputRelease as soon as it is connected.
+        std::atomic<bool> stop{false};
+        std::atomic<bool> connected{false};
+        std::thread racer([&] {
+            while (!stop.load()) {
+                std::string racer_error;
+                auto next = QuicSession::create_client(client, &racer_error);
+                // A refused attempt is silently dropped, so it ends by timing
+                // out; the retransmission after the reset is then accepted.
+                if (!next || !next->connect(3s).ok()) continue;
+                // Opens the control stream. Nobody serves the Hello, so this
+                // times out waiting for the HelloAck; the stream stays open.
+                ServerInfo ignored;
+                next->handshake(ignored, 200ms);
+                connected = true;
+                while (!stop.load()) {
+                    next->release_input();
+                    std::this_thread::sleep_for(1ms);
+                }
+            }
+        });
+        std::this_thread::sleep_for(50ms);
+        const unsigned at_reset = queued.load();
+        host->reset_for_next_client();
+        bool raced = false;
+        for (const auto deadline = std::chrono::steady_clock::now() + 10s;
+             !raced && std::chrono::steady_clock::now() < deadline;) {
+            raced = connected.load() && host->input_release_requests() >= 5;
+            if (!raced) std::this_thread::sleep_for(10ms);
+        }
+        stop = true;
+        racer.join();
+        check(raced, "a peer accepted right after the reset sends InputRelease before any Hello");
+        check(until([&] { return queued.load() - at_reset == host->input_release_requests(); }),
+              "every InputRelease of the next peer reaches the replacement injector, none the stopped one");
+        host->reset_for_next_client();
+    }
+}
+
+void transport_retirement() {
+    Pair pair;
+    check(!pair.host->transport_cleanup_status().started,
+          "an active transport has no fabricated cleanup receipt");
+    std::vector<uint8_t> bytes(64 * 1024, 0x51);
+    unsigned submitted = 0;
+    for (unsigned i = 0; i < 32; ++i) {
+        FrameHeader frame;
+        frame.width = 640;
+        frame.height = 480;
+        frame.idr = frame.keyframe = true;
+        if (pair.host->send_frame_nowait(frame, bytes.data(), bytes.size()).ok()) ++submitted;
+    }
+    check(submitted != 0, "retirement covers actual video sends with application-owned buffers");
+    check(pair.host->begin_server_cleanup().ok() && pair.host->permissions() == 0 &&
+              !pair.host->transport_cleanup_status().complete(),
+          "the effect gate closes before the transport falsely claims that cleanup finished");
+    FrameHeader refused;
+    refused.width = 640; refused.height = 480;
+    check(!pair.host->send_frame_nowait(refused, bytes.data(), bytes.size()).ok(),
+          "new video effects are refused while transport callbacks still retire");
+    ClientStats stats;
+    bool received = false;
+    pair.host->finish_server(20ms, stats, received);
+    const auto cleanup = pair.host->transport_cleanup_status();
+    check(cleanup.complete() && pair.host->transport_stats().queued_bytes == 0 &&
+              pair.host->transport_stats().queued_sends == 0,
+          "a short finish deadline still closes callbacks and reclaims queued stream sends");
+    FrameHeader late;
+    late.width = 640;
+    late.height = 480;
+    check(!pair.host->send_frame_nowait(late, bytes.data(), bytes.size()).ok(),
+          "no new video effect is admitted after the transport retirement barrier");
+    pair.host->finish_server(20ms, stats, received);
+    check(pair.host->transport_cleanup_status().complete(),
+          "repeated finish preserves completed local retirement without reopening a handle");
+}
+
+class DelayedClipboardFile : public ClipboardVirtualFiles {
+public:
+    const std::vector<ClipboardFileEntry>& entries() const override { return entries_; }
+    bool Active() const override { return active.load(); }
+    void Cancel() override { active = false; }
+    bool Read(size_t, uint64_t, uint32_t, std::vector<uint8_t>& bytes, std::string*) override {
+        std::unique_lock lock(mutex);
+        entered = true;
+        cv.wait(lock, [&] { return released; });
+        bytes.clear();
+        return false;
+    }
+    void release() { std::lock_guard lock(mutex); released = true; cv.notify_all(); }
+    std::atomic<bool> active{true}, entered{false};
+private:
+    std::vector<ClipboardFileEntry> entries_{{"held.bin", 4}};
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool released = false;
+};
+
+void clipboard_file_retirement() {
+    Pair pair(SessionMode::Desktop, true);
+    auto channel = std::make_unique<ClipboardFileChannel>();
+    auto first = std::make_shared<DelayedClipboardFile>();
+    auto second = std::make_shared<DelayedClipboardFile>();
+    struct Release { std::shared_ptr<DelayedClipboardFile> source; ~Release() { source->release(); } };
+    Release release_first{first}, release_second{second};
+    channel->SetLocal(41, first);
+    check(pair.viewer->request_clipboard_file({1, 41, 0, 0, 4}).ok(), "a peer requests a real channel disk read");
+    check(until([&] { channel->Poll(*pair.host, true, true); return first->entered.load(); }),
+          "the clipboard reader entered the delayed backend");
+    const auto old = channel->CancelAndObserve();
+    check(!old.complete(), "cancel does not fabricate completion of an in-flight virtual-file backend read");
+    channel->SetLocal(42, second);
+    check(pair.viewer->request_clipboard_file({2, 42, 0, 0, 4}).ok(), "the next clipboard generation starts independently");
+    channel->Poll(*pair.host, true, true);
+    first->release();
+    check(until([&] { channel->Poll(*pair.host, true, true); return second->entered.load(); }),
+          "the next generation begins after the old backend returns");
+    check(old.complete(), "new-generation work cannot make the old cancellation pending again");
+    const auto current = channel->CancelAndObserve();
+    channel.reset();
+    check(!current.complete(), "channel destruction does not erase an outstanding disk read");
+    second->release();
+    check(until([&] { return current.complete(); }), "the retained cancellation completes after backend exit");
+    ClipboardFileData response;
+    check(!pair.viewer->take_clipboard_file_data(response), "no cancelled generation publishes late virtual-file bytes");
+}
+
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     WSADATA data{};
     if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return 1;
     int result = 0;
-    try { selection(); protocol(); transport(); cursor_transport(); file_session(); }
+    try { selection(); protocol(); transport(); cursor_transport(); file_session();
+          injector_replacement_during_reset(); transport_retirement(); clipboard_file_retirement(); unclassified_auxiliary_abort(); }
     catch (const std::exception& error) { std::printf("FAIL %s\n", error.what()); result = 1; }
     WSACleanup();
     return result;

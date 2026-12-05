@@ -179,6 +179,16 @@ void log_tunnel_event(HostServer& server, const TunnelEvent& event) {
                 event.kid);
         }
     }
+    if(event.has_policy && !event.policy.control_policy.empty() && event.event != "viewer") {
+        std::vector<uint8_t> signed_policy;
+        std::string error;
+        if(!decode_ticket_base64url(event.policy.control_policy,&signed_policy) ||
+           !server.apply_control_policy(signed_policy,&error)) {
+            worker_event("tunnel.control_policy_failed", {{"error",error}});
+        } else {
+            server.revoke_managed_sessions("device policy changed",event.policy.policy_version);
+        }
+    }
     if (event.has_policy && event.event != "viewer") {
         std::string ack_path;
         std::string state_path;

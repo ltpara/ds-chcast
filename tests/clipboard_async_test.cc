@@ -160,18 +160,52 @@ void worker_reconnect() {
     chast::ClipboardWorker worker(std::move(backend));
     worker.Read(1);
     check(wait_for([&] { return old->blocked(); }), "old backend read is blocked");
-    worker.Cancel();
+    const auto cancellation = worker.CancelAndObserve();
+    check(!cancellation.complete(), "cancelled backend remains pending while its old read is blocked");
     chast::ClipboardBackend replacement;
     replacement.read_files = [](std::vector<std::string>&) { return chast::ClipboardReadState::Empty; };
     replacement.read = [](chast::ClipboardContent&) { return chast::ClipboardReadState::Empty; };
     worker.SetBackend(std::move(replacement));
     check(!worker.Read(2), "reconnect does not create a competing read");
     old->hold(false);
+    check(wait_for([&] { return cancellation.complete(); }),
+          "cancellation completes only after the old backend read returns");
     check(wait_for([&] { return worker.Read(2); }), "replacement backend starts after old call returns");
     chast::ClipboardWorker::Result result;
     check(wait_for([&] { return worker.Take(result); }) && result.epoch == 2 &&
               result.snapshot.state == chast::ClipboardReadState::Empty,
           "old connection result is discarded and new backend is used");
+    check(cancellation.complete(), "replacement work cannot reopen a completed old cancellation");
+}
+
+void cancellation_outlives_endpoint() {
+    auto backend_state = std::make_shared<Clipboard>();
+    backend_state->fail_reads = 0;
+    backend_state->hold(true);
+    chast::ClipboardBackend backend;
+    auto lifetime_marker = std::make_shared<int>(1);
+    const std::weak_ptr<int> backend_lifetime = lifetime_marker;
+    backend.read_files = [](std::vector<std::string>&) { return chast::ClipboardReadState::Empty; };
+    backend.read = [backend_state, lifetime_marker](chast::ClipboardContent& content) {
+        (void)lifetime_marker;
+        backend_state->read(content);
+        return chast::ClipboardReadState::Content;
+    };
+    auto worker = std::make_unique<chast::ClipboardWorker>(std::move(backend));
+    lifetime_marker.reset();
+    check(worker->Read(7) && wait_for([&] { return backend_state->blocked(); }),
+          "departing endpoint has an actual blocked backend call");
+    const auto cancellation = worker->CancelAndObserve();
+    const auto destroyed_at = Clock::now();
+    worker.reset();
+    check(Clock::now() - destroyed_at < 500ms,
+          "endpoint destruction does not wait for uninterruptible clipboard I/O");
+    check(!cancellation.complete(), "destroyed endpoint does not imply its backend call has drained");
+    backend_state->hold(false);
+    check(wait_for([&] { return cancellation.complete(); }),
+          "retained cancellation observes backend completion after endpoint destruction");
+    check(wait_for([&] { return backend_lifetime.expired(); }),
+          "keeping a cancellation observer does not retain completed backend resources");
 }
 
 void local_file_lifetime() {
@@ -220,10 +254,11 @@ void cancelled_virtual_read() {
     });
     wait_for([&] { return started.load(); });
     std::this_thread::sleep_for(30ms);
-    channel.CancelRemote();
+    const auto cancellation = channel.CancelAndObserve();
     check(wait_for([&] { return finished.load(); }, 500ms), "cancel wakes a pending paste read without a network reply");
     reader.join();
     check(!success && !files->Active(), "old virtual offer remains invalid after cancellation");
+    check(cancellation.complete(), "a remote-read cancellation completes only after its waiting reader returns");
 }
 } // namespace
 
@@ -232,6 +267,7 @@ int main() {
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
     worker_reconnect();
+    cancellation_outlives_endpoint();
     local_file_lifetime();
     cancelled_virtual_read();
     Sink sink;

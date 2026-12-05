@@ -154,7 +154,7 @@ class RecordingUploadWorker {
           onStarted?.call(job);
           started = true;
           await upload(liveAccount, job, file);
-          await queue.remove(job.id);
+          await queue.completeUploaded(job);
           uploadedCount++;
           await onUploaded?.call(job);
         } catch (error) {

@@ -172,7 +172,8 @@ func TestEmergencyAccessIssuesShortLivedTickets(t *testing.T) {
 	for _, event := range audit.Events {
 		actors[event.Username] = event.Detail
 		if event.Action != account.AuditEmergencyAccess || !event.Success ||
-			!strings.Contains(event.Detail, "devbox") || !strings.Contains(event.Detail, reason) {
+			!strings.Contains(event.Detail, "devbox") || !strings.Contains(event.Detail, reason) ||
+			!strings.Contains(event.Detail, "control_roles=bypassed(break-glass)") {
 			t.Fatalf("emergency audit event = %+v", event)
 		}
 	}

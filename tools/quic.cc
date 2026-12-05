@@ -10509,6 +10509,13 @@ int run_verify(const Options& options) {
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
         ".bin";
     const std::string path = keep_file ? options.save : scratch;
+    // Remove the scratch stream on every return path, not only the normal end.
+    struct ScratchRemover {
+        const std::string* path;
+        ~ScratchRemover() {
+            if (path != nullptr) std::remove(path->c_str());
+        }
+    } scratch_remover{keep_file ? nullptr : &path};
 
     // Both ends must not open the same file: the sender's copy is the one the
     // offline replay checks.
@@ -11825,6 +11832,13 @@ int run_weak_network(const Options& options) {
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
         ".bin";
     const std::string path = keep_file ? options.save : scratch;
+    // Remove the scratch stream on every return path, not only the normal end.
+    struct ScratchRemover {
+        const std::string* path;
+        ~ScratchRemover() {
+            if (path != nullptr) std::remove(path->c_str());
+        }
+    } scratch_remover{keep_file ? nullptr : &path};
 
     Options receiver_options = local;
     receiver_options.save.clear();

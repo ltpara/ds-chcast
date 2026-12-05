@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -23,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ltpara/ds-chcast/server/internal/acl"
 	"github.com/ltpara/ds-chcast/server/internal/carrier"
 	"github.com/ltpara/ds-chcast/server/internal/identity"
 	"github.com/ltpara/ds-chcast/server/internal/netproxy"
@@ -100,6 +102,10 @@ type HostConfig struct {
 	// it must outlive the agent and be writable by both. Empty keeps the
 	// policy in memory only.
 	PolicyState string
+	// AccessIssuer/AccessKeys are administrator-provided access-ticket pins.
+	// Registration replies cannot install their own control-policy trust keys.
+	AccessIssuer string
+	AccessKeys   map[string]string
 	// PolicyAck is the machine file the host writes after it accepted the
 	// current policy version. The agent signs the server receipt only when
 	// this file names the same policy instance. Empty disables receipts.
@@ -228,7 +234,20 @@ type HostAgent struct {
 	softwareSeen string
 	// policy is the last managed-device statement from a registration reply.
 	// Nil means unmanaged; only the embedding host can enforce it.
-	policy *DevicePolicy
+	policy               *DevicePolicy
+	policyMu             sync.Mutex
+	controlVerifier      *acl.Verifier
+	controlGuard         acl.ControlPolicyGuard
+	controlRaw           string
+	policyWrite          func(string, *DevicePolicy, time.Time) error
+	controlNotifyPending bool // repaired journal still needs a native notification
+	controlEventsV2      bool
+	// journalOnDisk is the control-policy journal content last read or
+	// written under the writer lock; an identical update skips the rewrite.
+	journalOnDisk *DevicePolicy
+	// policyErrLogged is the last logged policy failure, so a renewal every
+	// few seconds does not repeat the same warning. Guarded by mu.
+	policyErrLogged string
 	// policySaved reports whether PolicyState already matches policy. A failed
 	// write stays unsaved so the next registration retries instead of
 	// pretending the managed marker is durable.
@@ -321,6 +340,15 @@ func StartHost(parent context.Context, cfg HostConfig) (*HostAgent, error) {
 	if cfg.RequirePublisherSignature && len(publisherKeys) == 0 {
 		return nil, fmt.Errorf("--require-publisher-signature needs --publisher-pubkey")
 	}
+	// A trust misconfiguration only disables control-policy delivery: the
+	// native host verifies role policies itself and denies v2 tickets until a
+	// valid one arrives, while relay, punch and base policy keep working.
+	controlVerifier, err := newControlPolicyVerifier(cfg)
+	if err != nil {
+		cfg.Logger.Warn("control-policy delivery disabled: access-ticket trust is misconfigured; fix --access-issuer/--access-pin",
+			"id", cfg.ID, "error", err)
+		controlVerifier = nil
+	}
 	servers, err := newServerPool(cfg.ServerURL, cfg.Servers)
 	if err != nil {
 		return nil, fmt.Errorf("rendezvous servers: %w", err)
@@ -364,45 +392,38 @@ func StartHost(parent context.Context, cfg HostConfig) (*HostAgent, error) {
 	localAddrs, localAddrsV6 := splitByFamily(localCandidates(conn.LocalAddr().(*net.UDPAddr)))
 	selfV6 := selfV6Endpoint(conn.LocalAddr().(*net.UDPAddr), nil)
 	h := &HostAgent{
-		cfg:            cfg,
-		conn:           conn,
-		localOut:       localOut,
-		api:            newAPIClient(servers.Current(), hostAPIKey(cfg), cfg.TLS, cfg.Proxy),
-		servers:        servers,
-		log:            cfg.Logger.With("agent", "host", "id", cfg.ID),
-		local:          local,
-		carrier:        carrierAddr,
-		priv:           privateKey,
-		publicKey:      publicKey,
-		localAddrs:     localAddrs,
-		localAddrsV6:   localAddrsV6,
-		selfV6:         selfV6,
-		ctx:            ctx,
-		cancel:         cancel,
-		refresh:        20 * time.Second,
-		punchPeers:     make(map[string]time.Time),
-		keepaliveReady: make(chan struct{}),
-		relayReady:     make(chan struct{}),
-		carrierReady:   make(chan struct{}),
-		controlReady:   make(chan struct{}),
+		cfg:             cfg,
+		conn:            conn,
+		localOut:        localOut,
+		api:             newAPIClient(servers.Current(), hostAPIKey(cfg), cfg.TLS, cfg.Proxy),
+		servers:         servers,
+		log:             cfg.Logger.With("agent", "host", "id", cfg.ID),
+		local:           local,
+		carrier:         carrierAddr,
+		priv:            privateKey,
+		publicKey:       publicKey,
+		localAddrs:      localAddrs,
+		localAddrsV6:    localAddrsV6,
+		selfV6:          selfV6,
+		ctx:             ctx,
+		cancel:          cancel,
+		refresh:         20 * time.Second,
+		punchPeers:      make(map[string]time.Time),
+		keepaliveReady:  make(chan struct{}),
+		relayReady:      make(chan struct{}),
+		carrierReady:    make(chan struct{}),
+		controlReady:    make(chan struct{}),
+		controlVerifier: controlVerifier,
 	}
 	if cfg.PolicyState != "" {
 		// Seed the managed marker before the first registration so a policy
 		// removed while the agent was down is recognized and overwritten,
 		// instead of leaving a stale managed file beside the host.
-		policy, exists, stateErr := loadPolicyState(cfg.PolicyState)
-		if stateErr != nil {
-			h.log.Warn("device policy state is unreadable; a managed device must stay managed",
-				"path", cfg.PolicyState, "error", stateErr)
-		} else if exists {
-			h.policy = policy
-			h.policySaved = true
-			if policy != nil {
-				h.log.Info("previous device policy loaded", "path", cfg.PolicyState,
-					"mode", policy.Mode, "version", policy.PolicyVersion)
-			}
-		} else {
-			h.policySaved = true
+		// A state that cannot be restored stays untouched (fail closed) and
+		// every policy update retries the restore; networking still starts.
+		if err := h.restorePolicyState(); err != nil {
+			h.log.Error("cannot restore device/control policy state; keeping the existing files and retrying on each update",
+				"path", cfg.PolicyState, "error", err)
 		}
 	}
 	reg, err := h.registerWithFailover(ctx)
@@ -422,7 +443,9 @@ func StartHost(parent context.Context, cfg HostConfig) (*HostAgent, error) {
 		cancel()
 		return nil, err
 	}
-	h.applyRegistration(reg)
+	// A policy failure is logged by applyRegistration and retried by the next
+	// renewal; it never stops the agent.
+	_ = h.applyRegistration(reg)
 	h.migratedFrom = reg.MigratedFrom
 
 	if cfg.UPnP && cfg.Proxy == nil {
@@ -654,7 +677,21 @@ func (h *HostAgent) checkRegistration(reg registerResult) error {
 	return nil
 }
 
-func (h *HostAgent) applyRegistration(reg registerResult) {
+// applyRegistration always applies the network configuration, wake jobs and
+// update notice. The returned error only describes the device/control policy
+// part: it is logged here, retried by the next registration and must never be
+// treated as a registration failure.
+func (h *HostAgent) applyRegistration(reg registerResult) error {
+	update, persistErr := h.updatePolicy(reg.DevicePolicy, reg.ControlPolicy, true)
+	policyErr := persistErr
+	if persistErr != nil {
+		policyErr = fmt.Errorf("device policy was not persisted: %w", persistErr)
+	} else if update.controlErr != nil {
+		policyErr = fmt.Errorf("control policy was not applied; kept the known role state: %w", update.controlErr)
+	}
+	h.notePolicyError(policyErr, update.controlErr)
+	policy, policyChanged, roleChanged := update.policy, update.changed, update.roleChanged
+	controlTrusted := h.controlTrusted()
 	if reg.ConfigSerial > 0 && len(reg.RendezvousServers) > 0 {
 		if h.servers.Apply(reg.ConfigSerial, reg.RendezvousServers) {
 			h.log.Info("rendezvous configuration updated",
@@ -679,17 +716,8 @@ func (h *HostAgent) applyRegistration(reg registerResult) {
 		endpoints = []string{reg.Relay}
 	}
 	relaySet := resolveUDPAll(endpoints)
-	policy := cloneDevicePolicy(reg.DevicePolicy)
 	h.mu.Lock()
-	if h.policy != nil && policy != nil && policy.PolicyVersion < h.policy.PolicyVersion {
-		// A refresh sent before a pushed policy change can answer with the
-		// older statement; the event stream already applied the newer one.
-		policy = h.policy
-	}
-	policyChanged := !sameDevicePolicy(h.policy, policy)
-	if policyChanged {
-		h.policy = policy
-	}
+	h.controlEventsV2 = reg.ControlEventsVersion == 2 && controlTrusted
 	if punch != nil {
 		h.punch = punch
 	}
@@ -740,16 +768,49 @@ func (h *HostAgent) applyRegistration(reg registerResult) {
 	} else {
 		h.softwareSeen = ""
 	}
-	needPolicySave := policyChanged || !h.policySaved
 	h.mu.Unlock()
-	if needPolicySave && h.cfg.PolicyState != "" {
-		if err := savePolicyState(h.cfg.PolicyState, policy, time.Now()); err != nil {
-			h.log.Error("cannot persist device policy", "path", h.cfg.PolicyState, "error", err)
-		} else {
-			h.mu.Lock()
-			h.policySaved = true
-			h.mu.Unlock()
+	if persistErr == nil {
+		h.applyRegistrationPolicy(policy, policyChanged, roleChanged)
+	}
+	h.relayWakeJobs(reg.Wake)
+	if notice != nil {
+		h.log.Info("software update available",
+			"version", notice.Version, "current", Version, "url", notice.URL)
+		h.startUpdate(*notice)
+	}
+	h.reportInfo()
+	return policyErr
+}
+
+// notePolicyError logs a policy failure once per distinct message. A control
+// policy received while no pins are configured is expected on unmanaged role
+// setups and is only reported at info level.
+func (h *HostAgent) notePolicyError(err, controlErr error) {
+	text := ""
+	if err != nil {
+		text = err.Error()
+	}
+	h.mu.Lock()
+	repeated := text == h.policyErrLogged
+	h.policyErrLogged = text
+	h.mu.Unlock()
+	switch {
+	case err == nil:
+		if !repeated {
+			h.log.Info("registration policy applied again")
 		}
+	case repeated:
+		h.log.Debug("registration policy still not applied", "error", err)
+	case errors.Is(controlErr, errControlTrustUnset):
+		h.log.Info("server sent a control policy but no access pins are configured; the native host keeps enforcing roles itself", "error", err)
+	default:
+		h.log.Warn("registration policy was not applied; network configuration was", "error", err)
+	}
+}
+
+func (h *HostAgent) applyRegistrationPolicy(policy *DevicePolicy, policyChanged, roleChanged bool) {
+	if roleChanged && h.cfg.OnRevoke != nil {
+		h.cfg.OnRevoke(RevokeEvent{Kind: "control_policy", Policy: cloneDevicePolicy(policy)})
 	}
 	if policyChanged {
 		if policy == nil {
@@ -771,13 +832,6 @@ func (h *HostAgent) applyRegistration(reg registerResult) {
 	} else {
 		h.maybeReportPolicyReceipt(policy)
 	}
-	h.relayWakeJobs(reg.Wake)
-	if notice != nil {
-		h.log.Info("software update available",
-			"version", notice.Version, "current", Version, "url", notice.URL)
-		h.startUpdate(*notice)
-	}
-	h.reportInfo()
 }
 
 // maybeReportPolicyReceipt reports a policy version after the host confirmed
@@ -1921,7 +1975,8 @@ func (h *HostAgent) refreshLoop() {
 			h.mu.Unlock()
 			continue
 		}
-		h.applyRegistration(reg)
+		// Policy failures are logged inside and retried by the next renewal.
+		_ = h.applyRegistration(reg)
 	}
 }
 
@@ -1931,36 +1986,79 @@ func (h *HostAgent) refreshLoop() {
 // 60-second ticket lease remains the correctness bound.
 func (h *HostAgent) hostEventLoop() {
 	var after uint64
-	delay := time.Second
+	retry := newRetryBackoff(hostEventRetryMin, hostEventRetryMax)
 	for {
 		if h.ctx.Err() != nil {
 			return
 		}
 		ctx, cancel := context.WithTimeout(h.ctx, hostEventPollWait+15*time.Second)
-		result, err := h.api.hostEvents(ctx, h.cfg.ID, after, h.priv)
+		h.mu.Lock()
+		controlEvents := h.controlEventsV2
+		h.mu.Unlock()
+		var controlSerial *uint64
+		if controlEvents {
+			serial := h.controlPollSerial()
+			controlSerial = &serial
+		}
+		result, err := h.api.hostEvents(ctx, h.cfg.ID, after, h.priv, controlSerial)
 		cancel()
 		if err != nil {
 			if h.ctx.Err() != nil {
 				return
 			}
 			h.log.Debug("host event stream interrupted", "error", err)
-			select {
-			case <-h.ctx.Done():
+			if !h.sleep(retry.Next()) {
 				return
-			case <-time.After(delay):
-			}
-			if delay < 30*time.Second {
-				delay *= 2
 			}
 			continue
 		}
-		delay = time.Second
 		after = result.Cursor
-		for _, event := range result.Events {
-			h.applyHostEvent(event)
+		policyError := h.applyHostEventsResult(result, controlEvents)
+		if policyError == nil {
+			retry.Reset()
+			continue
+		}
+		// A persistent failure (bad signature, storage, unavailable signer)
+		// returns the same snapshot immediately, so it backs off too.
+		h.log.Warn("control policy event was not applied", "error", policyError)
+		if !h.sleep(retry.Next()) {
+			return
 		}
 	}
 }
+
+const (
+	hostEventRetryMin = time.Second
+	hostEventRetryMax = 30 * time.Second
+)
+
+// retryBackoff is a capped exponential delay. Each delay is jittered into
+// [d/2, d] so many hosts that lost the same server do not retry in lockstep.
+type retryBackoff struct {
+	min, max, next time.Duration
+	jitter         func(time.Duration) time.Duration
+}
+
+func newRetryBackoff(min, max time.Duration) *retryBackoff {
+	return &retryBackoff{min: min, max: max, next: min, jitter: func(span time.Duration) time.Duration {
+		return time.Duration(rand.Int64N(int64(span) + 1))
+	}}
+}
+
+func (b *retryBackoff) Next() time.Duration {
+	delay := b.next
+	if delay < b.min {
+		delay = b.min
+	}
+	b.next = delay * 2
+	if b.next > b.max {
+		b.next = b.max
+	}
+	half := delay / 2
+	return delay - half + b.jitter(half)
+}
+
+func (b *retryBackoff) Reset() { b.next = b.min }
 
 func (h *HostAgent) applyHostEvent(event hostEvent) {
 	switch event.Kind {
@@ -1974,31 +2072,17 @@ func (h *HostAgent) applyHostEvent(event hostEvent) {
 				PolicyVersion:     event.PolicyVersion,
 				UpdatedAtMS:       event.UpdatedAtMS,
 			}
-			h.mu.Lock()
-			if h.policy != nil && h.policy.PolicyVersion > policy.PolicyVersion {
-				h.mu.Unlock()
-				return
-			}
-			h.mu.Unlock()
 		}
-		h.mu.Lock()
-		h.policy = policy
-		h.policySaved = false
-		h.receiptVersion = 0
-		h.receiptTried = 0
-		h.mu.Unlock()
-		saved := true
-		if h.cfg.PolicyState != "" {
-			if err := savePolicyState(h.cfg.PolicyState, policy, time.Now()); err != nil {
-				saved = false
-				h.log.Error("cannot persist pushed device policy",
-					"path", h.cfg.PolicyState, "error", err)
-			}
+		// A base-policy push carries no control policy, so only a storage
+		// failure can stop it.
+		update, err := h.updatePolicy(policy, "", false)
+		if err != nil {
+			h.log.Error("cannot persist pushed device policy", "error", err)
+			return
 		}
-		if saved {
-			h.mu.Lock()
-			h.policySaved = true
-			h.mu.Unlock()
+		policy, changed := update.policy, update.changed
+		if !changed {
+			return
 		}
 		if policy == nil {
 			h.log.Info("device policy removed; local authentication remains in effect")

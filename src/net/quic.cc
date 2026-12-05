@@ -18,6 +18,7 @@
 #include <ws2tcpip.h>
 
 #include "chast/quic.h"
+#include "quic_stream_probe.h"
 
 #include <windows.h>
 #include <ncrypt.h>
@@ -36,6 +37,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -702,6 +704,11 @@ struct QuicSession::Impl {
     // The pre-Hello timeout only guards the handshake. Once a client was
     // admitted, a later wait_for_client() must not tear down the live session.
     bool client_accepted = false;
+    // The closed connection cannot release a sequential listener's slot
+    // until reset has installed a replacement injector and cleared queues.
+    bool connection_retiring = false;
+    QuicTransportCleanupStatus transport_cleanup;
+    std::mutex connection_close_mutex;
     bool shutdown_complete = false;
     bool peer_closed = false;
     bool hello_ready = false;
@@ -1001,8 +1008,63 @@ struct QuicSession::Impl {
     // Client: server-initiated streams whose first bytes have not arrived yet.
     // The packet magic, not the stream order, says which one is which.
     std::vector<std::pair<HQUIC, std::vector<uint8_t>>> unclassified;
-    // Server only, when QuicServerConfig::allow_input is set.
-    std::unique_ptr<InputInjector> injector;
+    std::vector<HQUIC> unclassified_auxiliaries;
+    // Server only, when QuicServerConfig::allow_input is set. MsQuic callbacks
+    // (InputRelease is handled before any Hello) and the application thread
+    // both use it, so it is only read or replaced through `injector_mutex`.
+    // Readers take a shared snapshot and call it outside the lock; a stopped
+    // injector that is being replaced stays alive until its last user returns.
+    mutable std::mutex injector_mutex;
+    std::shared_ptr<InputInjector> injector;
+    bool input_cleanup_blocked = false; // application thread; checked before a new wait
+
+    std::shared_ptr<InputInjector> current_injector() const {
+        std::lock_guard<std::mutex> lock(injector_mutex);
+        return injector;
+    }
+
+    void install_injector(std::shared_ptr<InputInjector> next) {
+        {
+            std::lock_guard<std::mutex> lock(injector_mutex);
+            injector.swap(next);
+        }
+        // `next` now holds the previous injector; it is released here, outside
+        // the lock, unless a callback still holds its own snapshot.
+    }
+
+    std::unique_ptr<InputInjector> create_injector(std::string* error) const {
+        const auto& config = server_config;
+        return InputInjector::create(config.dry_run_input, error,
+            config.dry_run_input_observer, {}, {}, config.input_release_trace, {},
+            config.dry_run_input_api_result_provider, config.dry_run_input_desktop_provider);
+    }
+
+    // Application thread. A stopped injector is replaced only when its
+    // cleanup is complete; otherwise the session refuses the next wait. With
+    // `retry`, abandoned desktop state is retried first so a desktop switch
+    // while input was held can heal once its desktop is back.
+    void replace_stopped_injector(bool retry) {
+        const std::shared_ptr<InputInjector> current = current_injector();
+        if (!current) {
+            input_cleanup_blocked = false;
+            return;
+        }
+        InputCleanupStatus status = current->cleanup_status();
+        if (!status.thread_joined) return;
+        if (retry && !status.complete()) status = current->retry_abandoned_release();
+        if (!status.complete()) {
+            input_cleanup_blocked = true;
+            return;
+        }
+        std::string error;
+        std::unique_ptr<InputInjector> replacement = create_injector(&error);
+        if (!replacement) {
+            input_cleanup_blocked = true;
+            return;
+        }
+        install_injector(std::move(replacement));
+        input_cleanup_blocked = false;
+    }
     std::deque<InputEvent> input_events;
     size_t input_releases = 0;
     std::deque<ClipboardUpdate> clipboard_updates;
@@ -1027,6 +1089,7 @@ struct QuicSession::Impl {
         // every complete block as soon as it arrives.
         std::vector<uint8_t> block_pending;
         std::string error;
+        bool peer_cancelled = false;
     };
     struct OutgoingUpload {
         FileOffer offer;
@@ -1134,6 +1197,7 @@ struct QuicSession::Impl {
     std::deque<FileConflict> file_conflicts;
     std::deque<FileConflictAnswer> file_conflict_answers;
     std::map<uint32_t, OutgoingUpload> outgoing_uploads;
+    std::set<uint32_t> reserved_file_send_ids;
     std::deque<FileAnswer> file_answers;
     std::deque<FileResult> file_results;
     // Shared-folder browsing (protocol v30). Requests keep the viewer's id so
@@ -1371,7 +1435,13 @@ struct QuicSession::Impl {
             return on_new_viewer(incoming);
         }
         HQUIC expected = nullptr;
-        if (!connection.compare_exchange_strong(expected, incoming)) {
+        bool claimed = false;
+        {
+            std::lock_guard lock(mutex);
+            claimed = !connection_retiring && connection.compare_exchange_strong(expected, incoming);
+            if (claimed) transport_cleanup = {};
+        }
+        if (!claimed) {
             // The tool serves one viewer at a time; a second connection is
             // refused before the handshake continues. Shutting it down first
             // tells that client right away instead of leaving it retransmit.
@@ -1593,6 +1663,7 @@ struct QuicSession::Impl {
                         // None of the viewer-initiated stream types (clipboard,
                         // file, microphone, port forward, terminal) is granted
                         // for this session; the HelloAck said so already.
+                        { std::lock_guard lock(mutex); one_shot_streams.push_back(stream); }
                         api->StreamShutdown(stream, QUIC_STREAM_SHUTDOWN_FLAG_ABORT, 0);
                         break;
                     }
@@ -1606,6 +1677,7 @@ struct QuicSession::Impl {
                     }
                     if (!known) {
                         unclassified.emplace_back(stream, std::vector<uint8_t>{});
+                        unclassified_auxiliaries.push_back(stream);
                     }
                     accepted = !known;
                 }
@@ -1761,6 +1833,10 @@ struct QuicSession::Impl {
         std::vector<std::pair<ControlType, std::vector<uint8_t>>> screenshot_messages;
         {
             std::lock_guard<std::mutex> lock(mutex);
+            // A retired control/media handle can receive a final callback
+            // after its atomic slot is cleared. It is not a new auxiliary.
+            if (std::find(unclassified_auxiliaries.begin(), unclassified_auxiliaries.end(), stream) ==
+                    unclassified_auxiliaries.end()) return;
             std::vector<uint8_t>* pending = nullptr;
             for (auto& entry : unclassified) {
                 if (entry.first == stream) {
@@ -2163,6 +2239,8 @@ struct QuicSession::Impl {
                 kind = Kind::Bad;
             }
             if (kind != Kind::Wait) {
+                std::erase(unclassified_auxiliaries, stream);
+                if (kind == Kind::Bad) one_shot_streams.push_back(stream);
                 unclassified.erase(
                     std::remove_if(unclassified.begin(), unclassified.end(),
                                    [stream](const std::pair<HQUIC, std::vector<uint8_t>>& entry) {
@@ -2817,6 +2895,7 @@ struct QuicSession::Impl {
         buffered_file_bytes = 0;
         received_uploads.clear();
         incoming_file_offers.clear();
+        reserved_file_send_ids.clear();
         file_cancels.clear();
         outgoing_uploads.clear();
         file_answers.clear();
@@ -3038,6 +3117,15 @@ struct QuicSession::Impl {
                     bool bulk = std::any_of(screenshot_streams.begin(), screenshot_streams.end(),
                         [stream](const auto& entry) { return entry.stream == stream; }) ||
                         std::find(one_shot_streams.begin(), one_shot_streams.end(), stream) != one_shot_streams.end();
+                    for (auto& entry : unclassified) if (entry.first == stream &&
+                            std::find(unclassified_auxiliaries.begin(), unclassified_auxiliaries.end(), stream) !=
+                                unclassified_auxiliaries.end()) {
+                        // All unclassified streams are unidirectional auxiliaries;
+                        // the bidirectional control handle is assigned at start.
+                        // An abort before its magic arrives cannot be control loss.
+                        entry.second.clear();
+                        bulk = true;
+                    }
                     for (auto& entry : clipboard_streams) {
                         if (entry.stream == stream) {
                             entry.finished = true;
@@ -3154,6 +3242,10 @@ struct QuicSession::Impl {
                 std::vector<HQUIC> to_close;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
+                    if (std::erase(unclassified_auxiliaries, stream) != 0) {
+                        std::erase_if(unclassified, [stream](const auto& entry) { return entry.first == stream; });
+                        to_close.push_back(stream);
+                    }
                     for (auto it = screenshot_streams.begin(); it != screenshot_streams.end(); ++it) {
                         if (it->stream == stream) {
                             screenshot_streams.erase(it);
@@ -3522,8 +3614,8 @@ struct QuicSession::Impl {
                     }
                     input_events.push_back(event);
                 }
-                if (injector) {
-                    injector->submit(event);
+                if (const auto current = current_injector()) {
+                    current->submit(event);
                 }
                 break;
             }
@@ -3540,8 +3632,8 @@ struct QuicSession::Impl {
                     control_protocol_failure("TextInput: " + error);
                     break;
                 }
-                if (injector) {
-                    injector->submit_text(text);
+                if (const auto current = current_injector()) {
+                    current->submit_text(text);
                 }
                 {
                     std::lock_guard<std::mutex> lock(mutex);
@@ -3568,8 +3660,8 @@ struct QuicSession::Impl {
                 if (server_config.input_release_trace) {
                     server_config.input_release_trace("input_release_received");
                 }
-                if (injector) {
-                    injector->release_held();
+                if (const auto current = current_injector()) {
+                    current->release_held();
                 }
                 break;
             }
@@ -4826,21 +4918,29 @@ struct QuicSession::Impl {
                     try_send_bytes(control.load(), make_file_answer(refused), QUIC_SEND_FLAG_NONE);
                     break;
                 }
+                bool refused_offer = false;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
-                    // The sender waits for an answer; dropping an offer past
-                    // the queue is a refusal by silence only when the queue
-                    // never drains, which the receiver prevents.
                     if (file_offers.size() >= kMaxQueuedOffers ||
                         incoming_file_offers.size() >= kMaxQueuedOffers ||
-                        incoming_file_offers.count(offer.transfer_id) != 0) {
-                        break;
+                        incoming_file_offers.count(offer.transfer_id) != 0 ||
+                        outgoing_uploads.count(offer.transfer_id) != 0 ||
+                        reserved_file_send_ids.count(offer.transfer_id) != 0) {
+                        refused_offer = true;
+                    } else {
+                        incoming_file_offers.emplace(
+                            offer.transfer_id,
+                            IncomingFileOffer{offer.clipboard, offer.directory, false});
+                        file_offers.push_back(offer);
+                        ++file_offers_seen;
                     }
-                    incoming_file_offers.emplace(
-                        offer.transfer_id,
-                        IncomingFileOffer{offer.clipboard, offer.directory, false});
-                    file_offers.push_back(std::move(offer));
-                    ++file_offers_seen;
+                }
+                if (refused_offer) {
+                    FileAnswer refused;
+                    refused.transfer_id = offer.transfer_id;
+                    refused.code = FileCode::Refused;
+                    refused.reason = "the transfer id or offer queue is already in use";
+                    try_send_bytes(control.load(), make_file_answer(refused), QUIC_SEND_FLAG_NONE);
                 }
                 cv.notify_all();
                 break;
@@ -4952,10 +5052,12 @@ struct QuicSession::Impl {
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     incoming_file_offers.erase(cancel.transfer_id);
+                    std::erase_if(file_offers, [&](const auto& offer) { return offer.transfer_id == cancel.transfer_id; });
                     const auto it = received_uploads.find(cancel.transfer_id);
                     if (it != received_uploads.end()) {
                         it->second.finished = true;
                         it->second.error = "the peer cancelled the transfer";
+                        it->second.peer_cancelled = true;
                         drop_file_chunks_locked(cancel.transfer_id);
                         if (it->second.stream) {
                             api->StreamShutdown(it->second.stream,
@@ -5776,66 +5878,57 @@ struct QuicSession::Impl {
         reset_connection();
     }
 
-    // Closes the current connection and clears everything a handshake set, so
-    // the session is ready for another client.
-    void reset_connection() {
-        HQUIC connection_handle = connection.load();
+    // Called on the application thread, never from a QUIC callback. Closing
+    // the handle is the callback barrier; invalidating counters before that
+    // barrier would hide work that still owns this connection's buffers.
+    void retire_connection(std::chrono::milliseconds shutdown_wait,
+                           std::chrono::milliseconds send_wait) {
+        std::lock_guard close_lock(connection_close_mutex);
+        HQUIC connection_handle = nullptr;
+        {
+            std::lock_guard lock(mutex);
+            connection_retiring = true;
+            transport_cleanup.started = true;
+            session_permissions.store(0);
+            transport_cleanup.permissions_closed = true;
+            transport_down = true;
+            connection_handle = connection.exchange(nullptr);
+        }
         if (connection_handle) {
             bool complete = false;
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                complete = shutdown_complete;
-            }
+            { std::lock_guard lock(mutex); complete = shutdown_complete; }
             if (!complete) {
                 api->ConnectionShutdown(connection_handle, QUIC_CONNECTION_SHUTDOWN_FLAG_NONE, 0);
-                std::unique_lock<std::mutex> lock(mutex);
-                cv.wait_for(lock, std::chrono::milliseconds(1500),
-                            [this] { return shutdown_complete; });
+                std::unique_lock lock(mutex);
+                cv.wait_for(lock, shutdown_wait, [this] { return shutdown_complete; });
             }
         }
-        if (!wait_sends(std::chrono::milliseconds(500))) {
-            reset_send_queue();
-        }
-        if (HQUIC handle = audio.exchange(nullptr)) {
-            api->StreamClose(handle);
-        }
-        if (HQUIC handle = video.exchange(nullptr)) {
-            api->StreamClose(handle);
-        }
-        if (HQUIC handle = control.exchange(nullptr)) {
-            api->StreamClose(handle);
-        }
-        if (HQUIC handle = camera.exchange(nullptr)) {
-            api->StreamClose(handle);
-        }
+        wait_sends(send_wait);
+        if (HQUIC handle = audio.exchange(nullptr)) api->StreamClose(handle);
+        if (HQUIC handle = video.exchange(nullptr)) api->StreamClose(handle);
+        if (HQUIC handle = control.exchange(nullptr)) api->StreamClose(handle);
+        if (HQUIC handle = camera.exchange(nullptr)) api->StreamClose(handle);
         std::vector<HQUIC> bulk;
         {
-            std::lock_guard<std::mutex> lock(mutex);
-            for (const auto& entry : unclassified) {
-                bulk.push_back(entry.first);
-            }
+            std::lock_guard lock(mutex);
+            bulk.insert(bulk.end(), unclassified_auxiliaries.begin(), unclassified_auxiliaries.end());
             unclassified.clear();
-            std::vector<HQUIC> more = detach_bulk_streams_locked();
+            unclassified_auxiliaries.clear();
+            auto more = detach_bulk_streams_locked();
             bulk.insert(bulk.end(), more.begin(), more.end());
-            std::vector<HQUIC> microphones = detach_microphone_locked();
-            bulk.insert(bulk.end(), microphones.begin(), microphones.end());
+            more = detach_microphone_locked();
+            bulk.insert(bulk.end(), more.begin(), more.end());
         }
-        for (HQUIC handle : bulk) {
-            api->StreamClose(handle);
-        }
-        if (connection_handle) {
-            // No callback runs for this handle after ConnectionClose returns,
-            // so the state can be cleared without a late event overwriting it.
-            api->ConnectionClose(connection_handle);
-        }
-        // Datagram sends die with the connection: their final send state never
-        // arrives once ConnectionClose returned, so release the buffers here.
+        for (HQUIC handle : bulk) api->StreamClose(handle);
+        if (connection_handle) api->ConnectionClose(connection_handle);
+        // No callback belonging to the old handle can now run. Any cancelled
+        // sends can safely be invalidated, and datagrams retain no buffers.
+        reset_send_queue();
         {
-            std::lock_guard<std::mutex> lock(datagram_mutex);
+            std::lock_guard lock(datagram_mutex);
             for (DatagramSend* send : datagram_sends) {
-                if (!send->framed && audio_datagram_send_stats.pending > 0) {
+                if (!send->framed && audio_datagram_send_stats.pending > 0)
                     --audio_datagram_send_stats.pending;
-                }
                 delete send;
             }
             datagram_sends.clear();
@@ -5844,6 +5937,24 @@ struct QuicSession::Impl {
         datagram_max_send_length.store(0);
         client_audio_datagram.store(false);
         audio_datagram_active.store(false);
+        QuicTransportCleanupStatus completed;
+        completed.started = completed.permissions_closed = true;
+        completed.connection_closed = completed.callbacks_drained = completed.streams_closed = true;
+        { std::lock_guard lock(send_mutex);
+          completed.pending_sends = in_flight_sends;
+          completed.pending_send_bytes = in_flight_bytes; }
+        { std::lock_guard lock(datagram_mutex); completed.pending_datagrams = datagram_sends.size(); }
+        {
+            std::lock_guard lock(mutex);
+            completed.graceful_shutdown_observed = shutdown_complete;
+            transport_cleanup = completed;
+        }
+    }
+
+    // Clear handshake state after retirement. The listener remains gated
+    // until before_release has replaced the stopped input injector.
+    void reset_connection(const std::function<void()>& before_release = {}) {
+        retire_connection(std::chrono::milliseconds(1500), std::chrono::milliseconds(500));
         {
             std::lock_guard<std::mutex> lock(mutex);
             connected = false;
@@ -6071,6 +6182,7 @@ struct QuicSession::Impl {
             screenshot_bytes.clear();
             screenshots.clear();
             unclassified.clear();
+            unclassified_auxiliaries.clear();
             transport_failed = false;
             transport_status = Status::Ok;
             transport_message.clear();
@@ -6079,8 +6191,9 @@ struct QuicSession::Impl {
         next_audio_seq = 0;
         next_microphone_seq = 0;
         next_camera_seq = 0;
+        if (before_release) before_release();
         // Only now can the listener claim the slot for the next client.
-        connection = nullptr;
+        { std::lock_guard lock(mutex); connection_retiring = false; }
         cv.notify_all();
         send_cv.notify_all();
     }
@@ -6222,8 +6335,8 @@ struct QuicSession::Impl {
         pending.clear();
         // Stops the injection thread and lifts anything it was holding, so a
         // disconnect never leaves a key or button down on this machine.
-        if (injector) {
-            injector->stop();
+        if (const auto current = current_injector()) {
+            current->stop();
         }
         HQUIC connection_handle = connection.load();
         if (connection_handle) {
@@ -6249,10 +6362,9 @@ struct QuicSession::Impl {
         std::vector<HQUIC> parked;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            for (const auto& entry : unclassified) {
-                parked.push_back(entry.first);
-            }
+            parked.insert(parked.end(), unclassified_auxiliaries.begin(), unclassified_auxiliaries.end());
             unclassified.clear();
+            unclassified_auxiliaries.clear();
             std::vector<HQUIC> more = detach_bulk_streams_locked();
             parked.insert(parked.end(), more.begin(), more.end());
             std::vector<HQUIC> microphones = detach_microphone_locked();
@@ -6449,12 +6561,11 @@ std::unique_ptr<QuicSession> QuicSession::create_server(const QuicServerConfig& 
         return nullptr;
     }
     if (config.allow_input && config.max_clients <= 1) {
-        impl.injector = InputInjector::create(
-            config.dry_run_input, error, config.dry_run_input_observer, {}, {},
-            config.input_release_trace);
-        if (!impl.injector) {
+        std::unique_ptr<InputInjector> injector = impl.create_injector(error);
+        if (!injector) {
             return nullptr;
         }
+        impl.install_injector(std::move(injector));
     }
     return session;
 }
@@ -6475,15 +6586,16 @@ Error QuicSession::accept(std::unique_ptr<QuicSession>& client,
         impl.accepted_sessions.pop_front();
         lock.unlock();
         if (client->impl_->server_config.allow_input) {
+            // The connection is already live, so its callbacks may look for
+            // the injector while it is installed; install_injector() publishes
+            // it under the same lock they read it with.
             std::string error;
-            client->impl_->injector = InputInjector::create(
-                client->impl_->server_config.dry_run_input, &error,
-                client->impl_->server_config.dry_run_input_observer, {}, {},
-                client->impl_->server_config.input_release_trace);
-            if (!client->impl_->injector) {
+            std::unique_ptr<InputInjector> injector = client->impl_->create_injector(&error);
+            if (!injector) {
                 client.reset();
                 return Error(Status::Unavailable, "input injector: " + error);
             }
+            client->impl_->install_injector(std::move(injector));
         }
         return Error::success();
     }
@@ -6590,6 +6702,11 @@ std::unique_ptr<QuicSession> QuicSession::create_client(const QuicClientConfig& 
 
 Error QuicSession::wait_for_client(std::chrono::milliseconds timeout) {
     Impl& impl = *impl_;
+    // A desktop switch may have left held input on a desktop that is back
+    // now; retry it before refusing, so the block heals once it is released.
+    if (impl.input_cleanup_blocked) impl.replace_stopped_injector(true);
+    if (impl.input_cleanup_blocked)
+        return Error(Status::PermissionDenied, "previous input cleanup is unresolved");
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     const PermissionMask ceiling = impl.config_permissions();
     for (;;) {
@@ -6944,8 +7061,8 @@ Error QuicSession::set_permissions_impl(PermissionMask permissions, bool policy_
         // viewer fails, the host is still the one enforcing the reduction.
         impl.session_permissions = next;
     }
-    if ((next & kPermissionInput) == 0 && impl.injector) {
-        impl.injector->release_held();
+    if ((next & kPermissionInput) == 0) {
+        if (const auto current = impl.current_injector()) current->release_held();
     }
     if ((next & kPermissionMicrophone) == 0) {
         // The uplink is viewer-initiated, so revoking it means aborting the
@@ -7106,7 +7223,11 @@ Error QuicSession::send_ticket_renew_result(const TicketRenewResult& result) {
 }
 
 void QuicSession::reset_for_next_client() {
-    impl_->reset_connection();
+    // The stopped injector is replaced after the old connection is closed and
+    // before its slot is released: from then on the listener may accept a
+    // peer whose InputRelease reaches the injector ahead of any Hello.
+    Impl& impl = *impl_;
+    impl.reset_connection([&impl] { impl.replace_stopped_injector(false); });
 }
 
 std::string QuicSession::peer_fingerprint() const {
@@ -8082,13 +8203,14 @@ Error QuicSession::inject_login_text(const std::string& password) {
     if (impl.role != Impl::Role::Server) {
         return Error(Status::InvalidCall, "inject_login_text is a server operation");
     }
-    if (!impl.injector) {
+    const std::shared_ptr<InputInjector> injector = impl.current_injector();
+    if (!injector) {
         return Error(Status::Unavailable, "input injection is not available");
     }
     // A modifier the viewer still holds must not ride along into the password
     // box: queue the release first, then the text and Return behind it.
-    impl.injector->release_held();
-    impl.injector->submit_text(password + "\n");
+    injector->release_held();
+    injector->submit_text(password + "\n");
     return Error::success();
 }
 
@@ -8699,7 +8821,8 @@ std::vector<InputEvent> QuicSession::take_input_events() {
 }
 
 InputStats QuicSession::input_stats() const {
-    return impl_->injector ? impl_->injector->stats() : InputStats{};
+    const auto injector = impl_->current_injector();
+    return injector ? injector->stats() : InputStats{};
 }
 
 uint64_t QuicSession::input_release_requests() const {
@@ -8713,6 +8836,7 @@ Error QuicSession::finish_server(std::chrono::milliseconds timeout, ClientStats&
     if (impl.role != Impl::Role::Server) {
         return Error(Status::InvalidCall, "finish_server is a server operation");
     }
+    begin_server_cleanup();
     if (HQUIC video = impl.video.load()) {
         impl.api->StreamShutdown(video, QUIC_STREAM_SHUTDOWN_FLAG_GRACEFUL, 0);
     }
@@ -8734,10 +8858,44 @@ Error QuicSession::finish_server(std::chrono::milliseconds timeout, ClientStats&
     }
 
     Error shutdown = impl.shutdown_connection(timeout);
+    impl.retire_connection(std::chrono::milliseconds(0), timeout / 2);
+    // The transport gate is closed before draining the injector. Callbacks
+    // that are still retiring cannot enqueue work after this stop barrier.
+    const std::shared_ptr<InputInjector> injector = impl.current_injector();
+    if (injector) injector->stop();
     if (!shutdown.ok()) {
         return shutdown;
     }
+    if (injector && !injector->cleanup_status().complete())
+        return Error(Status::Unavailable, "input cleanup remains unresolved");
     return impl.finish_with_error();
+}
+
+InputCleanupStatus QuicSession::input_cleanup_status() const {
+    if (const auto injector = impl_->current_injector()) return injector->cleanup_status();
+    InputCleanupStatus status;
+    status.thread_joined = true; // this session never owned an injector
+    return status;
+}
+
+Error QuicSession::begin_server_cleanup() {
+    if (impl_->role != Impl::Role::Server)
+        return Error(Status::InvalidCall, "server cleanup is a server operation");
+    impl_->session_permissions.store(0);
+    impl_->transport_down.store(true);
+    return Error::success();
+}
+
+QuicTransportCleanupStatus QuicSession::transport_cleanup_status() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->transport_cleanup;
+}
+
+std::function<InputCleanupStatus()> QuicSession::input_cleanup_retry() const {
+    std::shared_ptr<InputInjector> injector = impl_->current_injector();
+    if (!injector) return {};
+    // Owns the stopped injector, so the retry outlives this session.
+    return [injector = std::move(injector)] { return injector->retry_abandoned_release(); };
 }
 
 Error QuicSession::connect(std::chrono::milliseconds timeout) {
@@ -9945,6 +10103,7 @@ bool QuicSession::file_upload_state(uint32_t transfer_id, FileUploadState& state
     state.wire_bytes = it->second.wire_bytes;
     state.compressed = it->second.compressed;
     state.error = it->second.error;
+    state.peer_cancelled = it->second.peer_cancelled;
     bool queued = false;
     for (const FileChunk& chunk : impl_->file_chunks) {
         if (chunk.transfer_id == transfer_id) {
@@ -9954,6 +10113,12 @@ bool QuicSession::file_upload_state(uint32_t transfer_id, FileUploadState& state
     }
     state.finished = it->second.finished && !queued;
     return true;
+}
+
+bool QuicSession::incoming_file_offer_live(uint32_t transfer_id) const {
+    std::lock_guard lock(impl_->mutex);
+    const auto found = impl_->incoming_file_offers.find(transfer_id);
+    return found != impl_->incoming_file_offers.end() && impl_->file_allowed(found->second.clipboard, false);
 }
 
 Error QuicSession::send_file_result(uint32_t transfer_id, FileCode code, uint64_t received,
@@ -9992,8 +10157,31 @@ bool QuicSession::take_file_cancel(FileCancel& cancel) {
     return true;
 }
 
+bool QuicSession::file_transfer_id_available(uint32_t transfer_id) const {
+    std::lock_guard lock(impl_->mutex);
+    return transfer_id != 0 && !impl_->incoming_file_offers.count(transfer_id) &&
+        !impl_->received_uploads.count(transfer_id) && !impl_->outgoing_uploads.count(transfer_id) &&
+        !impl_->reserved_file_send_ids.count(transfer_id);
+}
+
+bool QuicSession::reserve_file_transfer_id(uint32_t transfer_id) {
+    std::lock_guard lock(impl_->mutex);
+    if (!transfer_id || impl_->incoming_file_offers.count(transfer_id) ||
+        impl_->received_uploads.count(transfer_id) || impl_->outgoing_uploads.count(transfer_id)) return false;
+    return impl_->reserved_file_send_ids.insert(transfer_id).second;
+}
+
+void QuicSession::release_file_transfer_id(uint32_t transfer_id) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->reserved_file_send_ids.erase(transfer_id);
+}
+
 Error QuicSession::offer_file(const FileOffer& offer) {
     Impl& impl = *impl_;
+    std::vector<uint8_t> message = make_file_offer(offer);
+    if (message.empty()) {
+        return Error(Status::InvalidCall, "the offer is not encodable");
+    }
     {
         std::lock_guard<std::mutex> lock(impl.mutex);
         if (!impl.hello_complete) {
@@ -10002,24 +10190,19 @@ Error QuicSession::offer_file(const FileOffer& offer) {
         if (!impl.file_allowed(offer.clipboard, true)) {
             return Error(Status::PermissionDenied, "file transfer is disabled by the host");
         }
-        if (impl.outgoing_uploads.count(offer.transfer_id) != 0) {
-            return Error(Status::InvalidCall, "the transfer id is already in use");
-        }
         // Offers that were refused, skipped or cancelled never produce a
         // FileResult, so their finished entries must not exhaust the slots.
         std::erase_if(impl.outgoing_uploads, [](const auto& item) {
             return item.second.finished && item.second.stream == nullptr;
         });
+        if (impl.outgoing_uploads.count(offer.transfer_id) != 0 ||
+            impl.incoming_file_offers.count(offer.transfer_id) != 0 ||
+            impl.received_uploads.count(offer.transfer_id) != 0) {
+            return Error(Status::InvalidCall, "the transfer id is already in use");
+        }
         if (impl.outgoing_uploads.size() >= 8) {
             return Error(Status::WaitTimeout, "too many uploads are already open");
         }
-    }
-    std::vector<uint8_t> message = make_file_offer(offer);
-    if (message.empty()) {
-        return Error(Status::InvalidCall, "the offer is not encodable");
-    }
-    {
-        std::lock_guard<std::mutex> lock(impl.mutex);
         Impl::OutgoingUpload upload;
         upload.offer = offer;
         impl.outgoing_uploads.emplace(offer.transfer_id, std::move(upload));
@@ -12131,6 +12314,54 @@ bool QuicSession::audio_datagram() const {
 
 Error QuicSession::async_error() const {
     return impl_->recorded_error();
+}
+
+struct detail::QuicAuxiliaryStreamProbe::State {
+    const QUIC_API_TABLE* api = nullptr;
+    HQUIC stream = nullptr;
+    QUIC_BUFFER buffer{};
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool shutdown = false;
+    static QUIC_STATUS QUIC_API callback(HQUIC, void* context, QUIC_STREAM_EVENT* event) {
+        auto& state = *static_cast<State*>(context);
+        if (event->Type == QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE) {
+            std::lock_guard lock(state.mutex); state.shutdown = true; state.changed.notify_all();
+        }
+        return QUIC_STATUS_SUCCESS;
+    }
+};
+detail::QuicAuxiliaryStreamProbe::QuicAuxiliaryStreamProbe() : state_(std::make_unique<State>()) {}
+detail::QuicAuxiliaryStreamProbe::~QuicAuxiliaryStreamProbe() {
+    if (state_->stream) {
+        state_->api->StreamShutdown(state_->stream, QUIC_STREAM_SHUTDOWN_FLAG_ABORT, 0);
+        state_->api->StreamClose(state_->stream);
+    }
+}
+std::unique_ptr<detail::QuicAuxiliaryStreamProbe> detail::QuicAuxiliaryStreamProbe::open(QuicSession& session) {
+    auto probe = std::unique_ptr<QuicAuxiliaryStreamProbe>(new QuicAuxiliaryStreamProbe());
+    auto& state = *probe->state_;
+    state.api = session.impl_->api;
+    HQUIC connection = session.impl_->connection.load();
+    if (!connection || QUIC_FAILED(state.api->StreamOpen(connection, QUIC_STREAM_OPEN_FLAG_UNIDIRECTIONAL,
+            State::callback, &state, &state.stream)) ||
+        QUIC_FAILED(state.api->StreamStart(state.stream, QUIC_STREAM_START_FLAG_IMMEDIATE))) return {};
+    static uint8_t prefix[] = {'C', 'F', 'I'};
+    state.buffer = {3, prefix};
+    if (QUIC_FAILED(state.api->StreamSend(state.stream, &state.buffer, 1, QUIC_SEND_FLAG_NONE, nullptr))) return {};
+    return probe;
+}
+size_t detail::QuicAuxiliaryStreamProbe::pending(QuicSession& session) {
+    std::lock_guard lock(session.impl_->mutex);
+    return session.impl_->unclassified.size();
+}
+bool detail::QuicAuxiliaryStreamProbe::abort_and_wait(std::chrono::milliseconds timeout) {
+    if (!state_->stream) return false;
+    if (QUIC_FAILED(state_->api->StreamShutdown(state_->stream, QUIC_STREAM_SHUTDOWN_FLAG_ABORT, 0))) return false;
+    bool done;
+    { std::unique_lock lock(state_->mutex); done = state_->changed.wait_for(lock, timeout, [&] { return state_->shutdown; }); }
+    state_->api->StreamClose(state_->stream); state_->stream = nullptr;
+    return done;
 }
 
 }  // namespace chast

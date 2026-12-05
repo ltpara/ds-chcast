@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include "host/stream_recorder.h"
 #include "chast/host_recording.h"
+#include "chast/host_settings.h"
 #include "mp4_recorder.h"
 
 #include <atomic>
@@ -52,6 +53,10 @@ struct StreamRecorder::Impl {
     std::deque<Frame> queue;
     size_t queued_bytes = 0;
     bool stopping = false;
+    bool worker_joined = false;
+    bool publication_failed = false;
+    std::string cleanup_error;
+    std::mutex finish_mutex;
     uint64_t end_pts_ms = 0;
     uint64_t clock_anchor_pts_ms = 0;
     uint64_t clock_anchor_unix_ms = 0;
@@ -98,6 +103,7 @@ struct StreamRecorder::Impl {
         {
             std::lock_guard lock(mutex);
             failed = true;
+            cleanup_error = message;
             queue.clear();
             queued_bytes = 0;
         }
@@ -134,8 +140,10 @@ struct StreamRecorder::Impl {
                 try {
                     options.segment_finalized(segment);
                 } catch (const std::exception& error) {
+                    { std::lock_guard lock(mutex); publication_failed = true; cleanup_error = error.what(); }
                     log("ERROR: segment completion callback failed for " + path + ": " + error.what());
                 } catch (...) {
+                    { std::lock_guard lock(mutex); publication_failed = true; cleanup_error = "segment completion callback failed"; }
                     log("ERROR: segment completion callback failed for " + path);
                 }
             }
@@ -241,6 +249,22 @@ struct StreamRecorder::Impl {
 
 StreamRecorder::StreamRecorder(HostRecordingOptions options, const std::wstring& source)
     : impl_(std::make_unique<Impl>(std::move(options), source)) {}
+
+HostRecordingOptions make_host_recording_options(const HostSettings& settings,
+        const std::function<void(const std::string&)>& log) {
+    HostRecordingOptions options{settings.record_incoming, settings.record_directory, log};
+    if (settings.upload_recordings) {
+        const auto queue = settings.recording_upload_queue;
+        options.segment_finalized = [queue, log](const HostRecordingSegment& segment) {
+            std::string error;
+            if (!enqueue_host_recording_upload(queue, segment, &error)) {
+                if (log) log("host recording archive queue failed for " + segment.path + ": " + error);
+                throw std::runtime_error(error.empty() ? "host recording archive queue failed" : error);
+            }
+        };
+    }
+    return options;
+}
 StreamRecorder::~StreamRecorder() { finish(0); }
 bool StreamRecorder::needs_keyframe(uint64_t pts_ms) const {
     return !impl_->failed && (impl_->waiting_idr || (impl_->rotate_at && pts_ms >= impl_->rotate_at));
@@ -293,11 +317,20 @@ void StreamRecorder::submit(VideoCodec codec, uint32_t width, uint32_t height, u
 }
 void StreamRecorder::finish(uint64_t end_pts_ms) {
     auto& state = *impl_;
+    std::lock_guard finish_lock(state.finish_mutex);
     {
         std::lock_guard lock(state.mutex);
         if (!state.stopping) { state.stopping = true; state.end_pts_ms = end_pts_ms; }
     }
     state.wake.notify_one();
     if (state.worker.joinable()) state.worker.join();
+    { std::lock_guard lock(state.mutex); state.worker_joined = true; }
+}
+
+RecordingCleanupStatus StreamRecorder::cleanup_status() const {
+    auto& state = *impl_;
+    std::lock_guard lock(state.mutex);
+    return {state.worker_joined, state.failed.load(), state.publication_failed,
+        state.queue.size(), state.queued_bytes, state.cleanup_error};
 }
 } // namespace chast

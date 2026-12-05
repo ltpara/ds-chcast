@@ -84,6 +84,9 @@ type Options struct {
 	// PostgresDSN selects an isolated account schema supplied by pgtest.Schema.
 	// StartWith owns and closes the resulting store; the caller owns the schema.
 	PostgresDSN string
+	// AccountPath lets distinct HTTP servers open one isolated SQLite store.
+	// Each StartWith owns its Store handle; callers own the temporary path.
+	AccountPath string
 	// RecordingsDir enables the account recording archive at this directory.
 	// RecordingsQuota and RecordingsMax default to 8 GiB and 2 GiB when zero,
 	// so a test only names the directory.
@@ -182,7 +185,11 @@ func StartWith(t testing.TB, opts Options) *Server {
 		if opts.PostgresDSN != "" {
 			accounts, err = account.OpenPostgres(opts.PostgresDSN)
 		} else {
-			accounts, err = account.Open(filepath.Join(t.TempDir(), "accounts.db"))
+			path := opts.AccountPath
+			if path == "" {
+				path = filepath.Join(t.TempDir(), "accounts.db")
+			}
+			accounts, err = account.Open(path)
 		}
 		if err != nil {
 			t.Fatalf("accounts: %v", err)

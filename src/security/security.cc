@@ -378,6 +378,19 @@ bool Sha256::ready() const {
     return impl_ && impl_->hash != nullptr;
 }
 
+bool Sha256::close() {
+    if (!impl_) return true;
+    if (impl_->hash) {
+        if (!BCRYPT_SUCCESS(BCryptDestroyHash(impl_->hash))) return false;
+        impl_->hash = nullptr;
+    }
+    if (impl_->algorithm) {
+        if (!BCRYPT_SUCCESS(BCryptCloseAlgorithmProvider(impl_->algorithm, 0))) return false;
+        impl_->algorithm = nullptr;
+    }
+    return true;
+}
+
 bool Sha256::update(const void* data, size_t size) {
     if (!ready()) {
         return false;
@@ -408,9 +421,9 @@ bool Sha256::finish(std::array<uint8_t, 32>& digest) {
     }
     const bool ok = BCRYPT_SUCCESS(BCryptFinishHash(impl_->hash, digest.data(),
                                                     static_cast<ULONG>(digest.size()), 0));
-    BCryptDestroyHash(impl_->hash);
-    impl_->hash = nullptr;
-    return ok;
+    const bool closed = BCRYPT_SUCCESS(BCryptDestroyHash(impl_->hash));
+    if (closed) impl_->hash = nullptr;
+    return ok && closed;
 }
 
 bool sha256(const uint8_t* data, size_t size, std::array<uint8_t, 32>& digest) {

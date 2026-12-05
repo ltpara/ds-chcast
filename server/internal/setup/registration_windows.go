@@ -129,6 +129,39 @@ func (backup *installRegistrationBackup) discard() {
 	backup.shortcut.discard()
 }
 
+// relocate moves the shortcut backup, taken in %TEMP% during the
+// transaction, below root so a recovery record there can rely on it.
+func (backup *installRegistrationBackup) relocate(root string) error {
+	if backup == nil {
+		return nil
+	}
+	return backup.shortcut.relocate(root)
+}
+
+func (backup *installRegistrationBackup) recoveryRecord() any {
+	keys := make([]any, 0, len(backup.keys))
+	for _, key := range backup.keys {
+		keys = append(keys, key.recoveryRecord())
+	}
+	return map[string]any{"keys": keys, "shortcut": backup.shortcut.recoveryRecord()}
+}
+
+func (backup *registryBackup) recoveryRecord() any {
+	hive := "HKCU"
+	if backup.root == registry.LOCAL_MACHINE {
+		hive = "HKLM"
+	}
+	values := map[string]any{}
+	for name, value := range backup.values {
+		values[name] = map[string]any{"type": value.kind, "data": value.data}
+	}
+	children := map[string]any{}
+	for name, child := range backup.children {
+		children[name] = child.recoveryRecord()
+	}
+	return map[string]any{"hive": hive, "path": backup.path, "exists": backup.exists, "values": values, "children": children}
+}
+
 func (backup *registryBackup) restore() error {
 	if !backup.exists {
 		return deleteRegistryTree(backup.root, backup.path)

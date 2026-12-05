@@ -170,6 +170,45 @@ bool set_wallpaper(const std::wstring& path, std::string* error) {
     return true;
 }
 
+WallpaperPlatform default_platform() {
+    WallpaperPlatform platform;
+    platform.current = [](std::wstring& out, std::string*) { out = current_wallpaper(); return true; };
+    platform.set = set_wallpaper;
+    platform.live_current = [](std::wstring& out, std::string* error) {
+        std::vector<wchar_t> buffer(32768, L'\0');
+        if (!SystemParametersInfoW(SPI_GETDESKTOPWALLPAPER, static_cast<UINT>(buffer.size()), buffer.data(), 0)) {
+            if (error) *error = "live wallpaper state cannot be verified: " + win32_error(GetLastError());
+            return false;
+        }
+        out = buffer.data(); return true;
+    };
+    return platform;
+}
+
+bool restore_unchanged(const WallpaperPlatform& platform, const std::wstring& original,
+        bool* skipped, std::string* error) {
+    try {
+        std::wstring current;
+        const auto& query = platform.live_current ? platform.live_current : platform.current;
+        if (!query || !query(current, error)) return false;
+        if (!current.empty()) {
+            *skipped = _wcsicmp(current.c_str(), original.c_str()) != 0;
+            return true; // Already restored, or an external owner replaced our blank desktop.
+        }
+        return platform.set && platform.set(original, error);
+    } catch (...) {
+        if (error) *error = "wallpaper restoration platform query/change failed";
+        return false;
+    }
+}
+
+bool remove_backup(const std::filesystem::path& path, std::string* error) {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    if (ec && error) *error = "wallpaper backup cleanup failed: " + ec.message();
+    return !ec;
+}
+
 bool read_backup(const std::filesystem::path& path, std::wstring& wallpaper,
                  std::string* error) {
     std::ifstream in(path, std::ios::binary);
@@ -210,8 +249,8 @@ bool write_backup(const std::filesystem::path& path, const std::wstring& wallpap
 
 class Win32WallpaperRemoval final : public WallpaperRemoval {
 public:
-    Win32WallpaperRemoval(std::filesystem::path state_path, std::wstring wallpaper)
-        : state_path_(std::move(state_path)), wallpaper_(std::move(wallpaper)) {}
+    Win32WallpaperRemoval(std::filesystem::path state_path, std::wstring wallpaper, WallpaperPlatform platform)
+        : state_path_(std::move(state_path)), wallpaper_(std::move(wallpaper)), platform_(std::move(platform)) {}
 
     ~Win32WallpaperRemoval() override {
         std::string ignored;
@@ -222,27 +261,36 @@ public:
         if (!active_) {
             return true;
         }
-        if (!set_wallpaper(wallpaper_, error)) {
+        bool skipped = false;
+        if (!restore_unchanged(platform_, wallpaper_, &skipped, error)) {
             return false;
         }
-        std::error_code ignored;
-        std::filesystem::remove(state_path_, ignored);
+        if (!remove_backup(state_path_, error)) return false;
+        skipped_ = skipped;
         active_ = false;
         return true;
     }
 
     bool active() const override { return active_; }
+    bool restore_skipped() const override { return skipped_; }
 
 private:
     std::filesystem::path state_path_;
     std::wstring wallpaper_;
     bool active_ = true;
+    bool skipped_ = false;
+    WallpaperPlatform platform_;
 };
 
 }  // namespace
 
 std::unique_ptr<WallpaperRemoval> create_wallpaper_removal(const std::string& state_path,
                                                            std::string* error) {
+    return create_wallpaper_removal(state_path, error, default_platform());
+}
+
+std::unique_ptr<WallpaperRemoval> create_wallpaper_removal(const std::string& state_path,
+        std::string* error, WallpaperPlatform platform) {
     if (state_path.empty()) {
         *error = "no wallpaper backup path is configured";
         return nullptr;
@@ -253,7 +301,8 @@ std::unique_ptr<WallpaperRemoval> create_wallpaper_removal(const std::string& st
         *error = "a wallpaper backup is already pending; the desktop was left as is";
         return nullptr;
     }
-    const std::wstring wallpaper = current_wallpaper();
+    std::wstring wallpaper;
+    if (!platform.current || !platform.set || !platform.current(wallpaper, error)) return nullptr;
     if (wallpaper.empty()) {
         *error = "the desktop is already a solid color";
         return nullptr;
@@ -261,15 +310,30 @@ std::unique_ptr<WallpaperRemoval> create_wallpaper_removal(const std::string& st
     if (!write_backup(backup, wallpaper, error)) {
         return nullptr;
     }
-    if (!set_wallpaper(L"", error)) {
-        std::error_code ignored;
-        std::filesystem::remove(backup, ignored);
-        return nullptr;
+    auto removal = std::make_unique<Win32WallpaperRemoval>(backup, wallpaper, platform);
+    bool removed = false;
+    try { removed = platform.set(L"", error); }
+    catch (...) { if (error) *error = "wallpaper removal platform failed"; }
+    if (!removed) {
+        const std::string failure = error && !error->empty() ? *error : "wallpaper removal failed";
+        std::string recovery_error;
+        if (removal->restore(&recovery_error)) {
+            if (error) *error = failure;
+            return nullptr;
+        }
+        // Keep the restore owner when a failed call may have changed the
+        // desktop. Retaining bytes without this owner cannot prove cleanup.
+        if (error) *error = failure + "; restoration pending: " + recovery_error;
     }
-    return std::make_unique<Win32WallpaperRemoval>(backup, wallpaper);
+    return removal;
 }
 
 bool restore_abandoned_wallpaper(const std::string& state_path, std::string* error) {
+    return restore_abandoned_wallpaper(state_path, error, default_platform());
+}
+
+bool restore_abandoned_wallpaper(const std::string& state_path, std::string* error,
+        WallpaperPlatform platform) {
     if (state_path.empty()) {
         return true;
     }
@@ -283,16 +347,13 @@ bool restore_abandoned_wallpaper(const std::string& state_path, std::string* err
         return false;
     }
     if (wallpaper.empty()) {
-        std::error_code ignored;
-        std::filesystem::remove(backup, ignored);
-        return true;
+        return remove_backup(backup, error);
     }
-    if (!set_wallpaper(wallpaper, error)) {
+    bool skipped = false;
+    if (!restore_unchanged(platform, wallpaper, &skipped, error)) {
         return false;
     }
-    std::error_code ignored;
-    std::filesystem::remove(backup, ignored);
-    return true;
+    return remove_backup(backup, error);
 }
 
 }  // namespace chast

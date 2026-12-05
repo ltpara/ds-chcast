@@ -219,6 +219,13 @@ func HostEventsSubscribeMessage(hostID string, after uint64, timestamp int64) []
 		strconv.FormatUint(after, 10), strconv.FormatInt(timestamp, 10))
 }
 
+// The control-policy cursor is signed in a separate subscription domain.
+// It is a delivery hint, never an application/cleanup acknowledgement.
+func HostEventsControlSubscribeMessage(hostID string, after, controlSerial uint64, timestamp int64) []byte {
+	return fieldsMessage("chast-host-events-v2", "subscribe", hostID,
+		strconv.FormatUint(after, 10), strconv.FormatUint(controlSerial, 10), strconv.FormatInt(timestamp, 10))
+}
+
 // Client strategy messages use their own domain; a host event subscription
 // or admission-policy receipt cannot be replayed as a configuration action.
 func HostClientStrategyFetchMessage(hostID string, timestamp int64) []byte {

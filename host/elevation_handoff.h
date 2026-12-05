@@ -31,6 +31,7 @@ public:
     ElevationState poll() override;
     void commit() override;
     void cancel() override;
+    ElevationCleanupStatus cleanup_status() const override;
     void shutdown();
     bool committed() const;
     bool finished() const;
@@ -71,6 +72,7 @@ public:
     ElevationState poll() override;
     void commit() override;
     void cancel() override;
+    ElevationCleanupStatus cleanup_status() const override;
     bool approve(std::string* error);
     bool deny();
     bool approval_pending() const;

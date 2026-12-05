@@ -64,14 +64,15 @@ type DevicePolicyReceipt struct {
 }
 
 // DeviceAdmission is the stateless answer lookup needs before it mints a
-// credential. PermissionCeiling is zero when the policy does not cap the
-// normal permission mask.
+// credential. PermissionCeilingSet distinguishes an empty intersection of
+// restrictive layers from the legacy zero sentinel meaning no cap.
 type DeviceAdmission struct {
-	Managed           bool
-	Allowed           bool
-	Reason            string
-	PolicyVersion     uint32
-	PermissionCeiling uint32
+	Managed              bool
+	Allowed              bool
+	Reason               string
+	PolicyVersion        uint32
+	PermissionCeiling    uint32
+	PermissionCeilingSet bool
 }
 
 // SetDevicePolicy creates or edits one policy and increments its version in
@@ -106,14 +107,17 @@ func (s *Store) SetDevicePolicy(peerID, mode string, ceiling uint32, usernames, 
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tx, err := s.db.Begin()
+	tx, err := s.beginControlRoleMutation()
 	if err != nil {
 		return DevicePolicy{}, fmt.Errorf("account store %s: begin device policy: %w", s.path, err)
 	}
 	defer tx.Rollback()
 
-	var marker int
-	err = tx.QueryRow(`SELECT 1 FROM device_policies WHERE peer_id = ?`, peerID).Scan(&marker)
+	var (
+		previousMode    string
+		previousCeiling int64
+	)
+	err = tx.QueryRow(`SELECT mode, permission_ceiling FROM device_policies WHERE peer_id = ?`, peerID).Scan(&previousMode, &previousCeiling)
 	existing := true
 	if errors.Is(err, sql.ErrNoRows) {
 		existing = false
@@ -121,6 +125,13 @@ func (s *Store) SetDevicePolicy(peerID, mode string, ceiling uint32, usernames, 
 	}
 	if err != nil {
 		return DevicePolicy{}, fmt.Errorf("account store %s: read device policy: %w", s.path, err)
+	}
+	narrowing := false
+	if existing {
+		narrowing, err = devicePolicyNarrowsTx(tx, peerID, previousMode, uint32(previousCeiling), mode, ceiling, userIDs, groups)
+		if err != nil {
+			return DevicePolicy{}, fmt.Errorf("account store %s: compare device policy: %w", s.path, err)
+		}
 	}
 	next, err := s.nextDevicePolicyVersionTx(tx, peerID)
 	if err != nil {
@@ -172,11 +183,67 @@ func (s *Store) SetDevicePolicy(peerID, mode string, ceiling uint32, usernames, 
 			return DevicePolicy{}, fmt.Errorf("account store %s: add device policy group: %w", s.path, err)
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	// Tightening an existing policy must reach admission even when host role
+	// materialization fails; creating or widening one still fails closed.
+	commit := s.commitControlRoleMutation
+	if narrowing {
+		commit = func(tx *sql.Tx) error {
+			return s.commitNarrowingControlRoleMutation(tx, "device policy change for "+peerID)
+		}
+	}
+	if err := commit(tx); err != nil {
 		return DevicePolicy{}, fmt.Errorf("account store %s: commit device policy: %w", s.path, err)
 	}
 	s.invalidatePolicyReconcileLocked()
 	return s.devicePolicyLocked(peerID)
+}
+
+// devicePolicyNarrowsTx reports whether replacing the stored policy with the
+// requested one can only remove access: the ceiling grants no new bit, and a
+// restricted result admits no account or group the previous policy did not.
+func devicePolicyNarrowsTx(tx *sql.Tx, peerID, previousMode string, previousCeiling uint32,
+	mode string, ceiling uint32, userIDs, groupIDs []string) (bool, error) {
+	if !permissionCeilingNarrows(previousCeiling, ceiling) {
+		return false, nil
+	}
+	if previousMode == DevicePolicyOpen {
+		return true, nil
+	}
+	if mode != DevicePolicyRestricted {
+		return false, nil
+	}
+	for _, list := range []struct {
+		query string
+		next  []string
+	}{
+		{`SELECT user_id FROM device_policy_users WHERE peer_id = ?`, userIDs},
+		{`SELECT group_id FROM device_policy_groups WHERE peer_id = ?`, groupIDs},
+	} {
+		rows, err := tx.Query(list.query, peerID)
+		if err != nil {
+			return false, err
+		}
+		previous := map[string]bool{}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return false, err
+			}
+			previous[id] = true
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return false, err
+		}
+		for _, id := range list.next {
+			if !previous[id] {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
 }
 
 // nextDevicePolicyVersionTx allocates the next per-device policy version. The
@@ -430,7 +497,7 @@ func (s *Store) DeleteDevicePolicy(peerID string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tx, err := s.db.Begin()
+	tx, err := s.beginControlRoleMutation()
 	if err != nil {
 		return fmt.Errorf("account store %s: begin device policy delete: %w", s.path, err)
 	}
@@ -455,7 +522,7 @@ func (s *Store) DeleteDevicePolicy(peerID string) error {
 	if affected == 0 {
 		return ErrUnknownDevicePolicy
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitControlRoleMutation(tx); err != nil {
 		return fmt.Errorf("account store %s: commit device policy delete: %w", s.path, err)
 	}
 	s.invalidatePolicyReconcileLocked()
@@ -528,14 +595,22 @@ func (s *Store) RecordDevicePolicyReceipt(peerID string, version uint32, applied
 // The effective ceiling intersects the device policy with the account-wide cap,
 // so an account limited to view-only stays limited on every device.
 func (s *Store) CheckDeviceAdmission(peerID, userID string) (DeviceAdmission, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.checkDeviceAdmission(s.db, peerID, userID)
+}
+
+type deviceAdmissionQuery interface {
+	QueryRow(string, ...any) *sql.Row
+}
+
+func (s *Store) checkDeviceAdmission(query deviceAdmissionQuery, peerID, userID string) (DeviceAdmission, error) {
 	peerID = strings.TrimSpace(peerID)
 	if !registry.ValidID(peerID) {
 		return DeviceAdmission{}, ErrInvalidPeerID
 	}
 	userID = strings.TrimSpace(userID)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	accountCap, err := s.accountPermissionCapLocked(userID)
+	accountCap, err := s.accountPermissionCap(query, userID)
 	if err != nil {
 		return DeviceAdmission{}, err
 	}
@@ -544,19 +619,20 @@ func (s *Store) CheckDeviceAdmission(peerID, userID string) (DeviceAdmission, er
 		ceiling int64
 		version uint32
 	)
-	err = s.db.QueryRow(
+	err = query.QueryRow(
 		`SELECT mode, permission_ceiling, policy_version FROM device_policies WHERE peer_id = ?`, peerID,
 	).Scan(&mode, &ceiling, &version)
 	if errors.Is(err, sql.ErrNoRows) {
-		return DeviceAdmission{Managed: false, Allowed: true, Reason: "unmanaged", PermissionCeiling: accountCap}, nil
+		return DeviceAdmission{Managed: false, Allowed: true, Reason: "unmanaged", PermissionCeiling: accountCap, PermissionCeilingSet: accountCap != 0}, nil
 	}
 	if err != nil {
 		return DeviceAdmission{}, fmt.Errorf("account store %s: read device admission: %w", s.path, err)
 	}
 	admission := DeviceAdmission{
-		Managed:           true,
-		PolicyVersion:     version,
-		PermissionCeiling: intersectPermissionCeilings(uint32(ceiling), accountCap),
+		Managed:              true,
+		PolicyVersion:        version,
+		PermissionCeiling:    intersectPermissionCeilings(uint32(ceiling), accountCap),
+		PermissionCeilingSet: ceiling != 0 || accountCap != 0,
 	}
 	if mode == DevicePolicyOpen {
 		admission.Allowed = true
@@ -568,7 +644,7 @@ func (s *Store) CheckDeviceAdmission(peerID, userID string) (DeviceAdmission, er
 		return admission, nil
 	}
 	var banned bool
-	err = s.db.QueryRow(`SELECT banned FROM users WHERE id = ?`, userID).Scan(&banned)
+	err = query.QueryRow(`SELECT banned FROM users WHERE id = ?`, userID).Scan(&banned)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		admission.Reason = "no account subject"
@@ -580,7 +656,7 @@ func (s *Store) CheckDeviceAdmission(peerID, userID string) (DeviceAdmission, er
 		return admission, nil
 	}
 	var direct int
-	if err := s.db.QueryRow(
+	if err := query.QueryRow(
 		`SELECT COUNT(*) FROM device_policy_users WHERE peer_id = ? AND user_id = ?`, peerID, userID,
 	).Scan(&direct); err != nil {
 		return DeviceAdmission{}, fmt.Errorf("account store %s: check device policy user: %w", s.path, err)
@@ -591,7 +667,7 @@ func (s *Store) CheckDeviceAdmission(peerID, userID string) (DeviceAdmission, er
 		return admission, nil
 	}
 	var viaGroup int
-	if err := s.db.QueryRow(
+	if err := query.QueryRow(
 		`SELECT COUNT(*) FROM device_policy_groups pg
 		 JOIN account_group_members gm ON gm.group_id = pg.group_id
 		 WHERE pg.peer_id = ? AND gm.user_id = ?`, peerID, userID,

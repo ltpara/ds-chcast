@@ -3,6 +3,8 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
+
 import 'server_url.dart';
 import 'store_lock.dart';
 
@@ -121,6 +123,8 @@ class RecordingUploadIntent {
     required this.hostId,
     required this.peerId,
     required this.startedAtMs,
+    this.segmentIds = const <String, String>{},
+    this.completedSegmentIds = const <String>{},
   });
 
   final String id;
@@ -130,6 +134,25 @@ class RecordingUploadIntent {
   final String hostId;
   final String peerId;
   final int startedAtMs;
+  final Map<String, String> segmentIds;
+  final Set<String> completedSegmentIds;
+
+  RecordingUploadIntent copyWith({
+    Map<String, String>? segmentIds,
+    Set<String>? completedSegmentIds,
+  }) => RecordingUploadIntent(
+    id: id,
+    path: path,
+    server: server,
+    username: username,
+    hostId: hostId,
+    peerId: peerId,
+    startedAtMs: startedAtMs,
+    segmentIds: Map<String, String>.unmodifiable(segmentIds ?? this.segmentIds),
+    completedSegmentIds: Set<String>.unmodifiable(
+      completedSegmentIds ?? this.completedSegmentIds,
+    ),
+  );
 
   bool belongsTo({required String server, required String username}) =>
       normalizeServerUrl(this.server) == normalizeServerUrl(server) &&
@@ -143,6 +166,9 @@ class RecordingUploadIntent {
     'host_id': hostId,
     'peer_id': peerId,
     'started_at_ms': startedAtMs,
+    if (segmentIds.isNotEmpty) 'segment_ids': segmentIds,
+    if (completedSegmentIds.isNotEmpty)
+      'completed_segment_ids': completedSegmentIds.toList(),
   };
 
   static RecordingUploadIntent? fromJson(Object? value) {
@@ -161,6 +187,32 @@ class RecordingUploadIntent {
         startedAtValue <= 0) {
       return null;
     }
+    final Map<String, String> segmentIds = <String, String>{};
+    final Object? segments = value['segment_ids'];
+    if (segments != null) {
+      if (segments is! Map) return null;
+      for (final MapEntry<Object?, Object?> entry in segments.entries) {
+        if (entry.key is! String || entry.value is! String) return null;
+        final String name = (entry.key! as String).toLowerCase();
+        final String segmentId = entry.value! as String;
+        if (name.isEmpty ||
+            name.contains(RegExp(r'[\\/]')) ||
+            !_validId(segmentId) ||
+            segmentIds.containsKey(name)) {
+          return null;
+        }
+        segmentIds[name] = segmentId;
+      }
+    }
+    final Set<String> completed = <String>{};
+    final Object? completedValues = value['completed_segment_ids'];
+    if (completedValues != null) {
+      if (completedValues is! List) return null;
+      for (final Object? segmentId in completedValues) {
+        if (segmentId is! String || !_validId(segmentId)) return null;
+        completed.add(segmentId);
+      }
+    }
     return RecordingUploadIntent(
       id: id,
       path: path,
@@ -169,6 +221,8 @@ class RecordingUploadIntent {
       hostId: string('host_id'),
       peerId: string('peer_id'),
       startedAtMs: startedAtValue.toInt(),
+      segmentIds: Map<String, String>.unmodifiable(segmentIds),
+      completedSegmentIds: Set<String>.unmodifiable(completed),
     );
   }
 }
@@ -372,6 +426,10 @@ class RecordingUploadQueueStore {
           await removeIntent(intent.id);
           continue;
         }
+        final List<RecordingUploadJob> pending = await load();
+        final Map<String, String> segmentIds = Map<String, String>.of(
+          intent.segmentIds,
+        );
         bool incompleteSegment = false;
         for (final File segment in files) {
           if (!await isFinalizedMp4(segment)) {
@@ -388,9 +446,37 @@ class RecordingUploadQueueStore {
             segment.absolute.path,
             baseFile.absolute.path,
           );
+          final String segmentName = _fileName(segment.path).toLowerCase();
+          String segmentId = isBasePath
+              ? intent.id
+              : segmentIds[segmentName] ??
+                    _recordingSegmentId(intent.id, segment.path);
+          if (!isBasePath && !segmentIds.containsKey(segmentName)) {
+            // Adopt an older queued segment's key, including its resumable
+            // upload ID. Persist it before enqueue/upload so a restart cannot
+            // switch to a new key after the old job has left the queue.
+            for (final RecordingUploadJob job in pending) {
+              if (_samePath(job.path, segment.absolute.path) &&
+                  job.belongsTo(
+                    server: intent.server,
+                    username: intent.username,
+                  )) {
+                segmentId = job.id;
+                break;
+              }
+            }
+            segmentIds[segmentName] = segmentId;
+            await persistIntent(intent.copyWith(segmentIds: segmentIds));
+          }
+          if (intent.completedSegmentIds.contains(segmentId)) {
+            // Reconcile a crash between persisting completion and removing
+            // the queue entry before a worker can upload it again.
+            await remove(segmentId);
+            continue;
+          }
           await enqueue(
             RecordingUploadJob(
-              id: isBasePath ? intent.id : newRecordingUploadJobId(),
+              id: segmentId,
               path: segment.absolute.path,
               server: intent.server,
               username: intent.username,
@@ -463,6 +549,39 @@ class RecordingUploadQueueStore {
       jobs.removeWhere((RecordingUploadJob job) => job.id == jobId);
       if (jobs.length == before) return;
       await _writeLocked(file, jobs);
+    });
+  }
+
+  Future<void> completeUploaded(RecordingUploadJob job) async {
+    final File file = _requiredFile();
+    final File intentFile = _intentFile!;
+    await withStoreLock(file, () async {
+      final List<RecordingUploadIntent> intents = await _readIntentsLocked(
+        intentFile,
+      );
+      bool changed = false;
+      for (int index = 0; index < intents.length; index++) {
+        final RecordingUploadIntent intent = intents[index];
+        if (intent.belongsTo(server: job.server, username: job.username) &&
+            (intent.id == job.id || intent.segmentIds.containsValue(job.id))) {
+          intents[index] = intent.copyWith(
+            completedSegmentIds: <String>{
+              ...intent.completedSegmentIds,
+              job.id,
+            },
+          );
+          changed = true;
+        }
+      }
+      // Persist the completion receipt first. Recovery can then reconcile a
+      // surviving queue entry if the process exits before the next write.
+      if (changed) await _writeIntentsLocked(intentFile, intents);
+      final List<RecordingUploadJob> jobs = await _readLocked(file);
+      final int before = jobs.length;
+      jobs.removeWhere(
+        (RecordingUploadJob candidate) => candidate.id == job.id,
+      );
+      if (jobs.length != before) await _writeLocked(file, jobs);
     });
   }
 
@@ -629,6 +748,22 @@ String newRecordingUploadJobId() {
     (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
   ).join();
 }
+
+// Recovery may run again after a successful upload removed its queue entry.
+// Keep each rollover segment's server idempotency key stable across restarts,
+// even when another segment keeps the recording intent pending.
+String _recordingSegmentId(String intentId, String path) => sha256
+    .convert(
+      utf8.encode(
+        jsonEncode(<String>[
+          'chast-recording-segment-v1',
+          intentId,
+          _fileName(path).toLowerCase(),
+        ]),
+      ),
+    )
+    .toString()
+    .substring(0, 32);
 
 Future<bool> isFinalizedMp4(File file) async {
   if (!await file.exists()) return false;

@@ -24,6 +24,11 @@ const (
 
 var ErrInstallBusy = errors.New("another install or uninstall is active")
 
+// ErrInstallRecoveryRequired means an external driver operation may have
+// committed system state. Keep the installed management tools and backups so
+// recovery can finish before an operator removes or replaces those tools.
+var ErrInstallRecoveryRequired = errors.New("virtual display recovery is required")
+
 // Payload is an open release archive.
 type Payload struct {
 	reader *zip.Reader
@@ -199,7 +204,7 @@ func Install(payload *Payload, opts Options) error {
 		return log.fail(err)
 	}
 	opts.Root = root
-	lock, err := acquireInstallLock(root)
+	lock, err := acquireInstallTransactionLock(opts)
 	if err != nil {
 		return log.fail(err)
 	}
@@ -209,6 +214,13 @@ func Install(payload *Payload, opts Options) error {
 		return log.fail(err)
 	}
 	log.write("preflight passed")
+	// An earlier install of this root may have stopped after an uncertain
+	// driver outcome. Rerunning the installer is a supported way to finish
+	// that recovery, so the records stay until this install fully succeeds.
+	pendingRecovery := pendingInstallRecovery(opts.Root)
+	for _, record := range pendingRecovery {
+		opts.logf("warning: an earlier install left the recovery record %s; it is kept unless this install, including any driver step, completes", record)
+	}
 	restart, err := prepareInstall(opts)
 	if err != nil {
 		return log.fail(err)
@@ -260,6 +272,10 @@ func Install(payload *Payload, opts Options) error {
 	if err := copySelfWithBackup(opts.Root, opts.SourceFile, backup); err != nil {
 		return log.fail(rollback(err))
 	}
+	finalize, err := preparePlatformFinalization(opts)
+	if err != nil {
+		return log.fail(rollback(err))
+	}
 	platformAttempted = true
 	if err := platformInstall(opts, payload.Bytes); err != nil {
 		return log.fail(rollback(err))
@@ -269,8 +285,37 @@ func Install(payload *Payload, opts Options) error {
 			return log.fail(rollback(err))
 		}
 	}
+	// All file, registration and service steps must finish before invoking a
+	// driver command: its durable device effects cannot be undone by restoring
+	// the installation tree. An uncertain outcome must keep recovery usable.
+	if finalize != nil {
+		if err := finalize(); err != nil {
+			recoveryPath, saveErr := writeInstallRecovery(opts, log.path, err, backup, registration)
+			if saveErr != nil {
+				err = errors.Join(err, fmt.Errorf("cannot save recovery metadata: %w", saveErr))
+			}
+			details := "management programs and registration kept at " + opts.Root
+			if recoveryPath != "" {
+				details += "; recovery record: " + recoveryPath
+			}
+			// A fresh install has no previous files to back up.
+			if backup.dir != "" {
+				details += "; previous files backup: " + backup.dir
+			}
+			return log.fail(fmt.Errorf("%w: %w; %s", ErrInstallRecoveryRequired, err, details))
+		}
+	}
 	backup.discard()
 	registration.discard()
+	if len(pendingRecovery) > 0 || hasOrphanedInstallBackups(opts.Root) {
+		// The install itself succeeded; failing it now would misreport its
+		// state, so a cleanup problem is only logged.
+		if err := removeObsoleteInstallRecovery(opts.Root, pendingRecovery); err != nil {
+			opts.logf("warning: could not remove all obsolete install recovery data: %v", err)
+		} else {
+			opts.logf("removed obsolete install recovery data")
+		}
+	}
 	log.write("install completed")
 	opts.logf("installed chast %s to %s", opts.Version, opts.Root)
 	opts.logf("install log: %s", log.path)
@@ -291,7 +336,7 @@ func Uninstall(opts Options) error {
 		return log.fail(err)
 	}
 	opts.Root = root
-	lock, err := acquireInstallLock(root)
+	lock, err := acquireInstallTransactionLock(opts)
 	if err != nil {
 		return log.fail(err)
 	}
@@ -480,7 +525,7 @@ func snapshotFilesAt(paths []string, parent string) (*installBackup, error) {
 			return nil, fmt.Errorf("install target %s is not a regular file", original)
 		}
 		if backup.dir == "" {
-			dir, err := os.MkdirTemp(parent, ".chast-install-backup-")
+			dir, err := os.MkdirTemp(parent, installBackupPrefix)
 			if err != nil {
 				return nil, fmt.Errorf("create the install backup: %w", err)
 			}

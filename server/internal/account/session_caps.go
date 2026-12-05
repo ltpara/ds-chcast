@@ -63,7 +63,21 @@ func (s *Store) SessionPermissionCaps() (map[string]uint32, error) {
 func (s *Store) SetSessionPermissionCap(username string, ceiling uint32) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res, err := s.db.Exec(
+	tx, err := s.beginControlRoleMutation()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var userID string
+	var previous int64
+	err = tx.QueryRow(`SELECT id,session_permission_ceiling FROM users WHERE username=?`, strings.TrimSpace(username)).Scan(&userID, &previous)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrUnknownUser
+	}
+	if err != nil {
+		return err
+	}
+	res, err := tx.Exec(
 		`UPDATE users SET session_permission_ceiling = ? WHERE username = ?`,
 		int64(ceiling), strings.TrimSpace(username))
 	if err != nil {
@@ -76,18 +90,45 @@ func (s *Store) SetSessionPermissionCap(username string, ceiling uint32) error {
 	if affected == 0 {
 		return ErrUnknownUser
 	}
-	return nil
+	if uint32(previous) != ceiling {
+		if err := renewControlRoleSubjectEpochsTx(tx, userID); err != nil {
+			return err
+		}
+	}
+	// Lowering a cap must never be blocked by role-policy materialization;
+	// raising or removing one widens access and still fails closed.
+	if permissionCeilingNarrows(uint32(previous), ceiling) {
+		return s.commitNarrowingControlRoleMutation(tx, "session cap change for "+strings.TrimSpace(username))
+	}
+	return s.commitControlRoleMutation(tx)
+}
+
+// permissionCeilingNarrows reports whether next grants nothing previous did
+// not, using the zero-means-uncapped convention of the stored ceilings.
+func permissionCeilingNarrows(previous, next uint32) bool {
+	switch {
+	case next == 0:
+		return previous == 0
+	case previous == 0:
+		return true
+	default:
+		return next&^previous == 0
+	}
 }
 
 // accountPermissionCapLocked reads the account-wide ceiling for admission. A
 // missing or blank subject has no cap; the caller's policy check decides whether
 // that subject is allowed at all.
 func (s *Store) accountPermissionCapLocked(userID string) (uint32, error) {
+	return s.accountPermissionCap(s.db, userID)
+}
+
+func (s *Store) accountPermissionCap(query deviceAdmissionQuery, userID string) (uint32, error) {
 	if userID == "" {
 		return 0, nil
 	}
 	var ceiling int64
-	err := s.db.QueryRow(
+	err := query.QueryRow(
 		`SELECT session_permission_ceiling FROM users WHERE id = ?`, userID,
 	).Scan(&ceiling)
 	if errors.Is(err, sql.ErrNoRows) {

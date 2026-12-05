@@ -101,6 +101,56 @@ void codec_admission_rollback() {
           "failed admission leaks no pipelines or off-thread GPU resources");
 }
 
+void media_cleanup_observation() {
+    DesktopStreamPool pool;
+    auto state = std::make_shared<host_test::MediaState>();
+    std::string error;
+    auto subscribe = [&](HostRecordingOptions recording = {}) {
+        return pool.subscribe(L"cleanup", [state](std::string*) {
+            return std::make_unique<host_test::Capture>(state);
+        }, [state](ID3D11Device*, const EncoderConfig& config, std::string*) {
+            return std::make_unique<host_test::Encoder>(state, config);
+        }, &error, {}, kVideoCodecAll, {}, std::move(recording));
+    };
+    auto first = subscribe(), second = subscribe();
+    check(first && second, "two cleanup observers share a real display service");
+    frame(*first);
+    EncoderConfig config;
+    auto first_encoder = DesktopStreamPool::encoder(*first, config, &error);
+    const auto first_cleanup = DesktopStreamPool::observe_cleanup(*first);
+    const auto second_cleanup = DesktopStreamPool::observe_cleanup(*second);
+    check(!first_cleanup.complete(), "a live video subscriber is not reported retired");
+    first.reset();
+    check(!first_cleanup.complete() && first_cleanup.status().subscription_detached,
+          "a retained encoder reference keeps retired video cleanup pending");
+    first_encoder.reset();
+    check(first_cleanup.complete() && !first_cleanup.status().source_stop_required &&
+              state->capture_destroyed == 0,
+          "retiring one subscriber preserves the source still used by another viewer");
+    frame(*second);
+    second.reset();
+    check(second_cleanup.complete() && second_cleanup.status().source_thread_joined &&
+              state->capture_destroyed == 1 && state->encoder_created == state->encoder_destroyed,
+          "the last subscription reports completion only after source and encoder teardown");
+    check(first_cleanup.complete() && !first_cleanup.status().source_stop_required,
+          "another viewer's later departure cannot reopen completed cleanup evidence");
+
+    HostRecordingOptions recording;
+    recording.enabled = true;
+    recording.directory = "relative-unusable-recording-directory";
+    auto broken = subscribe(recording);
+    frame(*broken);
+    auto encoder = DesktopStreamPool::encoder(*broken, config, &error);
+    check(encoder != nullptr, "video remains usable while recording has an independent disk failure");
+    const auto broken_cleanup = DesktopStreamPool::observe_cleanup(*broken);
+    encoder.reset(); broken.reset();
+    const auto result = broken_cleanup.status();
+    check(result.subscription_detached && result.callbacks_drained && result.source_thread_joined &&
+              result.recording_required && !result.recording_finalized && !result.error.empty() &&
+              !broken_cleanup.complete(),
+          "recording failure survives source destruction and cannot become a completed media receipt");
+}
+
 void independent_cursor_sampling() {
     for (auto fps : {5u, 30u}) {
         DesktopStreamPool pool;
@@ -1330,6 +1380,7 @@ int main() {
         cpu_encoding_without_device();
         cpu_capture_pipeline();
         codec_admission_rollback();
+        media_cleanup_observation();
         cursor_only_wake();
         cursor_sink_while_full();
         DesktopStreamPool pool;

@@ -69,6 +69,46 @@ std::filesystem::path native_path(const std::string& utf8) {
     return std::filesystem::path(to_wide(utf8));
 }
 
+enum class ReplaceableRead { Ok, Missing, Failed };
+
+// Reads a file that its writer replaces atomically (temp file + rename, as the
+// agent does for the managed policy state and its `.control-policy` journal).
+// std::ifstream denies delete sharing, so any replace fails while it reads.
+// With full sharing a POSIX-semantics replace always succeeds; a plain
+// MoveFileEx replace can still fail during the short read and is retried by
+// its writer. Reads at most `limit` bytes; a longer file returns its first
+// `limit` bytes.
+ReplaceableRead read_replaceable_file(const std::filesystem::path& path, size_t limit,
+                                      std::string& out) {
+    out.clear();
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        const DWORD code = GetLastError();
+        return code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND
+            ? ReplaceableRead::Missing : ReplaceableRead::Failed;
+    }
+    bool ok = true;
+    char buffer[16 * 1024];
+    while (out.size() < limit) {
+        const DWORD wanted = static_cast<DWORD>((std::min)(sizeof(buffer), limit - out.size()));
+        DWORD got = 0;
+        if (!ReadFile(file, buffer, wanted, &got, nullptr)) {
+            ok = false;
+            break;
+        }
+        if (got == 0) break;
+        out.append(buffer, got);
+    }
+    CloseHandle(file);
+    if (!ok) {
+        out.clear();
+        return ReplaceableRead::Failed;
+    }
+    return ReplaceableRead::Ok;
+}
+
 bool is_machine_settings_target(const std::filesystem::path& target) {
     const std::string machine_path = machine_settings_path();
     if (machine_path.empty()) return false;
@@ -627,19 +667,18 @@ ManagedPolicyState read_managed_policy_state(const std::string& path) {
     if (path.empty()) {
         return state;
     }
-    std::ifstream in(native_path(path), std::ios::binary);
-    if (!in) {
-        std::error_code ec;
-        const bool exists = std::filesystem::exists(native_path(path), ec);
-        if (ec || exists) {
+    constexpr size_t kManagedPolicyStateMax = 256 * 1024;
+    std::string body;
+    switch (read_replaceable_file(native_path(path), kManagedPolicyStateMax + 1, body)) {
+        case ReplaceableRead::Ok:
+            break;
+        case ReplaceableRead::Missing:
+            return state;
+        case ReplaceableRead::Failed:
             state.readable = false;
-        }
-        return state;
+            return state;
     }
-    std::ostringstream text;
-    text << in.rdbuf();
-    const std::string body = text.str();
-    if (!json_object_complete(body)) {
+    if (body.size()>kManagedPolicyStateMax || !json_object_complete(body)) {
         state.readable = false;
         return state;
     }
@@ -676,6 +715,10 @@ ManagedPolicyState read_managed_policy_state(const std::string& path) {
     if (json_key_cursor(body, "updated_at_ms", cursor) &&
         json_int_at(body, cursor, updated_at_ms) && updated_at_ms >= 0) {
         state.updated_at_ms = updated_at_ms;
+    }
+    if (json_key_cursor(body,"control_policy",cursor) &&
+        (!json_string_at(body,cursor,state.control_policy) || state.control_policy.empty())) {
+        state.readable=false;
     }
     return state;
 }

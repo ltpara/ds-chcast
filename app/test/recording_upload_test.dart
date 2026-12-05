@@ -408,7 +408,10 @@ class _RecordingHarness {
   }
 
   Future<void> waitFor(bool Function() condition) async {
-    for (var i = 0; i < 60 && !condition(); i++) {
+    // Budget by real elapsed time, not a fixed poll count: file locks and
+    // JSON rewrites run on real I/O, and parallel test files share the disk.
+    final Stopwatch elapsed = Stopwatch()..start();
+    while (!condition() && elapsed.elapsed < const Duration(seconds: 20)) {
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 50)),
       );
@@ -441,6 +444,9 @@ class _RecordingHarness {
       final RecordingUploadWorkerLease? lease = probe?.lease;
       if (lease != null) {
         await tester.runAsync(() => lease.release());
+        // The worker's future continuation schedules retries after releasing
+        // this OS lock. Flush it before a test advances the fake retry clock.
+        await tester.pump();
         return;
       }
       await tester.runAsync(
@@ -515,6 +521,12 @@ class _ObservedRecordingUploadQueue extends RecordingUploadQueueStore {
   @override
   Future<void> remove(String jobId) async {
     await super.remove(jobId);
+    removeCount++;
+  }
+
+  @override
+  Future<void> completeUploaded(RecordingUploadJob job) async {
+    await super.completeUploaded(job);
     removeCount++;
   }
 }

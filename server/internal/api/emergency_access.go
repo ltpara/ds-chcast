@@ -15,6 +15,10 @@ import (
 
 const maxEmergencyReason = 512
 
+// emergencyControlRoleBypass marks an emergency grant in its audit detail:
+// Control Role limits were not evaluated; the device ceiling still applied.
+const emergencyControlRoleBypass = "control_roles=bypassed(break-glass)"
+
 type emergencyAccessRequest struct {
 	PeerID             string `json:"peer_id"`
 	ClientPublicKey    string `json:"client_public_key"`
@@ -33,9 +37,10 @@ type emergencyAccessResponse struct {
 }
 
 // issueEmergencyAccess grants one explicit management override for a managed
-// device. It bypasses the account allow list but not the permission ceiling:
-// the ticket is still short-lived, still passes host local authentication, and
-// the actor and stated reason are recorded as their own audit action.
+// device. It bypasses the account allow list and Control Roles but not the
+// device permission ceiling: the ticket is still short-lived, still passes host
+// local authentication, and the actor, stated reason and role bypass are
+// recorded as their own audit action.
 func (s *server) issueEmergencyAccess(w http.ResponseWriter, r *http.Request) {
 	if s.accessIssuer == nil {
 		writeError(w, http.StatusServiceUnavailable, "access tickets are not configured")
@@ -141,10 +146,14 @@ func (s *server) issueEmergencyAccess(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not mint the transport ticket")
 		return
 	}
+	// Break-glass by design: the "emergency:" subject is not an account, so no
+	// Control Role binding or host role scope applies to it. The marker keeps
+	// that bypass explicit in every record of the grant.
 	s.recordAudit(r, actor, account.AuditEmergencyAccess,
 		"granted emergency access to "+peerID+" policy "+
 			strconv.FormatUint(uint64(grant.policyVersion), 10)+" permissions "+
-			strconv.FormatUint(uint64(grant.permissions), 10)+" reason: "+reason, true)
+			strconv.FormatUint(uint64(grant.permissions), 10)+" "+emergencyControlRoleBypass+
+			" reason: "+reason, true)
 	resp.AccessTicket = s.accessTicketView(grant)
 	resp.TransportPunch = credentials.punch
 	resp.TransportRelay = credentials.relay

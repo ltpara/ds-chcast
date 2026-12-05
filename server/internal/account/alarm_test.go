@@ -25,6 +25,21 @@ func TestAccountMigrationsFromSchemaV28(t *testing.T) {
 		db.Close()
 		t.Fatal(err)
 	}
+	// A real v28 database already has v16 permission caps, v24 named-role tables and v26
+	// revisions. Seed those prerequisites instead of claiming v28 while
+	// omitting a catalogue that later additive migrations extend.
+	if err := applySessionPermissionCaps(db); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := applyNamedConsoleRoles(db); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := applyAdminRoleRevisions(db); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
 	if _, err := db.Exec(`INSERT INTO schema_migrations (version, name, applied_at)
 		VALUES (28, 'host recording upload owner binding', 0)`); err != nil {
 		db.Close()

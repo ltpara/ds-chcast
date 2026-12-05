@@ -274,6 +274,147 @@ void main() {
     },
   );
 
+  test(
+    'uploaded rollover segments keep their keys during repeated recovery',
+    () async {
+      final List<int> complete = <int>[
+        ..._box('ftyp', <int>[0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0]),
+        ..._box('mdat', <int>[1, 2, 3]),
+        ..._box('moov', <int>[4, 5]),
+      ];
+      final File base = File('${directory.path}/crashed.mp4')
+        ..writeAsBytesSync(complete);
+      File('${directory.path}/crashed-2.mp4').writeAsBytesSync(complete);
+      final File unfinished = File('${directory.path}/crashed-3.mp4')
+        ..writeAsBytesSync(_box('ftyp', <int>[1, 2, 3, 4]));
+      RecordingUploadQueueStore store = RecordingUploadQueueStore(
+        file: queueFile,
+      );
+      const String intentId = '7123456789abcdef0123456789abcdef';
+      await store.persistIntent(
+        RecordingUploadIntent(
+          id: intentId,
+          path: base.absolute.path,
+          server: 'https://example.test',
+          username: 'alice',
+          hostId: 'host-1',
+          peerId: 'host-1',
+          startedAtMs: 1000,
+        ),
+      );
+      await store.recoverIntents();
+      final List<RecordingUploadJob> first = await store.load();
+      expect(first, hasLength(2));
+      final Map<String, String> keys = <String, String>{
+        for (final RecordingUploadJob job in first) job.name: job.id,
+      };
+      expect(keys['crashed.mp4'], intentId);
+      expect(keys.values.toSet(), hasLength(2));
+      for (final RecordingUploadJob job in first) {
+        await store.remove(job.id);
+      }
+      // A new store represents a process restart after the upload succeeded.
+      store = RecordingUploadQueueStore(file: queueFile);
+      await store.recoverIntents();
+      final List<RecordingUploadJob> second = await store.load();
+      expect(<String, String>{
+        for (final RecordingUploadJob job in second) job.name: job.id,
+      }, keys);
+      expect(await store.loadIntents(), hasLength(1));
+      for (final RecordingUploadJob job in second) {
+        await store.remove(job.id);
+      }
+      unfinished.writeAsBytesSync(complete);
+      await store.recoverIntents();
+      final List<RecordingUploadJob> finished = await store.load();
+      expect(finished, hasLength(3));
+      expect(
+        finished.map((RecordingUploadJob job) => job.id).toSet(),
+        hasLength(3),
+      );
+      for (final RecordingUploadJob job in finished.where(
+        (job) => keys.containsKey(job.name),
+      )) {
+        expect(job.id, keys[job.name]);
+      }
+      expect(await store.loadIntents(), isEmpty);
+    },
+  );
+
+  test(
+    'older queued segment IDs and completion receipts survive recovery',
+    () async {
+      final List<int> complete = <int>[
+        ..._box('ftyp', <int>[1, 2, 3, 4]),
+        ..._box('mdat', <int>[1, 2, 3]),
+        ..._box('moov', <int>[4, 5]),
+      ];
+      final File base = File('${directory.path}/legacy.mp4')
+        ..writeAsBytesSync(complete);
+      final File segment = File('${directory.path}/legacy-2.mp4')
+        ..writeAsBytesSync(complete);
+      File(
+        '${directory.path}/legacy-3.mp4',
+      ).writeAsBytesSync(_box('ftyp', <int>[1, 2, 3, 4]));
+      final RecordingUploadQueueStore store = RecordingUploadQueueStore(
+        file: queueFile,
+      );
+      const String intentId = '9123456789abcdef0123456789abcdef';
+      const String oldId = 'a123456789abcdef0123456789abcdef';
+      const String uploadId = 'b123456789abcdef0123456789abcdef';
+      await store.persistIntent(
+        RecordingUploadIntent(
+          id: intentId,
+          path: base.absolute.path,
+          server: 'https://example.test',
+          username: 'alice',
+          hostId: 'host-1',
+          peerId: 'host-1',
+          startedAtMs: 1000,
+        ),
+      );
+      final FileStat stat = segment.statSync();
+      final RecordingUploadJob oldJob = RecordingUploadJob(
+        id: oldId,
+        path: segment.absolute.path,
+        server: 'https://example.test',
+        username: 'alice',
+        hostId: 'host-1',
+        peerId: 'host-1',
+        startedAtMs: 1000,
+        endedAtMs: stat.modified.millisecondsSinceEpoch,
+        fileSize: stat.size,
+        fileModifiedAtMs: stat.modified.millisecondsSinceEpoch,
+        uploadId: uploadId,
+      );
+      await store.enqueue(oldJob);
+      await store.recoverIntents();
+      final RecordingUploadJob adopted = (await store.load()).singleWhere(
+        (job) => job.name == 'legacy-2.mp4',
+      );
+      expect(adopted.id, oldId);
+      expect(adopted.uploadId, uploadId);
+      expect(
+        (await store.loadIntents()).single.segmentIds['legacy-2.mp4'],
+        oldId,
+      );
+      await store.completeUploaded(adopted);
+      // Simulate a surviving queue file after the completion receipt is durable.
+      await store.enqueue(oldJob);
+      final RecordingUploadQueueStore restarted = RecordingUploadQueueStore(
+        file: queueFile,
+      );
+      await restarted.recoverIntents();
+      expect((await restarted.load()).map((job) => job.name), <String>[
+        'legacy.mp4',
+      ]);
+      final RecordingUploadIntent retained =
+          (await restarted.loadIntents()).single;
+      expect(retained.completedSegmentIds, contains(oldId));
+      expect(retained.segmentIds['legacy-2.mp4'], oldId);
+    },
+  );
+
   test('only structurally finalized MP4 files are recoverable', () async {
     final File complete = File('${directory.path}/complete.mp4')
       ..writeAsBytesSync(<int>[

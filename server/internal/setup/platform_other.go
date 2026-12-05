@@ -47,6 +47,12 @@ func (backup *installRegistrationBackup) restore() error { return nil }
 
 func (backup *installRegistrationBackup) discard() {}
 
+func (backup *installRegistrationBackup) recoveryRecord() any { return nil }
+
+func (backup *installRegistrationBackup) relocate(root string) error { return nil }
+
+func preparePlatformFinalization(opts Options) (func() error, error) { return nil, nil }
+
 func platformInstall(opts Options, payloadBytes int64) error {
 	return errors.New("the chast installer supports Windows only")
 }
@@ -57,7 +63,11 @@ func platformUninstall(opts Options) error {
 
 type installLock struct{}
 
-func acquireInstallLock(root string) (*installLock, error) { return &installLock{}, nil }
+func acquireInstallLock(root string, machine bool) (*installLock, error) { return &installLock{}, nil }
+
+func acquireInstallTransactionLock(opts Options) (*installLock, error) {
+	return acquireInstallLock(opts.Root, opts.Machine)
+}
 
 func (lock *installLock) close() {}
 
