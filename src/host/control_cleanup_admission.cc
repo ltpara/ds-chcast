@@ -1,0 +1,968 @@
+#include "chast/control_cleanup_admission.h"
+#include "chast/control_cleanup_directory_borrow.h"
+#include "block_input_owner.h"
+
+#include <algorithm>
+#include <condition_variable>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <atomic>
+
+namespace chast {
+namespace {
+using Kind = ControlCleanupResourceKind;
+using Bytes = std::vector<uint8_t>;
+constexpr Kind application_kinds[] = {Kind::BlockInput, Kind::Clipboard, Kind::ClipboardStaging,
+    Kind::Media, Kind::FileReceive, Kind::FileSource, Kind::Recording, Kind::Elevation,
+    Kind::Display, Kind::Wallpaper, Kind::Power};
+uint64_t resource_id(Kind kind) {
+    return kind == Kind::Transport ? 1 : kind == Kind::Input ? 2 : 16 + static_cast<uint8_t>(kind);
+}
+Error failure(const std::string& error) {
+    return Error(Status::Unavailable, error.empty() ? "durable cleanup operation failed" : error);
+}
+bool application_kind(Kind kind) {
+    return std::find(std::begin(application_kinds), std::end(application_kinds), kind) != std::end(application_kinds);
+}
+void number(Bytes& data, uint64_t value) {
+    for (size_t i = 0; i != 8; ++i) data.push_back(static_cast<uint8_t>(value >> (8 * i)));
+}
+Bytes transport_evidence(const QuicTransportCleanupStatus& s) {
+    Bytes b{'C', 'T', 'P', '1'};
+    for (bool v : {s.started, s.permissions_closed, s.connection_closed, s.callbacks_drained,
+            s.streams_closed, s.graceful_shutdown_observed}) b.push_back(v);
+    number(b, s.pending_sends); number(b, s.pending_send_bytes); number(b, s.pending_datagrams);
+    return b;
+}
+const ControlCleanupSession* find_session(const std::vector<ControlCleanupSession>& sessions, const std::string& id) {
+    const auto found = std::find_if(sessions.begin(), sessions.end(), [&](const auto& s) { return s.context.session_id == id; });
+    return found == sessions.end() ? nullptr : &*found;
+}
+}
+
+struct ControlCleanupAdmission::Impl {
+    std::shared_ptr<ControlCleanupJournal> journal;
+    ControlCleanupContext context;
+    mutable std::mutex mutex;
+    std::shared_ptr<ControlCleanupInputJournal> input;
+    bool application_started = false, retiring = false, done = false;
+    bool input_observed = false, transport_observed = false;
+    InputCleanupStatus input_status;
+    QuicTransportCleanupStatus transport_status;
+    std::function<InputCleanupStatus()> input_retry;
+    std::map<Kind, std::function<ControlCleanupProof()>> proofs;
+    std::map<Kind, ControlCleanupProof> completed;
+    struct PowerOwner {
+        std::shared_ptr<ControlCleanupPowerJournal> journal;
+        std::shared_ptr<ISessionPowerRequest> backend;
+        std::shared_ptr<ISessionPowerRequest> rejected;
+        bool protocol_failed = false;
+    };
+    std::map<uint64_t, PowerOwner> power_owners;
+    struct BlockOwner { std::shared_ptr<ControlCleanupBlockInputJournal> journal; std::shared_ptr<BlockInputOwner> backend; };
+    std::map<uint64_t, BlockOwner> block_owners;
+    struct WallpaperBase : std::enable_shared_from_this<WallpaperBase> {
+        std::shared_ptr<ControlCleanupWallpaperJournal> journal;
+        std::shared_ptr<IObservedWallpaperRemoval> backend, rejected;
+        std::shared_ptr<IControlCleanupWallpaperLeaseOwner> shared_owner;
+        std::mutex mutex;
+        std::atomic<bool> scheduled{false}, protocol_failed{false};
+        std::shared_ptr<IObservedWallpaperRemoval> original() { std::lock_guard lock(mutex); return backend; }
+        bool retain(std::shared_ptr<IObservedWallpaperRemoval> value) {
+            std::lock_guard lock(mutex);
+            if (backend || !journal->bind_original()) return false;
+            backend = std::move(value); return true;
+        }
+        bool accept(const std::shared_ptr<IObservedWallpaperRemoval>& value, std::string* error) {
+            std::lock_guard lock(mutex);
+            if (value && value != backend) {
+                rejected = value; protocol_failed = true;
+                if (error) *error = "wallpaper factory returned a backend not retained by its original admission"; return false;
+            }
+            return true;
+        }
+        bool attach(const std::shared_ptr<IControlCleanupWallpaperLeaseOwner>& owner) {
+            std::lock_guard lock(mutex);
+            if (shared_owner || owner->baseline_backend() != backend || owner->baseline_journal() != journal) return false;
+            shared_owner = owner; return true;
+        }
+        void close() { const auto value = original(); if (value) value->close_admission(); }
+        void retry() {
+            std::shared_ptr<IObservedWallpaperRemoval> value; std::shared_ptr<IControlCleanupWallpaperLeaseOwner> scope;
+            { std::lock_guard lock(mutex); value = backend; scope = shared_owner; }
+            std::string error;
+            if (!value) { if (!protocol_failed) journal->retire_unused(&error); return; }
+            if (scope) { journal->complete_retirement(scope->poll_baseline_cleanup(), &error); return; }
+            // A failed factory may have changed the desktop without publishing
+            // any lease. Keep that original backend on an independent runner.
+            if (!scheduled.exchange(true)) {
+                try { std::thread([self = shared_from_this(), value] {
+                    try { std::string failure; self->journal->complete_retirement(value->durable_cleanup(), &failure); } catch (...) {}
+                    self->scheduled = false;
+                }).detach(); } catch (...) { scheduled = false; }
+            }
+        }
+    };
+    std::map<uint64_t, std::shared_ptr<WallpaperBase>> wallpaper_bases;
+    struct WallpaperLease { std::shared_ptr<ControlCleanupWallpaperLeaseJournal> journal; std::shared_ptr<IControlCleanupWallpaperLeaseOwner> backend; };
+    std::map<uint64_t, WallpaperLease> wallpaper_leases;
+    template<class Journal, class Backend>
+    struct FileResourceOwner : std::enable_shared_from_this<FileResourceOwner<Journal, Backend>> {
+        Kind kind = Kind::ClipboardStaging;
+        std::shared_ptr<Journal> journal;
+        std::shared_ptr<Backend> backend, rejected;
+        std::mutex mutex;
+        std::atomic<bool> scheduled{false}, protocol_failed{false};
+        std::shared_ptr<Backend> original() { std::lock_guard lock(mutex); return backend; }
+        bool retain(std::shared_ptr<Backend> value) {
+            std::lock_guard lock(mutex);
+            if (!value || backend || !journal->bind_original()) return false;
+            backend = std::move(value); return true;
+        }
+        bool accept(const std::shared_ptr<Backend>& value, std::string* error) {
+            std::lock_guard lock(mutex);
+            if (value && value != backend) {
+                rejected = value; protocol_failed = true;
+                if (error) *error = "file/directory factory returned a backend not retained by its original admission"; return false;
+            }
+            return true;
+        }
+        void close() { std::lock_guard lock(mutex); if (backend) backend->close_admission(); }
+        void retry() {
+            std::shared_ptr<Backend> value;
+            { std::lock_guard lock(mutex); value = backend; }
+            std::string error;
+            if (!value) { journal->retire_unused(&error); return; }
+            // Filesystem calls may block. One retained runner per original
+            // owner leaves other admissions and resources free to recover.
+            if (!scheduled.exchange(true)) {
+                try { std::thread([self = this->shared_from_this(), value] {
+                    try { std::string failure; self->journal->complete_retirement(value->cleanup(), &failure); } catch (...) {}
+                    self->scheduled = false;
+                }).detach(); } catch (...) { scheduled = false; }
+            }
+        }
+    };
+    using DirectoryOwner = FileResourceOwner<ControlCleanupDirectoryJournal, IObservedDirectory>;
+    using FileOwner = FileResourceOwner<ControlCleanupFileJournal, IObservedFileObject>;
+    using AccessOwner = FileResourceOwner<ControlCleanupFileAccessJournal, IObservedFileAccess>;
+    using AccessScopeOwner = FileResourceOwner<ControlCleanupFileAccessScopeJournal, IObservedFileAccessScope>;
+    std::map<uint64_t, std::shared_ptr<DirectoryOwner>> directories;
+    std::map<uint64_t, std::shared_ptr<FileOwner>> files;
+    std::map<uint64_t, std::shared_ptr<AccessOwner>> accesses;
+    std::map<uint64_t, std::shared_ptr<AccessScopeOwner>> access_scopes;
+    std::map<uint64_t, uint64_t> access_scope_restores;
+    std::map<uint64_t, std::pair<Kind, std::shared_ptr<ControlCleanupDirectoryBorrowJournal>>> borrows;
+    std::map<uint64_t, std::pair<Kind, std::shared_ptr<ControlCleanupBarrierJournal>>> barriers;
+    struct ReceiveOwner : std::enable_shared_from_this<ReceiveOwner> {
+        std::shared_ptr<ControlCleanupReceiveJournal> journal;
+        std::atomic<bool> scheduled{false};
+        void retry() {
+            if (journal->verified()) return;
+            if (!scheduled.exchange(true)) { try { std::thread([self = shared_from_this()] {
+                try { self->journal->retry_original(); } catch (...) {} self->scheduled = false;
+            }).detach(); } catch (...) { scheduled = false; } }
+            std::string error; journal->poll(&error);
+        }
+    };
+    std::map<uint64_t, std::shared_ptr<ReceiveOwner>> receives;
+    struct SourceOwner : std::enable_shared_from_this<SourceOwner> {
+        std::shared_ptr<ControlCleanupSourceJournal> journal;
+        std::atomic<bool> scheduled{false};
+        void retry() {
+            if (journal->verified()) return;
+            if (!scheduled.exchange(true)) { try { std::thread([self = shared_from_this()] {
+                try { std::string error; self->journal->retry(&error); } catch (...) {} self->scheduled = false;
+            }).detach(); } catch (...) { scheduled = false; } }
+        }
+    };
+    std::map<uint64_t, std::shared_ptr<SourceOwner>> sources;
+    bool wallpaper_attempted = false, wallpaper_baseline_attempted = false;
+    bool block_attempted = false;
+    bool power_attempted = false;
+    uint64_t next_resource_id = 64;
+    template<class Journal, class Observer>
+    bool bind_tree_parent(const std::weak_ptr<ControlCleanupAdmission>& admission, const std::shared_ptr<Journal>& child,
+        Observer& observer, const std::shared_ptr<ControlCleanupDirectoryJournal>& parent, Kind kind, DirectoryChildKind child_kind, std::string* error) {
+        if (!parent) return true;
+        const auto found = std::find_if(directories.begin(), directories.end(), [&](const auto& pair) { return pair.second->journal == parent && pair.second->kind == kind; });
+        if (found == directories.end() || next_resource_id == UINT64_MAX) { if (error) *error = "child resource has no original parent in this admission/scope"; return false; }
+        const auto parent_owner = found->second; const auto backend = parent_owner->original();
+        auto lease = ControlCleanupDirectoryBorrowJournal::allocate(journal, context, next_resource_id++, kind, parent->resource_id(), parent->object_id(),
+            {child->resource_id(), child->object_id(), child_kind}, error);
+        if (!lease || !child->attach_parent_plan(lease)) return false;
+        borrows.emplace(lease->resource_id(), std::make_pair(kind, lease));
+        if (!backend || !backend->watch_borrow(lease) || !parent->register_borrow(lease)) { if (error) *error = "original parent cannot register this child lease"; return false; }
+        observer.borrow_parent = [admission, parent_owner, parent, child, lease, child_kind](std::string* error) {
+            const auto owner = admission.lock(); if (!owner) return std::shared_ptr<IOriginalDirectoryBorrow>{};
+            { std::lock_guard lock(owner->impl_->mutex); if (owner->impl_->retiring) return std::shared_ptr<IOriginalDirectoryBorrow>{}; }
+            DirectoryBorrowObserver o; o.resource = lease->resource_id(); o.object = lease->object_id(); o.parent_resource = parent->resource_id();
+            o.child = {child->resource_id(), child->object_id(), child_kind};
+            o.prepare = [parent, lease](const auto& binding) { return parent->authorize_borrow(binding) && lease->prepare(binding); };
+            o.complete = [child, lease](const auto& binding) { return child->native_verified() && lease->complete(binding); };
+            const auto original = parent_owner->original();
+            auto borrow = original ? original->borrow_child(std::move(o), error) : std::shared_ptr<IOriginalDirectoryBorrow>{};
+            if (borrow && !child->attach_parent(borrow)) { borrow->finish(nullptr); if (error) *error = "child journal did not retain its original parent borrow"; return std::shared_ptr<IOriginalDirectoryBorrow>{}; }
+            return borrow;
+        };
+        return true;
+    }
+
+    bool reconcile(std::string* error) {
+        return !journal->requires_reopen() || journal->reconcile(error);
+    }
+};
+ControlCleanupAdmission::ControlCleanupAdmission(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+ControlCleanupAdmission::~ControlCleanupAdmission() = default;
+const ControlCleanupContext& ControlCleanupAdmission::context() const { return impl_->context; }
+
+Error ControlCleanupAdmission::prepare(bool use_input) {
+    std::lock_guard lock(impl_->mutex);
+    std::string error;
+    if (!impl_->journal->begin(impl_->context, &error)) return failure(error);
+    const auto prepare = [&](Kind kind, Bytes data) {
+        return impl_->journal->prepare(impl_->context.session_id, resource_id(kind), kind, data, &error);
+    };
+    if (!prepare(Kind::Transport, {'C', 'T', 'S', '1'})) return failure(error);
+    if (use_input) {
+        impl_->input = ControlCleanupInputJournal::create(impl_->journal, impl_->context, resource_id(Kind::Input), &error);
+        if (!impl_->input) return failure(error);
+    } else if (!prepare(Kind::Input, {'C', 'I', 'P', '1'})) return failure(error);
+    for (const auto kind : application_kinds)
+        if (!prepare(kind, {'C', 'S', 'P', '1', static_cast<uint8_t>(kind)})) return failure(error);
+    return Error::success();
+}
+InputSideEffectObserver ControlCleanupAdmission::input_observer() {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->input ? impl_->input->observer() : InputSideEffectObserver{};
+}
+Error ControlCleanupAdmission::begin_application() {
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->retiring || impl_->application_started) return failure("application scope is already begun or retiring");
+    std::string error;
+    if (!impl_->reconcile(&error)) return failure(error);
+    // Publish every potential scope before the first power/wallpaper/media or
+    // control call. A partial failure authorizes none of those calls.
+    for (const auto kind : application_kinds)
+        if (!impl_->journal->effect_intent(impl_->context.session_id, resource_id(kind), 1,
+                {'C', 'S', 'I', '1', static_cast<uint8_t>(kind)}, &error)) return failure(error);
+    impl_->application_started = true;
+    return Error::success();
+}
+Error ControlCleanupAdmission::begin_cleanup() {
+    std::lock_guard lock(impl_->mutex);
+    impl_->retiring = true;
+    std::string error;
+    for (const auto& [id, receive] : impl_->receives) receive->journal->close_admission();
+    for (const auto& [id, source] : impl_->sources) source->journal->close_admission();
+    for (const auto& [id, directory] : impl_->directories) directory->close();
+    for (const auto& [id, file] : impl_->files) file->close();
+    for (const auto& [id, access] : impl_->accesses) access->close();
+    for (const auto& [id, scope] : impl_->access_scopes) scope->close();
+    for (const auto& [id, barrier] : impl_->barriers) barrier.second->seal();
+    for (const auto& [id, directory] : impl_->directories)
+        if (!directory->journal->begin_retirement(&error)) return failure(error);
+    for (const auto& [id, file] : impl_->files)
+        if (!file->journal->begin_retirement(&error)) return failure(error);
+    for (const auto& [id, access] : impl_->accesses)
+        if (!access->journal->begin_retirement(&error)) return failure(error);
+    for (const auto& [id, scope] : impl_->access_scopes)
+        if (!scope->journal->begin_retirement(&error)) return failure(error);
+    for (const auto& [id, source] : impl_->sources)
+        if (!source->journal->begin_retirement(&error)) return failure(error);
+    for (const auto& [id, lease] : impl_->wallpaper_leases) if (lease.backend) lease.backend->close_admission();
+    for (const auto& [id, base] : impl_->wallpaper_bases) {
+        base->close(); if (!base->journal->begin_retirement(&error)) return failure(error);
+    }
+    // Close the actual owner's ordinary gate before retiring its record,
+    // including a retained thread whose preparation has not published yet.
+    for (const auto& [id, block] : impl_->block_owners) {
+        if (block.backend) block.backend->durable_cleanup();
+        if (!block.journal->begin_retirement(&error)) return failure(error);
+    }
+    if (!impl_->reconcile(&error)) return failure(error);
+    const auto sessions = impl_->journal->sessions();
+    const auto session = find_session(sessions, impl_->context.session_id);
+    if (!session) return Error::success(); // preparation never published a session
+    if (session->context != impl_->context) return failure("cleanup owner context changed");
+    for (const auto& resource : session->resources) {
+        if (impl_->receives.contains(resource.id)) continue; // save the original digest observation before retiring its logical resource
+        if (impl_->sources.contains(resource.id)) continue;
+        if (impl_->barriers.contains(resource.id)) continue; // pending original membership must reconcile before retirement
+        if (impl_->borrows.contains(resource.id)) continue; // original child proof settles logical leases
+        if (impl_->access_scopes.contains(resource.id)||impl_->access_scope_restores.contains(resource.id)) continue;
+        if (const auto access = impl_->accesses.find(resource.id); access != impl_->accesses.end()) {
+            if (!access->second->journal->begin_retirement(&error)) return failure(error); continue;
+        }
+        if (const auto file = impl_->files.find(resource.id); file != impl_->files.end()) {
+            if (!file->second->journal->begin_retirement(&error)) return failure(error); continue;
+        }
+        if (const auto directory = impl_->directories.find(resource.id); directory != impl_->directories.end()) {
+            if (!directory->second->journal->begin_retirement(&error)) return failure(error); continue;
+        }
+        if (const auto base = impl_->wallpaper_bases.find(resource.id); base != impl_->wallpaper_bases.end()) {
+            if (!base->second->journal->begin_retirement(&error)) return failure(error); continue;
+        }
+        if (const auto lease = impl_->wallpaper_leases.find(resource.id); lease != impl_->wallpaper_leases.end()) {
+            if (!lease->second.journal->begin_retirement(&error)) return failure(error); continue;
+        }
+        if (const auto block = impl_->block_owners.find(resource.id); block != impl_->block_owners.end()) {
+            if (!block->second.journal->begin_retirement(&error)) return failure(error);
+            continue;
+        }
+        if (const auto power = impl_->power_owners.find(resource.id); power != impl_->power_owners.end()) {
+            if (!power->second.journal->begin_retirement(&error)) return failure(error);
+            continue;
+        }
+        if (resource.kind == Kind::Input && impl_->input &&
+            (resource.disposition == ControlCleanupDisposition::Open || resource.disposition == ControlCleanupDisposition::Retiring)) {
+            if (!impl_->input->begin_retirement(&error)) return failure(error);
+            continue;
+        }
+        if (resource.disposition != ControlCleanupDisposition::Open) continue;
+        const bool ok = impl_->journal->retire(impl_->context.session_id, resource.id, &error);
+        if (!ok) return failure(error);
+    }
+    return Error::success();
+}
+Error ControlCleanupAdmission::observe_cleanup(const InputCleanupStatus& input, const QuicTransportCleanupStatus& transport) {
+    {
+        std::lock_guard lock(impl_->mutex);
+        // Once complete, freeze the original owner's observations. A later
+        // connection can neither reset nor settle this owner's proof.
+        if (!impl_->input_observed || !impl_->input_status.complete()) impl_->input_status = input;
+        if (!impl_->transport_observed || !impl_->transport_status.complete()) impl_->transport_status = transport;
+        impl_->input_observed = impl_->transport_observed = true;
+    }
+    const auto begun = begin_cleanup();
+    return begun.ok() ? retry() : begun;
+}
+bool ControlCleanupAdmission::attach_resource_proof(Kind kind, std::function<ControlCleanupProof()> read) {
+    if (!application_kind(kind) || !read) return false;
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->application_started || impl_->proofs.contains(kind) || impl_->completed.contains(kind)) return false;
+    impl_->proofs.emplace(kind, std::move(read));
+    return true;
+}
+bool ControlCleanupAdmission::prepare_power_request(bool keep_display, PowerRequestObserver& observer, std::string* error) {
+    observer = {};
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->application_started || impl_->retiring || impl_->power_attempted || impl_->next_resource_id == UINT64_MAX) {
+        if (error) *error = "power object cannot be prepared outside its original application scope";
+        return false;
+    }
+    impl_->power_attempted = true;
+    const auto id = impl_->next_resource_id++;
+    auto power = ControlCleanupPowerJournal::allocate(impl_->journal, impl_->context, id, keep_display, error);
+    if (!power) return false;
+    impl_->power_owners.emplace(id, Impl::PowerOwner{power, {}}); // retain before the first object journal write
+    if (!power->publish_preparation(error)) return false;
+    observer = power->observer();
+    const std::weak_ptr<ControlCleanupAdmission> original = shared_from_this();
+    observer.retain_original = [original, id](std::shared_ptr<ISessionPowerRequest> backend) {
+        const auto owner = original.lock(); if (!owner || !backend) return false;
+        std::lock_guard lock(owner->impl_->mutex);
+        const auto found = owner->impl_->power_owners.find(id);
+        if (owner->impl_->retiring || found == owner->impl_->power_owners.end() || found->second.backend || !found->second.journal->bind_original()) return false;
+        found->second.backend = std::move(backend); return true;
+    };
+    return true;
+}
+bool ControlCleanupAdmission::accept_power_request(const std::shared_ptr<ISessionPowerRequest>& request, std::string* error) {
+    std::lock_guard lock(impl_->mutex);
+    if (error) error->clear();
+    if (!impl_->power_attempted || impl_->power_owners.size() != 1) {
+        if (error) *error = "power factory has no original object preparation";
+        return false;
+    }
+    auto& owner = impl_->power_owners.begin()->second;
+    if (request && request != owner.backend) {
+        owner.protocol_failed = true; owner.rejected = request;
+        if (error) *error = "power factory returned an object that was not retained by this admission";
+        return false;
+    }
+    return true;
+}
+bool ControlCleanupAdmission::prepare_block_input(BlockInputObserver& observer, std::string* error) {
+    observer = {}; std::lock_guard lock(impl_->mutex);
+    if (!impl_->application_started || impl_->retiring || impl_->block_attempted || impl_->next_resource_id == UINT64_MAX) {
+        if (error) *error = "input-block object cannot be prepared outside its original application scope"; return false;
+    }
+    impl_->block_attempted = true; const auto id = impl_->next_resource_id++;
+    auto block = ControlCleanupBlockInputJournal::allocate(impl_->journal, impl_->context, id, error);
+    if (!block) return false;
+    impl_->block_owners.emplace(id, Impl::BlockOwner{block, {}});
+    observer = block->observer(); const std::weak_ptr<ControlCleanupAdmission> original = shared_from_this();
+    observer.retain_original = [original, id](std::shared_ptr<BlockInputOwner> backend) {
+        const auto owner = original.lock(); if (!owner || !backend) return false;
+        std::lock_guard lock(owner->impl_->mutex); const auto found = owner->impl_->block_owners.find(id);
+        if (owner->impl_->retiring || found == owner->impl_->block_owners.end() || found->second.backend || !found->second.journal->bind_original()) return false;
+        found->second.backend = std::move(backend); return true;
+    };
+    return true;
+}
+void ControlCleanupAdmission::retain_input_cleanup(std::function<InputCleanupStatus()> retry) {
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->input_retry) impl_->input_retry = std::move(retry);
+}
+bool ControlCleanupAdmission::prepare_wallpaper_lease(std::shared_ptr<ControlCleanupWallpaperLeaseJournal>& journal,
+    std::function<bool(std::shared_ptr<IControlCleanupWallpaperLeaseOwner>)>& retain, std::string* error) {
+    journal.reset(); retain = {}; std::lock_guard lock(impl_->mutex);
+    if (!impl_->application_started || impl_->retiring || impl_->wallpaper_attempted || impl_->next_resource_id == UINT64_MAX) {
+        if (error) *error = "wallpaper lease cannot be prepared outside its original application scope"; return false;
+    }
+    impl_->wallpaper_attempted = true; const auto id = impl_->next_resource_id++;
+    auto lease = ControlCleanupWallpaperLeaseJournal::allocate(impl_->journal, impl_->context, id, error); if (!lease) return false;
+    impl_->wallpaper_leases.emplace(id, Impl::WallpaperLease{lease, {}}); journal = lease;
+    const std::weak_ptr<ControlCleanupAdmission> original = shared_from_this();
+    retain = [original, id](auto backend) {
+        const auto owner = original.lock(); if (!owner || !backend) return false;
+        std::lock_guard lock(owner->impl_->mutex); const auto lease = owner->impl_->wallpaper_leases.find(id);
+        if (owner->impl_->retiring || lease == owner->impl_->wallpaper_leases.end() || lease->second.backend ||
+            backend->lease_journal() != lease->second.journal || !lease->second.journal->bind_original()) return false;
+        lease->second.backend = backend;
+        for (const auto& [base_id, base] : owner->impl_->wallpaper_bases)
+            if (base->journal == backend->baseline_journal()) base->attach(backend);
+        return true;
+    };
+    return true;
+}
+bool ControlCleanupAdmission::prepare_wallpaper_baseline(WallpaperObserver& observer,
+    std::shared_ptr<ControlCleanupWallpaperJournal>& journal, std::string* error) {
+    observer = {}; journal.reset(); std::lock_guard lock(impl_->mutex);
+    if (!impl_->application_started || !impl_->wallpaper_attempted || impl_->retiring || impl_->wallpaper_baseline_attempted || impl_->next_resource_id == UINT64_MAX) {
+        if (error) *error = "wallpaper baseline has no new original lease/application scope"; return false;
+    }
+    impl_->wallpaper_baseline_attempted = true; const auto id = impl_->next_resource_id++;
+    auto base = std::make_shared<Impl::WallpaperBase>();
+    base->journal = ControlCleanupWallpaperJournal::allocate(impl_->journal, impl_->context, id, error); if (!base->journal) return false;
+    impl_->wallpaper_bases.emplace(id, base); journal = base->journal; observer = journal->observer();
+    const std::weak_ptr<ControlCleanupAdmission> original = shared_from_this();
+    observer.retain_original = [original, id](auto backend) {
+        const auto owner = original.lock(); if (!owner || !backend) return false;
+        std::lock_guard lock(owner->impl_->mutex); const auto base = owner->impl_->wallpaper_bases.find(id);
+        return !owner->impl_->retiring && base != owner->impl_->wallpaper_bases.end() && base->second->retain(std::move(backend));
+    };
+    return true;
+}
+bool ControlCleanupAdmission::accept_wallpaper_baseline(const std::shared_ptr<ControlCleanupWallpaperJournal>& journal,
+    const std::shared_ptr<IObservedWallpaperRemoval>& backend, std::string* error) {
+    std::lock_guard lock(impl_->mutex);
+    for (const auto& [id, base] : impl_->wallpaper_bases) if (base->journal == journal) return base->accept(backend, error);
+    if (error) *error = "wallpaper factory has no original baseline allocation"; return false;
+}
+bool ControlCleanupAdmission::prepare_cleanup_barrier(Kind kind, uint64_t generation, std::function<CleanupBarrierProof()> reader,
+    std::shared_ptr<ControlCleanupBarrierJournal>& barrier, std::string* error) {
+    barrier.reset(); if (error) error->clear(); std::lock_guard lock(impl_->mutex);
+    if (!impl_->application_started || impl_->retiring || impl_->next_resource_id == UINT64_MAX) {
+        if (error) *error = "lifetime barrier needs its original active admission"; return false;
+    }
+    const auto id = impl_->next_resource_id++;
+    barrier = ControlCleanupBarrierJournal::allocate(impl_->journal, impl_->context, id, kind, generation, std::move(reader), error);
+    if (!barrier) return false; impl_->barriers.emplace(id, std::make_pair(kind, barrier)); return barrier->prepare(error);
+}
+bool ControlCleanupAdmission::prepare_directory(Kind kind, DirectoryObserver& observer,
+    std::shared_ptr<ControlCleanupDirectoryJournal>& journal, std::string* error, const std::shared_ptr<ControlCleanupDirectoryJournal>& parent,
+    const std::shared_ptr<ControlCleanupBarrierJournal>& barrier, const std::wstring& child_name) {
+    observer = {}; journal.reset(); if (error) error->clear(); std::lock_guard lock(impl_->mutex);
+    if (!impl_->application_started || impl_->retiring || impl_->next_resource_id == UINT64_MAX ||
+        (kind != Kind::ClipboardStaging && kind != Kind::FileReceive && kind != Kind::FileSource) ||
+        (!child_name.empty() && (!parent || !valid_file_object_leaf(child_name)))) {
+        if (error) *error = "directory object needs its live original file/staging application scope"; return false;
+    }
+    const auto id = impl_->next_resource_id++;
+    auto directory = std::make_shared<Impl::DirectoryOwner>(); directory->kind = kind;
+    directory->journal = ControlCleanupDirectoryJournal::allocate(impl_->journal, impl_->context, id, kind, error);
+    if (!directory->journal) return false;
+    impl_->directories.emplace(id, directory); journal = directory->journal;
+    if (barrier && (std::none_of(impl_->barriers.begin(), impl_->barriers.end(), [&](const auto& p) { return p.second.first == kind && p.second.second == barrier; }) ||
+        !journal->attach_cleanup_barrier(barrier, error))) { if (error && error->empty()) *error = "directory barrier is not owned by this admission"; return false; }
+    observer = journal->observer();
+    const std::weak_ptr<ControlCleanupAdmission> original = shared_from_this();
+    observer.retain_original = [original, id](auto backend) {
+        const auto owner = original.lock(); if (!owner || !backend) return false;
+        std::lock_guard lock(owner->impl_->mutex); const auto directory = owner->impl_->directories.find(id);
+        return !owner->impl_->retiring && directory != owner->impl_->directories.end() && directory->second->retain(std::move(backend));
+    };
+    if (!impl_->bind_tree_parent(shared_from_this(), journal, observer, parent, kind, DirectoryChildKind::Directory, error)) return false;
+    if (!child_name.empty()) {
+        if (!journal->name_child(child_name, error)) return false;
+        observer.child_name = child_name;
+    }
+    return true;
+}
+bool ControlCleanupAdmission::accept_directory(const std::shared_ptr<ControlCleanupDirectoryJournal>& journal,
+    const std::shared_ptr<IObservedDirectory>& backend, std::string* error) {
+    if (error) error->clear(); std::lock_guard lock(impl_->mutex);
+    for (const auto& [id, directory] : impl_->directories) if (directory->journal == journal) return directory->accept(backend, error);
+    if (error) *error = "directory factory has no original object allocation"; return false;
+}
+bool ControlCleanupAdmission::prepare_file_object(Kind kind, FileObjectMode mode, FileObjectObserver& observer,
+    std::shared_ptr<ControlCleanupFileJournal>& journal, std::string* error, const std::shared_ptr<ControlCleanupDirectoryJournal>& parent,
+    const std::shared_ptr<ControlCleanupBarrierJournal>& barrier) {
+    observer = {}; journal.reset(); if (error) error->clear(); std::lock_guard lock(impl_->mutex);
+    if (!impl_->application_started || impl_->retiring || impl_->next_resource_id == UINT64_MAX || (mode == FileObjectMode::Staging && (!parent || !barrier))) {
+        if (error) *error = "file object needs its live original application scope"; return false;
+    }
+    const auto id = impl_->next_resource_id++;
+    auto file = std::make_shared<Impl::FileOwner>(); file->kind = kind;
+    file->journal = ControlCleanupFileJournal::allocate(impl_->journal, impl_->context, id, kind, mode, error); if (!file->journal) return false;
+    impl_->files.emplace(id, file); journal = file->journal;
+    if (barrier && (std::none_of(impl_->barriers.begin(), impl_->barriers.end(), [&](const auto& p) { return p.second.first == kind && p.second.second == barrier; }) ||
+        !journal->attach_cleanup_barrier(barrier, error))) { if (error && error->empty()) *error = "file barrier is not owned by this admission"; return false; }
+    observer = journal->observer();
+    const std::weak_ptr<ControlCleanupAdmission> original = shared_from_this();
+    observer.retain_original = [original, id](auto backend) {
+        const auto owner = original.lock(); if (!owner || !backend) return false;
+        std::lock_guard lock(owner->impl_->mutex); const auto file = owner->impl_->files.find(id);
+        return !owner->impl_->retiring && file != owner->impl_->files.end() && file->second->retain(std::move(backend));
+    };
+    return impl_->bind_tree_parent(shared_from_this(), journal, observer, parent, kind, DirectoryChildKind::File, error);
+}
+bool ControlCleanupAdmission::accept_file_object(const std::shared_ptr<ControlCleanupFileJournal>& journal,
+    const std::shared_ptr<IObservedFileObject>& backend, std::string* error) {
+    if (error) error->clear(); std::lock_guard lock(impl_->mutex);
+    for (const auto& [id, file] : impl_->files) if (file->journal == journal) return file->accept(backend, error);
+    if (error) *error = "file factory has no original object allocation"; return false;
+}
+bool ControlCleanupAdmission::prepare_file_access(FileAccessObserver& observer, std::shared_ptr<ControlCleanupFileAccessJournal>& journal, std::string* error) {
+    observer = {}; journal.reset(); if (error) error->clear(); std::lock_guard lock(impl_->mutex);
+    if (!impl_->application_started || impl_->retiring || impl_->next_resource_id == UINT64_MAX) {
+        if (error) *error = "file access requires its original live source application"; return false;
+    }
+    const auto id = impl_->next_resource_id++; auto access = std::make_shared<Impl::AccessOwner>(); access->kind = Kind::FileSource;
+    access->journal = ControlCleanupFileAccessJournal::allocate(impl_->journal, impl_->context, id, error); if (!access->journal) return false;
+    impl_->accesses.emplace(id, access); journal = access->journal; observer = journal->observer();
+    const std::weak_ptr<ControlCleanupAdmission> original = shared_from_this();
+    observer.retain_original = [original, id](auto backend) {
+        const auto owner = original.lock(); if (!owner || !backend) return false;
+        std::lock_guard lock(owner->impl_->mutex); const auto access = owner->impl_->accesses.find(id);
+        return !owner->impl_->retiring && access != owner->impl_->accesses.end() && access->second->retain(std::move(backend));
+    }; return true;
+}
+bool ControlCleanupAdmission::accept_file_access(const std::shared_ptr<ControlCleanupFileAccessJournal>& journal,
+    const std::shared_ptr<IObservedFileAccess>& backend, std::string* error) {
+    if (error) error->clear(); std::lock_guard lock(impl_->mutex);
+    for (const auto& [id, access] : impl_->accesses) if (access->journal == journal) return access->accept(backend, error);
+    if (error) *error = "access factory has no original token owner allocation"; return false;
+}
+std::shared_ptr<IOriginalFileAccessBorrow> ControlCleanupAdmission::borrow_file_access(const std::shared_ptr<ControlCleanupFileAccessJournal>& journal,
+    const std::shared_ptr<IObservedFileAccess>& backend, const std::shared_ptr<ControlCleanupBarrierJournal>& barrier, std::string* error) {
+    if (error) error->clear();
+    {
+        std::lock_guard lock(impl_->mutex);
+        if (!journal || !backend || !barrier || !impl_->application_started || impl_->retiring ||
+            !barrier->belongs_to(impl_->journal, impl_->context, Kind::FileSource) ||
+            std::none_of(impl_->barriers.begin(), impl_->barriers.end(), [&](const auto& p) { return p.second.second == barrier; }) ||
+            std::none_of(impl_->accesses.begin(), impl_->accesses.end(), [&](const auto& p) { return p.second->journal == journal && p.second->original() == backend; })) {
+            if (error) *error = "access call lacks its original admission, token owner and source barrier"; return {};
+        }
+        if (!barrier->register_original({journal->resource_id(), journal->object_id(), CleanupBarrierMemberKind::Access}, error) ||
+            !journal->register_call(barrier, error)) return {};
+    }
+    FileAccessBorrowObserver observer; observer.call = barrier->reference(); observer.exit_evidence = [barrier] { return barrier->evidence(); };
+    // Native identity queries run outside the admission lock; retirement closes
+    // this original owner's gate while unrelated resources keep making progress.
+    return backend->borrow_call(std::move(observer), error);
+}
+bool ControlCleanupAdmission::prepare_file_access_scope(const std::shared_ptr<IOriginalFileAccessBorrow>& borrow,FileAccessScopeObserver& observer,
+    std::shared_ptr<ControlCleanupFileAccessScopeJournal>& journal,std::string* error){
+    observer={};journal.reset();if(error)error->clear();std::lock_guard lock(impl_->mutex);
+    if(!borrow||!borrow->ready()||!impl_->application_started||impl_->retiring||impl_->next_resource_id>UINT64_MAX-2)return false;
+    std::shared_ptr<Impl::AccessOwner> parent;
+    for(const auto& [id,access]:impl_->accesses){const auto original=access->original();if(original&&original->owns_borrow(borrow)){parent=access;break;}}
+    const auto barrier=impl_->barriers.find(borrow->binding().call.resource);
+    if(!parent||barrier==impl_->barriers.end()||barrier->second.first!=Kind::FileSource||barrier->second.second->reference()!=borrow->binding().call){if(error)*error="scope has no original token borrow and call barrier";return false;}
+    FileAccessScopeBinding binding;binding.resource=impl_->next_resource_id++;binding.restore_resource=impl_->next_resource_id++;binding.borrow=borrow->binding();
+    binding.mode=parent->journal->default_process()?FileAccessScopeMode::Process:FileAccessScopeMode::Impersonation;
+    auto owner=std::make_shared<Impl::AccessScopeOwner>();owner->kind=Kind::FileSource;
+    owner->journal=ControlCleanupFileAccessScopeJournal::allocate(impl_->journal,impl_->context,binding,error);if(!owner->journal)return false;
+    impl_->access_scopes.emplace(binding.resource,owner);impl_->access_scope_restores.emplace(binding.restore_resource,binding.resource);journal=owner->journal;
+    if(!barrier->second.second->register_original({binding.resource,journal->object_id(),CleanupBarrierMemberKind::AccessScope},error)||
+        !parent->journal->register_scope(journal,error)||!borrow->attach_scope(journal)){if(error&&error->empty())*error="original scope association was not acknowledged";return false;}
+    observer=journal->observer();const auto original=weak_from_this();const auto id=binding.resource;
+    observer.retain_original=[original,id](auto backend){const auto admission=original.lock();if(!admission||!backend)return false;std::lock_guard lock(admission->impl_->mutex);
+        const auto found=admission->impl_->access_scopes.find(id);return !admission->impl_->retiring&&found!=admission->impl_->access_scopes.end()&&found->second->retain(std::move(backend));};return true;
+}
+bool ControlCleanupAdmission::accept_file_access_scope(const std::shared_ptr<ControlCleanupFileAccessScopeJournal>& journal,
+    const std::shared_ptr<IObservedFileAccessScope>& backend,std::string* error){if(error)error->clear();std::lock_guard lock(impl_->mutex);
+    for(const auto& [id,scope]:impl_->access_scopes)if(scope->journal==journal)return scope->accept(backend,error);if(error)*error="scope factory has no original allocation";return false;}
+bool ControlCleanupAdmission::prepare_file_source(const FileSourceRequest& request,const FileAccessScopeUse& use,FileObjectObserver& observer,
+    std::shared_ptr<ControlCleanupFileJournal>& file,FileSourceObserver& source_observer,std::shared_ptr<ControlCleanupSourceJournal>& source,std::string* error){
+    observer={};file.reset();source_observer={};source.reset();if(error)error->clear();std::lock_guard lock(impl_->mutex);
+    const auto scope=impl_->access_scopes.find(use.preparation().binding.resource);
+    const auto barrier=impl_->barriers.find(use.preparation().binding.borrow.call.resource);
+    if(!use.ready()||!impl_->application_started||impl_->retiring||impl_->next_resource_id>UINT64_MAX-2||scope==impl_->access_scopes.end()||
+        scope->second->journal->binding()!=use.preparation().binding||barrier==impl_->barriers.end()||barrier->second.first!=Kind::FileSource||
+        barrier->second.second->reference()!=use.preparation().binding.borrow.call){if(error)*error="source lacks its active original admission/access/call";return false;}
+    auto native=std::make_shared<Impl::FileOwner>();native->kind=Kind::FileSource;const auto id=impl_->next_resource_id++;
+    native->journal=ControlCleanupFileJournal::allocate(impl_->journal,impl_->context,id,Kind::FileSource,FileObjectMode::Source,error);if(!native->journal)return false;
+    impl_->files.emplace(id,native);file=native->journal;
+    FileSourceBinding binding;binding.resource=impl_->next_resource_id++;binding.file_resource=id;binding.file_object=file->object_id();binding.request=request;
+    binding.access=use.preparation();binding.barrier=barrier->second.second->reference();
+    auto logical=std::make_shared<Impl::SourceOwner>();logical->journal=ControlCleanupSourceJournal::allocate(impl_->journal,impl_->context,binding,error);if(!logical->journal)return false;
+    source=logical->journal;impl_->sources.emplace(source->binding().resource,logical);
+    if(!barrier->second.second->register_original({source->binding().resource,source->binding().object,CleanupBarrierMemberKind::SourceReader},error)||
+        !file->attach_cleanup_barrier(barrier->second.second,error)||!source->prepare_binding(error)||!file->attach_source(source,use,error))return false;
+    observer=file->observer();const auto original=weak_from_this();
+    observer.retain_original=[original,id](auto backend){const auto owner=original.lock();if(!owner||!backend)return false;std::lock_guard lock(owner->impl_->mutex);
+        const auto found=owner->impl_->files.find(id);return !owner->impl_->retiring&&found!=owner->impl_->files.end()&&found->second->retain(std::move(backend));};
+    source_observer=source->observer();
+    source_observer.accept_file=[original,file](const auto& backend,auto* error){const auto owner=original.lock();return owner&&owner->accept_file_object(file,backend,error);};
+    source_observer.native_evidence=[file,binding=source->binding()](auto& out,auto* error){return file->source_evidence(binding,out,error);};
+    source_observer.native_verified=[file]{return file->native_verified();};return true;
+}
+bool ControlCleanupAdmission::prepare_staging_receive(const FileReceiveOfferBinding& offer, const std::shared_ptr<ControlCleanupDirectoryJournal>& parent,
+    const std::shared_ptr<ControlCleanupBarrierJournal>& barrier, FileObjectObserver& file_observer, std::shared_ptr<ControlCleanupFileJournal>& file,
+    FileReceiveObserver& observer, std::shared_ptr<ControlCleanupReceiveJournal>& receive, std::string* error, bool sidecar_required,
+    FileObjectApiProvider sidecar_api, const std::shared_ptr<ControlCleanupDirectoryJournal>& sidecar_parent) {
+    observer = {}; receive.reset(); file_observer = {}; file.reset();
+    if (!parent || !barrier || (sidecar_required && !sidecar_parent) || !offer.transfer_id || offer.size > INT64_MAX || offer.generation.size() != 32 ||
+        !std::all_of(offer.generation.begin(), offer.generation.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }) || !valid_file_object_leaf(offer.final_leaf)) {
+        if (error) *error = "staging receive needs its original parent/barrier and exact safe offer"; return false;
+    }
+    if (!prepare_file_object(Kind::ClipboardStaging, FileObjectMode::Staging, file_observer, file, error, parent, barrier)) return false;
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->retiring || impl_->next_resource_id == UINT64_MAX || std::any_of(impl_->receives.begin(), impl_->receives.end(), [&](const auto& p) {
+        const auto& original = p.second->journal->binding().offer; return original.transfer_id == offer.transfer_id && original.generation == offer.generation;
+    })) { if (error) *error = "original staging receive is closed or already allocated for this transfer/generation"; return false; }
+    FileReceiveBinding binding; binding.resource = impl_->next_resource_id++; binding.object = generate_control_cleanup_id();
+    binding.file_resource = file->resource_id(); binding.file_object = file->object_id(); binding.offer = offer; binding.barrier = barrier->reference(); binding.sidecar_required = sidecar_required;
+    auto owner = std::make_shared<Impl::ReceiveOwner>(); owner->journal = ControlCleanupReceiveJournal::allocate(impl_->journal, impl_->context, binding, error);
+    if (!owner->journal) return false; impl_->receives.emplace(binding.resource, owner); receive = owner->journal;
+    if (!file->attach_receive(receive, error)) return false;
+    file_observer.receive_binding = binding; observer.binding = binding;
+    observer.retain_original = [receive](auto observation) { return receive->retain_original(std::move(observation)); };
+    observer.confirm_digest = [receive](auto size, const auto& digest, auto error) { return receive->confirm_digest(size, digest, error); };
+    observer.confirm_checkpoint = [receive, file](const auto& checkpoint, auto error) { return receive->confirm_checkpoint(checkpoint, file, error); };
+    observer.checkpoint_confirmed = [receive](const auto& checkpoint) { Bytes proof; return receive->checkpoint_evidence(checkpoint, proof); };
+    struct SidecarState { std::mutex mutex; std::shared_ptr<ControlCleanupFileJournal> file; };
+    const auto sidecar_state = std::make_shared<SidecarState>();
+    observer.file_verified = [file, sidecar_state] { std::shared_ptr<ControlCleanupFileJournal> sidecar;
+        { std::lock_guard lock(sidecar_state->mutex); sidecar = sidecar_state->file; } return file->verified() && (!sidecar || sidecar->verified()); };
+    observer.file_opened = [file] { return file->native_opened(); };
+    const auto original = weak_from_this(); observer.accept_file = [original, file](const auto& backend, auto error) {
+        const auto admission = original.lock(); return admission && admission->accept_file_object(file, backend, error);
+    };
+    if (sidecar_required) observer.ensure_sidecar = [original, file, receive, sidecar_parent, barrier, sidecar_state, sidecar_api](const auto& payload, auto error) {
+        const auto admission = original.lock(); FileReceiveSidecarBinding binding;
+        if (!admission || !admission->accept_file_object(file, payload, error) || !file->sidecar_source(binding, error)) return false;
+        FileObjectObserver observer; std::shared_ptr<ControlCleanupFileJournal> sidecar;
+        const bool prepared = admission->prepare_file_object(Kind::ClipboardStaging, FileObjectMode::Staging, observer, sidecar, error, sidecar_parent, barrier);
+        { std::lock_guard lock(sidecar_state->mutex); sidecar_state->file = sidecar; }
+        if (!prepared || !sidecar->attach_sidecar(receive, file, binding, error)) return false;
+        observer.sidecar_binding = binding; Bytes bytes;
+        if (!encode_file_receive_sidecar(binding, bytes, error)) return false;
+        auto backend = create_observed_child_file_object(FileObjectMode::Staging, L"", std::move(observer), error, sidecar_api);
+        const auto native_error = error ? *error : std::string{}; std::string accepted_error;
+        if (!admission->accept_file_object(sidecar, backend, &accepted_error) || !backend || !backend->ready()) {
+            if (error) *error = !accepted_error.empty() ? accepted_error : !native_error.empty() ? native_error : "original sidecar creation remains pending"; return false;
+        }
+        size_t written = 0;
+        if (!backend->write(bytes, written, error) || written != bytes.size() || !backend->flush(error)) {
+            if (error && error->empty()) *error = "original sidecar metadata Write/Flush is unconfirmed"; return false;
+        }
+        return receive->confirm_sidecar(sidecar, error);
+    };
+    return receive->prepare(error);
+}
+Error ControlCleanupAdmission::retry() {
+    std::map<Kind, std::function<ControlCleanupProof()>> readers;
+    std::function<InputCleanupStatus()> input_retry;
+    std::map<uint64_t, Impl::PowerOwner> powers;
+    std::map<uint64_t, Impl::BlockOwner> blocks;
+    std::map<uint64_t, std::shared_ptr<Impl::WallpaperBase>> wallpaper_bases;
+    std::map<uint64_t, Impl::WallpaperLease> wallpaper_leases;
+    std::map<uint64_t, std::shared_ptr<Impl::DirectoryOwner>> directories;
+    std::map<uint64_t, std::shared_ptr<Impl::FileOwner>> files;
+    std::map<uint64_t, std::shared_ptr<Impl::AccessOwner>> accesses;
+    std::map<uint64_t, std::shared_ptr<Impl::AccessScopeOwner>> access_scopes;
+    std::map<uint64_t, std::pair<Kind, std::shared_ptr<ControlCleanupBarrierJournal>>> barriers;
+    std::map<uint64_t, std::shared_ptr<Impl::ReceiveOwner>> receives;
+    std::map<uint64_t, std::shared_ptr<Impl::SourceOwner>> sources;
+    {
+        std::lock_guard lock(impl_->mutex);
+        if (!impl_->retiring || impl_->done) return Error::success();
+        readers = impl_->proofs;
+        powers = impl_->power_owners;
+        blocks = impl_->block_owners;
+        wallpaper_bases = impl_->wallpaper_bases; wallpaper_leases = impl_->wallpaper_leases;
+        directories = impl_->directories;
+        files = impl_->files;
+        accesses = impl_->accesses;
+        access_scopes = impl_->access_scopes;
+        barriers = impl_->barriers;
+        receives = impl_->receives;
+        sources = impl_->sources;
+        if (impl_->input_observed && !impl_->input_status.complete() && impl_->input_status.thread_joined)
+            input_retry = impl_->input_retry;
+    }
+    for (const auto& [id, receive] : receives) receive->retry();
+    for (const auto& [id, source] : sources) source->retry();
+    for (const auto& [id, barrier] : barriers) { std::string error; barrier.second->poll(&error); }
+    for (const auto& [id, directory] : directories)
+        if (!directory->journal->verified()) { try { directory->retry(); } catch (...) {} }
+    for (const auto& [id, file] : files)
+        if (!file->journal->verified()) { try { file->retry(); } catch (...) {} }
+    for (const auto& [id, access] : accesses)
+        if (!access->journal->verified()) { try { access->retry(); } catch (...) {} }
+    for(const auto& [id,scope]:access_scopes)if(!scope->journal->verified()){try{scope->retry();}catch(...){}}
+    for (const auto& [id, base] : wallpaper_bases) {
+        if (!base->journal->verified()) { try { base->retry(); } catch (...) {} }
+    }
+    for (const auto& [id, lease] : wallpaper_leases) {
+        if (lease.journal->verified()) continue;
+        try { std::string error;
+            if (lease.backend) lease.journal->complete_retirement(lease.backend->cleanup(), &error);
+            else lease.journal->retire_unused(&error);
+        } catch (...) {}
+    }
+    if (input_retry) {
+        try { const auto status = input_retry(); std::lock_guard lock(impl_->mutex); impl_->input_status = status; }
+        catch (...) {} // preserve the last actual status
+    }
+    for (const auto& [id, power] : powers) {
+        if (power.journal->verified()) continue;
+        try {
+            std::string error;
+            if (power.backend) power.journal->complete_retirement(power.backend->cleanup(), &error);
+            else if (!power.protocol_failed) power.journal->retire_unused(&error);
+        } catch (...) {} // original object and its unknown API outcomes remain retained
+    }
+    for (const auto& [id, block] : blocks) {
+        if (block.journal->verified()) continue;
+        try { std::string error;
+            if (block.backend) block.journal->complete_retirement(block.backend->durable_cleanup(), &error);
+            else block.journal->retire_unused(&error);
+        } catch (...) {} // keep the original thread and its unresolved outcome
+    }
+    std::map<Kind, ControlCleanupProof> observed;
+    for (const auto& [kind, read] : readers) {
+        try {
+            auto proof = read();
+            if (proof.observed && proof.complete && !proof.evidence.empty()) observed.emplace(kind, std::move(proof));
+        } catch (...) {} // backend cannot turn an exception into successful cleanup
+    }
+    const auto begun = begin_cleanup();
+    if (!begun.ok()) return begun;
+    std::lock_guard lock(impl_->mutex);
+    for (auto& [kind, proof] : observed) {
+        impl_->completed.try_emplace(kind, std::move(proof));
+        impl_->proofs.erase(kind);
+    }
+    std::string error;
+    if (!impl_->reconcile(&error)) return failure(error);
+    const auto sessions = impl_->journal->sessions();
+    const auto session = find_session(sessions, impl_->context.session_id);
+    if (!session) { impl_->done = true; return Error::success(); }
+    if (session->context != impl_->context) return failure("cleanup context does not match the admitted owner");
+    if (session->ended) { impl_->done = session->verified(); return Error::success(); }
+    bool all = true;
+    for (const auto& resource : session->resources) {
+        if (resource.disposition == ControlCleanupDisposition::Verified) continue;
+        if (resource.id >= 64) {
+            if (impl_->receives.contains(resource.id)) { all = false; continue; }
+            if (impl_->sources.contains(resource.id)) { all = false; continue; }
+            if (impl_->accesses.contains(resource.id) && resource.kind == Kind::FileSource) { all = false; continue; }
+            if((impl_->access_scopes.contains(resource.id)||impl_->access_scope_restores.contains(resource.id))&&resource.kind==Kind::FileSource){all=false;continue;}
+            if (const auto barrier = impl_->barriers.find(resource.id); barrier != impl_->barriers.end() && barrier->second.first == resource.kind) { all = false; continue; }
+            if (const auto borrow = impl_->borrows.find(resource.id); borrow != impl_->borrows.end() && borrow->second.first == resource.kind) { all = false; continue; }
+            if (const auto file = impl_->files.find(resource.id); file != impl_->files.end() && file->second->kind == resource.kind) {
+                all = false; continue;
+            }
+            if (const auto directory = impl_->directories.find(resource.id); directory != impl_->directories.end() && directory->second->kind == resource.kind) {
+                all = false; continue;
+            }
+            if (resource.kind == Kind::Wallpaper && (impl_->wallpaper_bases.contains(resource.id) || impl_->wallpaper_leases.contains(resource.id))) {
+                all = false; continue;
+            }
+            const auto block = impl_->block_owners.find(resource.id);
+            if (block != impl_->block_owners.end() && resource.kind == Kind::BlockInput) { all = false; continue; }
+            const auto power = impl_->power_owners.find(resource.id);
+            if (power == impl_->power_owners.end() || resource.kind != Kind::Power)
+                return failure("an actual resource has no original typed cleanup owner");
+            // Aggregate application scope evidence must never resolve this object.
+            all = false; continue;
+        }
+        if (resource.disposition != ControlCleanupDisposition::Retiring) { all = false; continue; }
+        Bytes proof;
+        if (resource.kind == Kind::Transport) {
+            if (impl_->transport_observed && impl_->transport_status.complete()) proof = transport_evidence(impl_->transport_status);
+        } else if (resource.kind == Kind::Input) {
+            if (!impl_->input_observed || !impl_->input_status.complete()) { all = false; continue; }
+            if (impl_->input) {
+                if (!impl_->input->complete_retirement(impl_->input_status, &error)) return failure(error);
+                continue;
+            }
+            // This original owner never created an injector; the observed
+            // QUIC stop barrier still has to prove no pre-admission input.
+            if (!resource.effect_pending && resource.effect_sequence == 0) proof = {'C', 'I', 'N', '1'};
+        } else if (!impl_->application_started) {
+            // begin_application never returned success, so no application
+            // backend was permitted to run, even if scope intent published.
+            proof = {'C', 'S', 'N', '1', static_cast<uint8_t>(resource.kind)};
+        } else if (resource.kind == Kind::Wallpaper && impl_->wallpaper_attempted) {
+            bool settled = true; Bytes data{'C', 'W', 'T', '2'};
+            number(data, impl_->wallpaper_bases.size());
+            for (const auto& [id, base] : impl_->wallpaper_bases) {
+                if (base->protocol_failed || !base->journal->verified()) settled = false;
+                number(data, id); const auto& nonce = base->journal->object_id(); data.insert(data.end(), nonce.begin(), nonce.end());
+            }
+            number(data, impl_->wallpaper_leases.size());
+            for (const auto& [id, lease] : impl_->wallpaper_leases) {
+                if (!lease.journal->verified()) settled = false;
+                number(data, id); const auto& nonce = lease.journal->lease_id(); data.insert(data.end(), nonce.begin(), nonce.end());
+            }
+            if (settled) proof = std::move(data);
+        } else if (resource.kind == Kind::BlockInput && impl_->block_attempted) {
+            bool settled = true; Bytes data{'C', 'B', 'S', '2'};
+            for (const auto& [id, block] : impl_->block_owners) {
+                if (!block.journal->verified()) settled = false;
+                number(data, id); const auto& object = block.journal->object_id(); data.insert(data.end(), object.begin(), object.end());
+            }
+            if (settled) proof = std::move(data);
+        } else if (resource.kind == Kind::Power && impl_->power_attempted) {
+            bool settled = true; Bytes data{'C', 'P', 'S', '2'};
+            for (const auto& [id, power] : impl_->power_owners) {
+                if (power.protocol_failed || !power.journal->verified()) settled = false;
+                number(data, id); const auto& object = power.journal->object_id(); data.insert(data.end(), object.begin(), object.end());
+            }
+            if (settled) proof = std::move(data);
+        } else if (const auto found = impl_->completed.find(resource.kind); found != impl_->completed.end()) {
+            Bytes data{'C', 'D', 'T', '1', static_cast<uint8_t>(resource.kind)};
+            size_t count = 0, file_count = 0, borrow_count = 0, barrier_count = 0, receive_count = 0, access_count = 0; bool settled = true;
+            for (const auto& [id, directory] : impl_->directories) if (directory->kind == resource.kind) ++count;
+            for (const auto& [id, file] : impl_->files) if (file->kind == resource.kind) ++file_count;
+            for (const auto& [id, borrow] : impl_->borrows) if (borrow.first == resource.kind) ++borrow_count;
+            for (const auto& [id, barrier] : impl_->barriers) if (barrier.first == resource.kind) ++barrier_count;
+            if (resource.kind == Kind::ClipboardStaging) receive_count = impl_->receives.size();
+            if (resource.kind == Kind::FileSource) access_count = impl_->accesses.size();
+            if (file_count) data = {'C', 'F', 'T', '1', static_cast<uint8_t>(resource.kind)};
+            if (borrow_count) data = {'C', 'T', 'T', '1', static_cast<uint8_t>(resource.kind)};
+            if (barrier_count) data = {'C', 'T', 'T', '2', static_cast<uint8_t>(resource.kind)};
+            if (receive_count) data = {'C', 'T', 'T', '3', static_cast<uint8_t>(resource.kind)};
+            if (access_count) data = {'C', 'S', 'T', '1', static_cast<uint8_t>(resource.kind)};
+            if(resource.kind==Kind::FileSource&&!impl_->access_scopes.empty())data={'C','S','T','2',static_cast<uint8_t>(resource.kind)};
+            if(resource.kind==Kind::FileSource&&!impl_->sources.empty())data={'C','S','T','3',static_cast<uint8_t>(resource.kind)};
+            if (!count && !file_count && !borrow_count && !barrier_count && !access_count) proof = found->second.evidence;
+            else {
+                number(data, count);
+                for (const auto& [id, directory] : impl_->directories) if (directory->kind == resource.kind) {
+                    if (directory->protocol_failed || !directory->journal->verified()) settled = false;
+                    number(data, id); const auto& nonce = directory->journal->object_id(); data.insert(data.end(), nonce.begin(), nonce.end());
+                }
+                if (file_count || borrow_count || barrier_count || access_count) {
+                    number(data, file_count);
+                    for (const auto& [id, file] : impl_->files) if (file->kind == resource.kind) {
+                        if (file->protocol_failed || !file->journal->verified()) settled = false;
+                        number(data, id); const auto& nonce = file->journal->object_id(); data.insert(data.end(), nonce.begin(), nonce.end());
+                    }
+                }
+                if (borrow_count || barrier_count) {
+                    number(data, borrow_count);
+                    for (const auto& [id, borrow] : impl_->borrows) if (borrow.first == resource.kind) {
+                        if (!borrow.second->verified()) settled = false; number(data, id); const auto& nonce = borrow.second->object_id(); data.insert(data.end(), nonce.begin(), nonce.end());
+                    }
+                }
+                if (barrier_count) {
+                    number(data, barrier_count);
+                    for (const auto& [id, barrier] : impl_->barriers) if (barrier.first == resource.kind) {
+                        if (!barrier.second->verified()) settled = false; number(data, id); const auto nonce = barrier.second->reference().object; data.insert(data.end(), nonce.begin(), nonce.end());
+                    }
+                }
+                if (receive_count) { number(data, receive_count); for (const auto& [id, receive] : impl_->receives) {
+                    if (!receive->journal->verified()) settled = false; number(data, id); const auto& nonce = receive->journal->binding().object; data.insert(data.end(), nonce.begin(), nonce.end());
+                } }
+                if (access_count) { number(data, access_count); for (const auto& [id, access] : impl_->accesses) {
+                    if (access->protocol_failed || !access->journal->verified()) settled = false;
+                    number(data, id); const auto& nonce = access->journal->object_id(); data.insert(data.end(), nonce.begin(), nonce.end());
+                } }
+                if(resource.kind==Kind::FileSource&&!impl_->access_scopes.empty()){number(data,impl_->access_scopes.size());for(const auto& [id,scope]:impl_->access_scopes){
+                    if(scope->protocol_failed||!scope->journal->verified())settled=false;number(data,id);const auto& binding=scope->journal->binding();
+                    data.insert(data.end(),binding.object.begin(),binding.object.end());number(data,binding.restore_resource);data.insert(data.end(),binding.restore_object.begin(),binding.restore_object.end());}}
+                if(resource.kind==Kind::FileSource&&!impl_->sources.empty()){number(data,impl_->sources.size());for(const auto& [id,source]:impl_->sources){
+                    if(!source->journal->verified())settled=false;number(data,id);const auto& binding=source->journal->binding();data.insert(data.end(),binding.object.begin(),binding.object.end());}}
+                number(data, found->second.evidence.size()); data.insert(data.end(), found->second.evidence.begin(), found->second.evidence.end());
+                if (settled) proof = std::move(data);
+            }
+        }
+        if (proof.empty()) { all = false; continue; }
+        if (resource.effect_pending &&
+            !impl_->journal->effect_result(impl_->context.session_id, resource.id, resource.effect_sequence,
+                {'C', 'S', 'R', '1', static_cast<uint8_t>(resource.kind)}, &error)) return failure(error);
+        if (!impl_->journal->verify(impl_->context.session_id, resource.id, proof, &error)) return failure(error);
+    }
+    if (all) {
+        if (!impl_->journal->end(impl_->context.session_id, &error)) return failure(error);
+        impl_->done = true;
+    }
+    return Error::success();
+}
+bool ControlCleanupAdmission::verified() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->done;
+}
+
+struct ControlCleanupCoordinator::Impl {
+    std::shared_ptr<ControlCleanupJournal> journal;
+    mutable std::mutex mutex;
+    std::mutex admission_mutex;
+    std::condition_variable wake;
+    bool stopping = false;
+    std::vector<std::shared_ptr<ControlCleanupAdmission>> owners;
+    std::thread worker;
+};
+ControlCleanupCoordinator::ControlCleanupCoordinator(std::shared_ptr<ControlCleanupJournal> journal)
+    : impl_(std::make_unique<Impl>()) {
+    impl_->journal = std::move(journal);
+    impl_->worker = std::thread([this] {
+        std::unique_lock lock(impl_->mutex);
+        while (!impl_->stopping) {
+            impl_->wake.wait_for(lock, std::chrono::seconds(1), [&] { return impl_->stopping; });
+            if (impl_->stopping) break;
+            lock.unlock();
+            try { retry(); } catch (...) {} // allocation/backend failure leaves durable owners retained
+            lock.lock();
+        }
+    });
+}
+ControlCleanupCoordinator::~ControlCleanupCoordinator() {
+    { std::lock_guard lock(impl_->mutex); impl_->stopping = true; }
+    impl_->wake.notify_all();
+    if (impl_->worker.joinable()) impl_->worker.join();
+    // Disk evidence remains intact when the producer exits with unresolved
+    // resources. Destruction never fabricates a recovered/verified outcome.
+}
+QuicAdmissionResult ControlCleanupCoordinator::prepare(const ControlCleanupContext& context, bool input) {
+    std::lock_guard admission_lock(impl_->admission_mutex);
+    if (!impl_->journal) return {{}, failure("trusted cleanup journal is unavailable")};
+    std::string error;
+    if (impl_->journal->requires_reopen() && !impl_->journal->reconcile(&error)) return {{}, failure(error)};
+    const auto sessions = impl_->journal->sessions();
+    std::lock_guard lock(impl_->mutex);
+    for (const auto& session : sessions) {
+        if (session.verified()) continue;
+        const auto found = std::find_if(impl_->owners.begin(), impl_->owners.end(), [&](const auto& owner) {
+            return owner->context() == session.context;
+        });
+        if (found == impl_->owners.end()) return {{}, failure("an earlier cleanup owner requires trusted recovery")};
+    }
+    auto state = std::make_unique<ControlCleanupAdmission::Impl>();
+    state->journal = impl_->journal; state->context = context;
+    auto owner = std::shared_ptr<ControlCleanupAdmission>(new ControlCleanupAdmission(std::move(state)));
+    impl_->owners.push_back(owner); // retain before the first disk write
+    Error prepared = Error::success();
+    try { prepared = owner->prepare(input); }
+    catch (...) { prepared = failure("durable admission allocation or preparation failed"); }
+    return {std::move(owner), prepared};
+}
+void ControlCleanupCoordinator::retry() {
+    std::vector<std::shared_ptr<ControlCleanupAdmission>> owners;
+    { std::lock_guard lock(impl_->mutex); owners = impl_->owners; }
+    for (const auto& owner : owners) { try { owner->retry(); } catch (...) {} }
+    std::lock_guard lock(impl_->mutex);
+    std::erase_if(impl_->owners, [](const auto& owner) { return owner->verified(); });
+}
+size_t ControlCleanupCoordinator::retained() const { std::lock_guard lock(impl_->mutex); return impl_->owners.size(); }
+} // namespace chast

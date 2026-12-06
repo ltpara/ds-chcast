@@ -1,6 +1,8 @@
 #pragma once
 
 #include "chast/file_cleanup.h"
+#include "chast/control_cleanup_barrier.h"
+#include "chast/control_cleanup_source.h"
 #include <chrono>
 #include <limits>
 #include <vector>
@@ -11,6 +13,7 @@ struct FileSendCleanupState {
     std::mutex mutex;
     FileCleanupStatus status;
     std::vector<FileCleanupObservation> files;
+    std::vector<FileSourceCallObservation> readers;
     size_t access_owners = 0;
     size_t calls = 0;
     bool worker_finished = true;
@@ -65,6 +68,27 @@ public:
     }
     void add(FileCleanupObservation file) {
         std::lock_guard lock(state_->mutex); state_->files.push_back(std::move(file));
+    }
+    void add_source(FileSourceCallObservation reader) {
+        std::lock_guard lock(state_->mutex); state_->readers.push_back(std::move(reader));
+    }
+    FileCleanupStatus original_status() const { std::lock_guard lock(state_->mutex); return state_->status; }
+    // Quiescence is observed independently of physical native file/token Close.
+    // Requiring observe().complete() here would make Close wait on itself.
+    CleanupBarrierProof original_exit_proof() const {
+        FileCleanupStatus value; std::vector<FileSourceCallObservation> readers;
+        { std::lock_guard lock(state_->mutex); value = state_->status; readers = state_->readers; }
+        CleanupBarrierProof proof{true, value.cleanup_requested && value.calls_drained && value.worker_joined && value.access_released && !value.in_progress, {'C','S','Q','1'}};
+        const auto number = [&](uint64_t n) { for (unsigned i = 0; i < 8; ++i) proof.evidence.push_back(static_cast<uint8_t>(n >> (8 * i))); };
+        number(value.transfer_id); number(readers.size());
+        for (const auto& reader : readers) {
+            const auto s = reader.status(); std::vector<uint8_t> binding;
+            if (!s.complete() || !encode_file_source_binding(s.binding, binding, nullptr)) { proof.complete = false; continue; }
+            number(binding.size()); proof.evidence.insert(proof.evidence.end(), binding.begin(), binding.end());
+            number(s.sequence); number(s.hashed); number(s.position); number(s.returned_reads); number(s.hash_returned);
+            proof.evidence.insert(proof.evidence.end(), s.digest.begin(), s.digest.end());
+        }
+        return proof;
     }
     bool worker_started() {
         std::lock_guard lock(state_->mutex);

@@ -66,6 +66,23 @@ struct QuicTransportCleanupStatus {
     }
 };
 
+// Prepared on the application thread after authentication, approval and the
+// connection cap, but before the permission gate or an input thread can run.
+// The connection keeps this owner through rejected handshakes and destruction.
+class QuicClientAdmission {
+public:
+    virtual ~QuicClientAdmission() = default;
+    virtual InputSideEffectObserver input_observer() = 0;
+    virtual Error begin_application() { return Error::success(); }
+    virtual Error begin_cleanup() = 0;
+    virtual void retain_input_cleanup(std::function<InputCleanupStatus()>) {}
+    virtual Error observe_cleanup(const InputCleanupStatus&, const QuicTransportCleanupStatus&) = 0;
+};
+struct QuicAdmissionResult {
+    std::shared_ptr<QuicClientAdmission> owner;
+    Error error = Error::success();
+};
+
 // Why the host is asking the operator. The transport itself never decides
 // this; HostServer annotates the request when it forwards a RequireApproval
 // decision, so the approval window can explain the situation.
@@ -256,6 +273,10 @@ struct QuicServerConfig {
     // password/2FA/trusted-device checks and the permission defaults live
     // here. When empty the legacy token gate below applies instead.
     std::function<ClientAuthResult(const ClientRequest&)> authenticate;
+    // A failed preparation may still return its owner so published intents
+    // can be retired after the actual connection/input barrier. Empty keeps
+    // unmanaged transports unchanged.
+    std::function<QuicAdmissionResult(const ClientRequest&, PermissionMask)> prepare_admission;
     // When non-empty, Hello must carry exactly this token or the server
     // answers AccessDenied. The comparison is constant time and happens
     // inside the TLS-authenticated connection. Ignored when `authenticate`
@@ -524,7 +545,9 @@ public:
     // state that belongs to that viewer.
     void set_server_callbacks(
         std::function<ClientAuthResult(const ClientRequest&)> authenticate,
-        std::function<ClientApproval(const ClientRequest&)> approve_client);
+        std::function<ClientApproval(const ClientRequest&)> approve_client,
+        std::function<QuicAdmissionResult(const ClientRequest&, PermissionMask)> prepare_admission = {});
+    std::shared_ptr<QuicClientAdmission> client_admission() const;
     // The display index the client asked for in Hello, or kDisplayAuto. Valid
     // once wait_for_client() succeeded; the server creates its capturer after
     // that so the request can pick the output.

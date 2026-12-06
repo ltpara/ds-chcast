@@ -565,7 +565,7 @@ int run_worker(std::string* error) {
     // service owns the listener. It publishes beside the policy cache, which
     // the tray also uses, so exactly one controller is ever live.
     chast::host::LiveConnectionController live_connections(
-        chast::host::live_connection_state_path(effective_settings));
+        chast::host::live_connection_state_path(effective_settings), server->runtime_id());
     std::string live_state_error;
     std::string control_error;
     if (!control.start(*server, &control_error, [&context] {

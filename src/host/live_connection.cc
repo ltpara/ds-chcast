@@ -595,12 +595,14 @@ bool read_live_connection_commands(const std::string& path, const std::string& r
 
 LiveConnectionSource live_connection_source(HostServer& server) {
     LiveConnectionSource source;
+    source.runtime_id = server.runtime_id();
     source.snapshot = [&server] {
         std::vector<LiveConnectionInfo> raw;
         const HostStatus status = server.status();
         for (const auto& viewer : server.viewers()) {
             LiveConnectionInfo info;
             info.native_connection_id = viewer.id;
+            info.connection_id = viewer.session_id;
             info.peer_address = viewer.peer_address;
             info.mode = session_mode_name(viewer.mode);
             info.route = status.carrier_active > 0 ? "carrier" : "direct";
@@ -616,16 +618,23 @@ LiveConnectionSource live_connection_source(HostServer& server) {
     return source;
 }
 
-LiveConnectionController::LiveConnectionController(std::string state_path)
+LiveConnectionController::LiveConnectionController(std::string state_path, std::string runtime_id)
     : state_path_(std::move(state_path)) {
     if (state_path_.empty()) return;
     commands_path_ = state_path_ + ".commands";
-    start_runtime();
+    start_runtime(std::move(runtime_id));
 }
 
-void LiveConnectionController::start_runtime() {
+void LiveConnectionController::start_runtime(std::string runtime_id) {
     if (!enabled()) return;
-    runtime_id_ = next_runtime_id();
+    if (runtime_id.empty()) runtime_id = next_runtime_id();
+    if (runtime_id == runtime_id_ && !ended_ && state_.sequence == 0) return;
+    if (!valid_live_connection_id(runtime_id) || runtimes_.contains(runtime_id)) {
+        last_error_ = "the native runtime id is invalid or already used";
+        return;
+    }
+    runtimes_.insert(runtime_id);
+    runtime_id_ = std::move(runtime_id);
     // Nothing from the previous runtime carries over: its sequence, its
     // receipts and its command bookkeeping all ended with it. `issued_` is
     // deliberately kept so a stale wire id is still answered as already
@@ -647,15 +656,20 @@ std::vector<LiveConnectionInfo> LiveConnectionController::map_connections(
     out.reserve(raw.size());
     for (const auto& item : raw) {
         if (item.native_connection_id == 0) continue;
-        seen[item.native_connection_id] = true;
         auto found = wire_by_native_.find(item.native_connection_id);
         if (found == wire_by_native_.end()) {
-            std::string id = fresh_id();
-            while (issued_.count(id)) id = fresh_id();
+            std::string id = item.connection_id;
+            if (!id.empty() && (!valid_live_connection_id(id) || issued_.contains(id))) continue;
+            if (id.empty()) {
+                id = fresh_id();
+                while (issued_.count(id)) id = fresh_id();
+            }
             issued_.insert(id);
             found = wire_by_native_.emplace(item.native_connection_id, id).first;
             started_at_ms_[id] = now;
         }
+        if (!item.connection_id.empty() && item.connection_id != found->second) continue;
+        seen[item.native_connection_id] = true;
         LiveConnectionInfo info = item;
         info.connection_id = found->second;
         info.peer_address = bounded(info.peer_address, 128);
@@ -717,6 +731,11 @@ bool LiveConnectionController::run(const LiveConnectionSource& source, bool term
     if (!enabled()) return true;
     if (!source.snapshot || (!terminal && !source.disconnect)) {
         last_error_ = "the live connection source is incomplete";
+        if (error) *error = last_error_;
+        return false;
+    }
+    if (!source.runtime_id.empty() && source.runtime_id != runtime_id_) {
+        last_error_ = "the live controller does not belong to this native listener runtime";
         if (error) *error = last_error_;
         return false;
     }

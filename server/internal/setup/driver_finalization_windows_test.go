@@ -367,3 +367,68 @@ func TestDriverRecoveryKeepsShortcutBackupUntilALaterInstallSucceeds(t *testing.
 		t.Fatalf("obsolete backups kept: %v, %v", backups, err)
 	}
 }
+
+func TestDriverRecoverySurvivesReinstallWithoutDriverFinalization(t *testing.T) {
+	fixture := t.TempDir()
+	stubDriverInstallEnvironment(t, fixture)
+	payload, opts := driverInstallFixture(t, fixture)
+	if err := os.MkdirAll(opts.Root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(opts.Root, "chast-host.exe"), []byte("old host"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	probeVdisplayCommand = func(string, ...string) (string, error) {
+		calls++
+		return "adapter registered", errors.New("monitor activation failed")
+	}
+	if err := Install(payload, opts); !errors.Is(err, ErrInstallRecoveryRequired) {
+		t.Fatalf("uncertain driver outcome: %v", err)
+	}
+	records := recoveryRecords(t, opts.Root)
+	if len(records) != 1 {
+		t.Fatalf("recovery records: %v", records)
+	}
+	encoded, err := os.ReadFile(records[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	backups, err := recoveryBackupDirectories(records[0])
+	if err != nil || len(backups) != 1 {
+		t.Fatalf("recovery backups: %v, %v", backups, err)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		opts.VirtualDisplay = false
+		err := Install(openZip(t, filepath.Join(fixture, "payload.zip")), opts)
+		if !errors.Is(err, ErrInstallRecoveryRequired) || !strings.Contains(err.Error(), "no driver finalization ran") {
+			t.Fatalf("file-only reinstall hid pending recovery: %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("file-only reinstall invoked the driver %d times", calls)
+		}
+		body, err := os.ReadFile(records[0])
+		if err != nil || string(body) != string(encoded) {
+			t.Fatalf("file-only reinstall changed the recovery mapping: %v", err)
+		}
+		body, err = os.ReadFile(filepath.Join(backups[0], "000000"))
+		if err != nil || string(body) != "old host" {
+			t.Fatalf("file-only reinstall discarded the original backup: %q, %v", body, err)
+		}
+		log, err := os.ReadFile(opts.LogPath)
+		if err != nil || strings.Contains(string(log), "install completed") {
+			t.Fatalf("file-only reinstall reported complete recovery: %s, %v", log, err)
+		}
+	}
+	opts.VirtualDisplay = true
+	probeVdisplayCommand = func(string, ...string) (string, error) { calls++; return "driver installed", nil }
+	if err := Install(openZip(t, filepath.Join(fixture, "payload.zip")), opts); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 || len(recoveryRecords(t, opts.Root)) != 0 {
+		t.Fatal("successful driver retry did not retire the old recovery record")
+	}
+	if _, err := os.Stat(backups[0]); !os.IsNotExist(err) {
+		t.Fatalf("successful driver retry did not retire the backup: %v", err)
+	}
+}

@@ -110,6 +110,7 @@ public:
     bool apply(const ControlPolicy& verified, std::string* error);
     bool allows(const AccessTicket& ticket, uint32_t* ceiling, std::string* error) const;
     bool initialized() const { return serial_ != 0; }
+    uint64_t serial() const { return serial_; }
 private:
     uint64_t serial_ = 0;
     std::string host_id_;

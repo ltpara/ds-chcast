@@ -1112,7 +1112,7 @@ void test_control_role_admission_and_renewal() {
     policy.scopes.push_back(alice);
     const auto write_marker=[&](const std::vector<uint8_t>& signed_policy, bool journal=true) {
         std::ostringstream body;
-        body<<"{\"managed\":true,\"mode\":\"open\",\"policy_version\":2,\"permission_ceiling\":"<<chast::kPermissionAll;
+        body<<"{\"managed\":true,\"mode\":\"open\",\"serial\":999999,\"policy_version\":2,\"permission_ceiling\":"<<chast::kPermissionAll;
         if(!signed_policy.empty()) body<<",\"control_policy\":\""<<chast::encode_ticket_base64url(signed_policy)<<"\"";
         body<<"}\n";
         if(journal && !signed_policy.empty()) {
@@ -1137,8 +1137,13 @@ void test_control_role_admission_and_renewal() {
     const auto original_policy=ticket_test::sign_control_policy(ticket_test::sequential_seed(0),policy);
     write_marker(original_policy);
     result=security.evaluate(hello,"192.0.2.9:5000",kTicketIssuedAt,&request);
-    check(result.decision==Decision::Allow && result.permissions==6 && result.ticket_control_role_revision==alice.revision,
-          "native admission enforces the verified role ceiling and records its revision");
+    check(result.decision==Decision::Allow && result.permissions==6 && result.ticket_control_role_revision==alice.revision &&
+          result.ticket_control_policy_serial==7,
+          "native admission records the signed policy serial and ignores unsigned JSON serial metadata");
+    uint64_t verified_serial=999999;uint32_t verified_ceiling=0;std::string serial_error;
+    check(security.control_role_allows("alice",alice.revision,&verified_ceiling,&serial_error,&verified_serial) &&
+          verified_serial==7 && verified_ceiling==6,
+          "approval obtains the serial under the same lock as verified role authorization");
     auto legacy=ticket_request(hello,minted_ticket(kTicketKid,"role-legacy"),kTicketHostID,kTicketFingerprintHex,nonce);
     check(security.evaluate(hello,"192.0.2.9:5000",kTicketIssuedAt,&legacy).decision==Decision::Deny,
           "a known role-bound subject cannot bypass policy with a v1 ticket");
@@ -1157,6 +1162,11 @@ void test_control_role_admission_and_renewal() {
     write_marker(changed_policy);
     check(security.apply_control_policy(changed_policy,&apply_error),
           "the exact persisted signed role policy can be applied");
+    verified_serial=999999;
+    check(!security.control_role_allows("alice",alice.revision,&verified_ceiling,&serial_error,&verified_serial) && verified_serial==0,
+          "failed role authorization cannot leave a previous or unverified serial in the output");
+    check(security.control_role_allows("alice",policy.scopes[0].revision,&verified_ceiling,&serial_error,&verified_serial) && verified_serial==8,
+          "approval binds the current signed serial after a policy update");
     auto renewal_signed=minted_ticket(kTicketKid,"role-old-renewal",0,alice.revision);
     auto renewal_request=ticket_request(hello,renewal_signed,kTicketHostID,kTicketFingerprintHex,nonce);
     chast::HostSecurity::TicketRenewal renewal{renewal_signed,renewal_request.proof};

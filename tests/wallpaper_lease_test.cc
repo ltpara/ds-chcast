@@ -48,6 +48,8 @@ void run(const std::filesystem::path& root) {
     auto first = pool.acquire(factory, &error), second = pool.acquire(factory, &error);
     check(first && second && desktop.creations == 1 && desktop.current.empty(),
           "concurrent wallpaper leases preserve one original baseline");
+    check(!pool.acquire_observed([](std::string*) { return std::shared_ptr<IObservedWallpaperRemoval>{}; }, &error),
+          "a durable lease cannot silently adopt an active legacy wallpaper baseline");
     auto first_result = first->observe(), second_result = second->observe();
     check(!first_result.complete() && !first_result.retry(), "an active lease cannot trigger a restore");
     first.reset();

@@ -42,6 +42,9 @@
 #include "chast/security.h"
 
 namespace chast {
+struct ControlCleanupContext;
+struct ControlCleanupReceiveRecoveryRequest;
+class ControlCleanupReceiveRecoveryGrant;
 
 inline constexpr size_t kMinPermanentPasswordLength = 8;
 // The default lifetime of a remembered device, in seconds. A host may override
@@ -144,6 +147,7 @@ public:
         int64_t ticket_expires_at = 0;
         uint32_t ticket_policy_version = 0;
         std::array<uint8_t,32> ticket_control_role_revision{};
+        uint64_t ticket_control_policy_serial = 0;
         // The key the admitted ticket names. A mid-session renewal must
         // present a ticket for this same key; another key belongs to another
         // viewer and cannot extend this session.
@@ -186,6 +190,18 @@ public:
     // still apply after the ticket is accepted.
     Result evaluate(const ClientHello& hello, const std::string& peer_address,
                     int64_t now_unix, const TicketRequest* ticket = nullptr);
+    std::shared_ptr<const ControlCleanupReceiveRecoveryGrant> authorize_receive_recovery(
+        const ControlCleanupReceiveRecoveryRequest&, const ClientHello&, const std::string& peer_address,
+        int64_t now_unix, const TicketRequest*, std::string* error);
+    bool receive_recovery_current(const ControlCleanupReceiveRecoveryGrant&, int64_t now_unix, std::string* error);
+    std::shared_ptr<const class ControlCleanupReceiveResumeGrant> authorize_receive_resume(
+        const std::shared_ptr<const class ControlCleanupReceiveVerification>&, const ControlCleanupContext&,
+        const ClientHello&, const std::string& peer_address, int64_t now_unix, const TicketRequest*, std::string*);
+    bool receive_resume_current(const class ControlCleanupReceiveResumeGrant&, int64_t, std::string*);
+    std::shared_ptr<const class ControlCleanupAdjudicationGrant> authorize_cleanup_adjudication(
+        const struct ControlCleanupAdjudicationRequest&, const ClientHello&, const std::string& peer_address,
+        int64_t now, const TicketRequest*, std::string*);
+    bool cleanup_adjudication_current(const class ControlCleanupAdjudicationGrant&, int64_t, std::string*);
 
     // One mid-session renewal: a freshly issued ticket for the same device
     // plus a possession proof over this session's Hello nonce and the host
@@ -220,7 +236,8 @@ public:
     bool apply_control_policy(const std::vector<uint8_t>& signed_policy, std::string* error);
     bool control_role_allows(const std::string& subject,
                              const std::array<uint8_t,32>& revision,
-                             uint32_t* ceiling, std::string* error);
+                             uint32_t* ceiling, std::string* error,
+                             uint64_t* verified_serial = nullptr);
 
     // Commits an accepted Result. Must be called exactly once for a connection
     // that proceeds, including one the operator approved; never for a denial.
@@ -273,6 +290,14 @@ public:
                     uint32_t* retry_after_seconds = nullptr) const;
 
 private:
+    friend class ControlCleanupReceiveRecoveryClaim;
+    friend class ControlCleanupReceiveResumeClaim;
+    friend class ControlCleanupAdjudicationClaim;
+    bool cleanup_adjudication_authority_current(const class ControlCleanupAdjudicationGrant&, int64_t, std::string*);
+    std::shared_ptr<const ControlCleanupReceiveRecoveryGrant> mint_receive_recovery(
+        const ControlCleanupReceiveRecoveryRequest&, const ClientHello&, const std::string&, int64_t,
+        const TicketRequest*, bool original_current, std::string*);
+    bool receive_recovery_authority_current(const ControlCleanupReceiveRecoveryGrant&, int64_t, std::string*);
     struct AddressFailures {
         std::vector<int64_t> failures;  // ascending, pruned to ten minutes
         int64_t blocked_until = 0;
@@ -308,6 +333,7 @@ private:
     // a managed host without it refuses every session.
     std::unique_ptr<AccessTicketVerifier> tickets_;
     ControlPolicyGuard control_policies_;
+    std::shared_ptr<const void> recovery_owner_ = std::make_shared<const uint8_t>(0);
     bool refresh_control_journal_locked(bool required, std::string* error);
 };
 

@@ -23,8 +23,9 @@ namespace chast::host {
 //                  terminal snapshot is over for good: the server refuses to
 //                  resurrect it, so commands queued for the old runtime can
 //                  never be applied to a connection of the new one.
-//   connection id  one per viewer, 32 lowercase hex characters, generated when
-//                  the viewer is first observed. The process-local
+//   connection id  one per viewer, 32 lowercase hex characters, allocated by
+//                  durable admission, or by the legacy observation mapping.
+//                  The process-local
 //                  HostServer connection id grows monotonically and is only
 //                  valid inside this process, so it is never exposed.
 constexpr size_t kLiveConnectionIdBytes = 16;
@@ -108,6 +109,7 @@ bool read_live_connection_commands(const std::string& path, const std::string& r
 struct LiveConnectionSource {
     std::function<std::vector<LiveConnectionInfo>()> snapshot;
     std::function<bool(uint64_t native_connection_id)> disconnect;
+    std::string runtime_id; // exact native listener id; empty for synthetic sources
 };
 
 LiveConnectionSource live_connection_source(HostServer& server);
@@ -119,7 +121,7 @@ LiveConnectionSource live_connection_source(HostServer& server);
 class LiveConnectionController {
 public:
     // `state_path` empty disables the controller.
-    explicit LiveConnectionController(std::string state_path);
+    explicit LiveConnectionController(std::string state_path, std::string runtime_id = {});
     LiveConnectionController(const LiveConnectionController&) = delete;
     LiveConnectionController& operator=(const LiveConnectionController&) = delete;
 
@@ -145,7 +147,7 @@ public:
     // Begins a new native runtime under a fresh id. The tray restarts its
     // listener in place when settings change, so the id of a runtime that
     // already published its terminal snapshot must never be published again.
-    void start_runtime();
+    void start_runtime(std::string runtime_id = {});
     // True once this runtime published its terminal snapshot.
     bool ended() const { return ended_; }
 
@@ -163,6 +165,7 @@ private:
     std::string state_path_;
     std::string commands_path_;
     std::string runtime_id_;
+    std::set<std::string> runtimes_;
     std::string last_error_;
     // Native id -> wire id of the viewers seen right now, and every wire id
     // this runtime ever issued. The second set is what distinguishes "already

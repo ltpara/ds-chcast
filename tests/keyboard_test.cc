@@ -269,9 +269,13 @@ void desktop_switch_recovery(const std::function<HKL()>& layout) {
             check(!cleanup.complete() && cleanup.held_keys == 1 && cleanup.abandoned_desktop_states == 0,
                   "stop keeps the refused key unresolved after its bounded retries");
             const size_t calls = fixture.calls.size();
-            injector->retry_abandoned_release();
-            check(fixture.calls.size() == calls,
-                  "the post-stop retry does not re-attempt a key refused on the current desktop");
+            cleanup = injector->retry_abandoned_release();
+            check(fixture.calls.size() == calls + 1 && !cleanup.complete() && cleanup.held_keys == 1,
+                  "the post-stop original desktop retry preserves another definite key-up failure");
+            { std::lock_guard lock(fixture.mutex); fixture.fail_key_up = false; }
+            cleanup = injector->retry_abandoned_release();
+            check(fixture.calls.size() == calls + 2 && cleanup.complete(),
+                  "the stopped original owner releases the current desktop key when its backend recovers");
         }
     }
 }
@@ -981,9 +985,10 @@ int main() {
             const bool accepted = injector->submit_and_wait(
                 touch_event(chast::TouchAction::Down));
             const bool retried_same_frame = accepted && api_attempts.size() == 2 &&
-                results.size() == 1 && results[0].api_succeeded &&
-                results[0].last_error == ERROR_SUCCESS &&
-                api_attempts[0].sequence == api_attempts[1].sequence &&
+                results.size() == 2 && !results[0].api_succeeded &&
+                results[0].last_error == ERROR_NOT_READY && results[1].api_succeeded &&
+                results[1].last_error == ERROR_SUCCESS &&
+                api_attempts[0].sequence + 1 == api_attempts[1].sequence &&
                 api_attempts[0].touch_contacts.size() == 1 &&
                 api_attempts[1].touch_contacts.size() == 1 &&
                 api_attempts[0].touch_contacts[0].pointerInfo.pointerId ==
@@ -992,7 +997,7 @@ int main() {
                     api_attempts[1].touch_contacts[0].pointerInfo.pointerFlags;
             injector->stop();
             check(retried_same_frame,
-                  "ERROR_NOT_READY retries the identical touch frame and reports the final result");
+                  "ERROR_NOT_READY retries the identical touch frame with distinct exact API results");
         }
     }
     {

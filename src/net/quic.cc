@@ -1017,6 +1017,8 @@ struct QuicSession::Impl {
     mutable std::mutex injector_mutex;
     std::shared_ptr<InputInjector> injector;
     bool input_cleanup_blocked = false; // application thread; checked before a new wait
+    std::shared_ptr<QuicClientAdmission> client_admission;
+    Error admission_cleanup_error = Error::success();
 
     std::shared_ptr<InputInjector> current_injector() const {
         std::lock_guard<std::mutex> lock(injector_mutex);
@@ -1032,10 +1034,11 @@ struct QuicSession::Impl {
         // the lock, unless a callback still holds its own snapshot.
     }
 
-    std::unique_ptr<InputInjector> create_injector(std::string* error) const {
+    std::unique_ptr<InputInjector> create_injector(std::string* error,
+                                                InputSideEffectObserver observer = {}) const {
         const auto& config = server_config;
         return InputInjector::create(config.dry_run_input, error,
-            config.dry_run_input_observer, {}, {}, config.input_release_trace, {},
+            config.dry_run_input_observer, {}, {}, config.input_release_trace, std::move(observer),
             config.dry_run_input_api_result_provider, config.dry_run_input_desktop_provider);
     }
 
@@ -1494,6 +1497,10 @@ struct QuicSession::Impl {
         Impl& target = *child->impl_;
         target.role = Role::Server;
         target.server_config = server_config;
+        // The accepted connection uses this listener's loaded TLS
+        // configuration. Preserve that actual identity for durable admission;
+        // a child must not report an empty or caller-selected fingerprint.
+        target.identity_fingerprint = identity_fingerprint;
         // One connection per accepted session: the helper never listens and
         // never waits for a replacement viewer.
         target.server_config.max_clients = 1;
@@ -5884,6 +5891,12 @@ struct QuicSession::Impl {
     void retire_connection(std::chrono::milliseconds shutdown_wait,
                            std::chrono::milliseconds send_wait) {
         std::lock_guard close_lock(connection_close_mutex);
+        session_permissions.store(0);
+        transport_down.store(true);
+        if (client_admission) {
+            try { admission_cleanup_error = client_admission->begin_cleanup(); }
+            catch (...) { admission_cleanup_error = Error(Status::Unavailable, "durable cleanup preparation failed"); }
+        }
         HQUIC connection_handle = nullptr;
         {
             std::lock_guard lock(mutex);
@@ -5949,12 +5962,27 @@ struct QuicSession::Impl {
             completed.graceful_shutdown_observed = shutdown_complete;
             transport_cleanup = completed;
         }
+        if (client_admission) {
+            const auto input = current_injector();
+            if (input) input->stop();
+            InputCleanupStatus status;
+            status.thread_joined = true;
+            if (input) status = input->cleanup_status();
+            try {
+                if (input && status.thread_joined && !status.complete())
+                    client_admission->retain_input_cleanup([input] { return input->retry_abandoned_release(); });
+                admission_cleanup_error = client_admission->observe_cleanup(status, completed);
+            }
+            catch (...) { admission_cleanup_error = Error(Status::Unavailable, "durable cleanup observation failed"); }
+        }
     }
 
     // Clear handshake state after retirement. The listener remains gated
     // until before_release has replaced the stopped input injector.
     void reset_connection(const std::function<void()>& before_release = {}) {
         retire_connection(std::chrono::milliseconds(1500), std::chrono::milliseconds(500));
+        client_admission.reset();
+        admission_cleanup_error = Error::success();
         {
             std::lock_guard<std::mutex> lock(mutex);
             connected = false;
@@ -6333,6 +6361,12 @@ struct QuicSession::Impl {
         }
         accept_cv.notify_all();
         pending.clear();
+        if (role == Role::Server) {
+            // Includes destructor/failed-handshake paths, before input release
+            // or any explicit stream close below. This is the same barrier
+            // used by finish_server and reset_connection.
+            retire_connection(std::chrono::milliseconds(2000), std::chrono::milliseconds(1000));
+        }
         // Stops the injection thread and lifts anything it was holding, so a
         // disconnect never leaves a key or button down on this machine.
         if (const auto current = current_injector()) {
@@ -6607,10 +6641,16 @@ Error QuicSession::accept(std::unique_ptr<QuicSession>& client,
 
 void QuicSession::set_server_callbacks(
     std::function<ClientAuthResult(const ClientRequest&)> authenticate,
-    std::function<ClientApproval(const ClientRequest&)> approve_client) {
+    std::function<ClientApproval(const ClientRequest&)> approve_client,
+    std::function<QuicAdmissionResult(const ClientRequest&, PermissionMask)> prepare_admission) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->server_config.authenticate = std::move(authenticate);
     impl_->server_config.approve_client = std::move(approve_client);
+    impl_->server_config.prepare_admission = std::move(prepare_admission);
+}
+
+std::shared_ptr<QuicClientAdmission> QuicSession::client_admission() const {
+    return impl_->client_admission; // application thread, like session lifecycle
 }
 
 std::unique_ptr<QuicSession> QuicSession::create_client(const QuicClientConfig& config,
@@ -6831,6 +6871,43 @@ Error QuicSession::wait_for_client(std::chrono::milliseconds timeout) {
                     impl.authenticated_clients->fetch_sub(1);
                     refuse(AccessDenial::Declined, "the host's viewer limit has been reached");
                 } else impl.authenticated_slot = true;
+            }
+            if (refusal.empty() && impl.server_config.prepare_admission) {
+                QuicAdmissionResult prepared;
+                try { prepared = impl.server_config.prepare_admission(request, auth.permissions & ceiling); }
+                catch (...) { prepared.error = Error(Status::Unavailable, "durable admission preparation failed"); }
+                impl.client_admission = std::move(prepared.owner);
+                if (!prepared.error.ok()) {
+                    refuse(AccessDenial::Declined, prepared.error.to_string());
+                } else if (!impl.client_admission) {
+                    refuse(AccessDenial::Declined, "durable admission returned no cleanup owner");
+                } else if (impl.client_admission) {
+                    // The pre-Hello injector has admitted no input. Replace it
+                    // with this immutable admission's observer before the gate.
+                    const auto old = impl.current_injector();
+                    if (old) old->stop();
+                    if (old && !old->cleanup_status().complete()) {
+                        refuse(AccessDenial::Declined, "pre-admission input cleanup is unresolved");
+                    } else {
+                        impl.install_injector(nullptr);
+                        if (request.mode == SessionMode::Desktop && impl.server_config.allow_input) {
+                            std::string error;
+                            std::unique_ptr<InputInjector> input;
+                            try {
+                                auto observer = impl.client_admission->input_observer();
+                                if (!observer.prepare || !observer.complete)
+                                    error = "durable admission returned no input boundary";
+                                else input = impl.create_injector(&error, std::move(observer));
+                            }
+                            catch (...) { error = "cannot start the admitted input owner"; }
+                            if (!input) refuse(AccessDenial::Declined, error.empty() ? "cannot start the admitted input owner" : error);
+                            else impl.install_injector(std::move(input));
+                        }
+                    }
+                }
+                // Durable I/O can outlive the viewer's handshake deadline.
+                if (refusal.empty() && !impl.peer_alive())
+                    refuse(AccessDenial::AuthTimeout, "the viewer left during durable admission");
             }
             if (refusal.empty()) {
                 if (!impl.server_config.authenticate) {
@@ -8868,6 +8945,7 @@ Error QuicSession::finish_server(std::chrono::milliseconds timeout, ClientStats&
     }
     if (injector && !injector->cleanup_status().complete())
         return Error(Status::Unavailable, "input cleanup remains unresolved");
+    if (!impl.admission_cleanup_error.ok()) return impl.admission_cleanup_error;
     return impl.finish_with_error();
 }
 
@@ -8883,6 +8961,11 @@ Error QuicSession::begin_server_cleanup() {
         return Error(Status::InvalidCall, "server cleanup is a server operation");
     impl_->session_permissions.store(0);
     impl_->transport_down.store(true);
+    if (impl_->client_admission) {
+        try { impl_->admission_cleanup_error = impl_->client_admission->begin_cleanup(); }
+        catch (...) { impl_->admission_cleanup_error = Error(Status::Unavailable, "durable cleanup preparation failed"); }
+        return impl_->admission_cleanup_error;
+    }
     return Error::success();
 }
 
@@ -8895,7 +8978,12 @@ std::function<InputCleanupStatus()> QuicSession::input_cleanup_retry() const {
     std::shared_ptr<InputInjector> injector = impl_->current_injector();
     if (!injector) return {};
     // Owns the stopped injector, so the retry outlives this session.
-    return [injector = std::move(injector)] { return injector->retry_abandoned_release(); };
+    return [injector = std::move(injector), admission = impl_->client_admission,
+            transport = transport_cleanup_status()] {
+        const auto status = injector->retry_abandoned_release();
+        if (admission) { try { admission->observe_cleanup(status, transport); } catch (...) {} }
+        return status;
+    };
 }
 
 Error QuicSession::connect(std::chrono::milliseconds timeout) {

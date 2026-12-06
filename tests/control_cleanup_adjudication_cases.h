@@ -1,0 +1,221 @@
+static_assert(!std::is_default_constructible_v<ControlCleanupAdjudicationGrant>);
+static_assert(!std::is_copy_constructible_v<ControlCleanupAdjudicationGrant>);
+static_assert(!std::is_default_constructible_v<ControlCleanupAdjudicationClaim>);
+static_assert(!std::is_copy_constructible_v<ControlCleanupAdjudicationClaim>);
+struct AdjudicationFixture {
+    Scratch scratch;
+    Process child;
+    ControlCleanupAdjudicationRequest request;
+    std::unique_ptr<Policy> policy;
+    std::shared_ptr<HostSecurity> security;
+    std::string error;
+    explicit AdjudicationFixture(std::filesystem::path base = {}) : scratch(std::move(base)) {}
+    bool source(ControlCleanupJournalOptions options = {}) {
+        request.journal = open_lineage_source(scratch.base, &error);
+        if (!request.journal || !capture_control_cleanup_process(request.owner, &error)) return false;
+        if (options.write_checkpoint || options.store_observer || options.max_records != 65536 || options.max_sessions != 1024 || options.max_resources != 4096) {
+            const auto identity = request.journal->sessions().front().context.store;
+            request.journal.reset();
+            request.journal = ControlCleanupJournal::open((scratch.base / "producer" / "journal").wstring(), identity, &error, std::move(options));
+            if (!request.journal) return false;
+        }
+        const auto snapshot = request.journal->store_history(&error);
+        const auto lineage = snapshot ? ControlCleanupRecoveryLineage::read(snapshot, std::string(32, '2'), &error) : nullptr;
+        request.producers = lineage ? ControlCleanupRecoveryProducerSet::observe(lineage, &error) : nullptr;
+        if (!request.producers) return false;
+        request.owner.store = lineage->original().context.store;
+        request.owner.session_id = generate_control_cleanup_id(); request.owner.runtime_id = generate_control_cleanup_id(); request.owner.connection_id = 129;
+        request.owner.subject = "alice"; request.owner.revision.fill(9); request.owner.policy_serial = 17;
+        policy = std::make_unique<Policy>(scratch.base / "adjudication-policy.json", request.owner); policy->write();
+        HostSecurity::Config cfg; cfg.mode = HostAuthMode::Password; cfg.password_hash = hash_password("recovery-password"); cfg.default_permissions = permissions;
+        cfg.device_id = request.owner.store.host_id; cfg.host_fingerprint = request.owner.store.host_fingerprint; cfg.policy_state = policy->path.string();
+        cfg.access_issuer = policy->value.issuer; cfg.access_kid = policy->value.key_id; Bytes key;
+        ticket_test::ed25519_public_key(ticket_test::sequential_seed(0), &key); cfg.access_public_key = encode_ticket_base64url(key);
+        security = std::make_shared<HostSecurity>(cfg); return true;
+    }
+    bool ready(unsigned mode = 0, ControlCleanupJournalOptions options = {}, bool prior_adjudication = false) {
+        const auto flag = prior_adjudication ? L"--produce-adjudication" : L"--produce-lineage";
+        DWORD code = 99;
+        return child.launch(std::wstring(flag) + L" \"" + scratch.base.wstring() + L"\" " + std::to_wstring(mode)) &&
+            WaitForSingleObject(child.value.hProcess, 15000) == WAIT_OBJECT_0 && GetExitCodeProcess(child.value.hProcess, &code) && !code && source(std::move(options));
+    }
+    Hello ticket(const ControlCleanupAdjudicationRequest& r, const std::string& id, uint32_t mask = permissions, bool legacy = false) {
+        ControlCleanupReceiveRecoveryRequest input; input.owner = r.owner; return hello(input, id, mask, "alice", legacy);
+    }
+    std::shared_ptr<const ControlCleanupAdjudicationGrant> grant(const std::string& id, const ControlCleanupAdjudicationRequest* changed = nullptr) {
+        const auto& r = changed ? *changed : request; auto h = ticket(r, id);
+        return security->authorize_cleanup_adjudication(r, h.value, "127.0.0.1:49300", now, &h.ticket, &error);
+    }
+};
+bool produce_adjudication(const std::filesystem::path& base, unsigned mode) {
+    bool armed = false; ControlCleanupJournalOptions options;
+    options.write_checkpoint = [&](auto point) { if (armed && point == ControlCleanupWritePoint::Published) { armed = false; return false; } return true; };
+    AdjudicationFixture f(base); if (!f.ready(0, options)) return false;
+    const auto grant = f.grant("actual-adjudicator-exit"); if (!grant) return false;
+    armed = mode != 0;
+    const auto claim = f.request.journal->claim_adjudication(*f.security, grant, now, &f.error);
+    if (mode ? bool(claim) || !f.request.journal->requires_reopen() : !claim || !claim->current(*f.security, now, &f.error)) return false;
+    ExitProcess(0);
+}
+void adjudication_authority() {
+    AdjudicationFixture f; if (!f.ready()) { check(false, "adjudication actual source opens"); return; }
+    auto& journal = *f.request.journal; const auto sequence = journal.sequence(); const auto head = journal.head();
+    auto grant = f.grant("adjudication-current");
+    check(grant && f.security->cleanup_adjudication_current(*grant, now, &f.error) && grant->lineage().pending_effects() >= 11 &&
+        journal.sequence() == sequence && journal.head() == head, "fresh signed role/possession/local admission binds the complete unknown source without mutation");
+    if (!grant) return;
+    auto actual_ticket = f.ticket(f.request, "adjudication-current"); const Bytes client_nonce(actual_ticket.value.nonce.begin(), actual_ticket.value.nonce.end());
+    const auto message = access_ticket_proof_message(f.request.owner.store.host_id, f.request.owner.store.host_fingerprint,
+        actual_ticket.ticket.host_nonce, client_nonce, actual_ticket.ticket.signed_ticket);
+    check(std::search(grant->evidence().begin(), grant->evidence().end(), message.begin(), message.end()) != grant->evidence().end() &&
+        std::search(grant->evidence().begin(), grant->evidence().end(), actual_ticket.ticket.proof.begin(), actual_ticket.ticket.proof.end()) != grant->evidence().end(),
+        "durable grant evidence retains the exact actually verified possession message and client signature");
+    HostSecurity foreign(f.security->config());
+    check(!foreign.cleanup_adjudication_current(*grant, now, &f.error) && !f.security->cleanup_adjudication_current(*grant, grant->expires_at(), &f.error),
+        "identical foreign security instances and exact expiry cannot adopt adjudication authority");
+    check(!f.grant("adjudication-current"), "consumed adjudication ticket cannot mint another grant");
+    for (unsigned n = 0; n != 7; ++n) {
+        auto r = f.request; auto h = f.ticket(r, "adjudication-invalid-" + std::to_string(n));
+        if (n == 0) r.owner.subject = "bob";
+        if (n == 1) ++r.owner.process_created;
+        if (n == 2) r.owner.session_id = r.producers->lineage()->original().context.session_id;
+        if (n == 3) r.owner.revision.fill(8);
+        if (n == 4) ++r.owner.policy_serial;
+        if (n == 5) h.ticket.proof[0] ^= 1;
+        if (n == 6) r.producers.reset();
+        check(!f.security->authorize_cleanup_adjudication(r, h.value, "127.0.0.1:49301", now, &h.ticket, &f.error) && !f.error.empty(),
+            "changed account/process/session/revision/serial/possession or absent complete exits cannot mint adjudication authority");
+    }
+    for (unsigned n = 0; n != 3; ++n) {
+        auto h = f.ticket(f.request, "adjudication-capabilities-" + std::to_string(n), n == 1 ? kPermissionFileTransfer : n == 2 ? kPermissionClipboard : permissions, n == 0);
+        check(!f.security->authorize_cleanup_adjudication(f.request, h.value, "127.0.0.1:49302", now, &h.ticket, &f.error),
+            "legacy and incomplete clipboard/file capabilities cannot admit the transaction adjudicator");
+    }
+    auto cfg = f.security->config(); cfg.mode = HostAuthMode::Click; HostSecurity clicked(cfg); auto h = f.ticket(f.request, "adjudication-click");
+    check(!clicked.authorize_cleanup_adjudication(f.request, h.value, "127.0.0.1:49303", now, &h.ticket, &f.error), "approval-needed local admission cannot mint unattended adjudication authority");
+    f.security->set_default_permissions(kPermissionFileTransfer);
+    check(!f.security->cleanup_adjudication_current(*grant, now, &f.error), "current local capability narrowing revokes the adjudication grant");
+    f.security->set_default_permissions(permissions);
+    f.policy->value.scopes.front().revision.fill(10); ++f.policy->value.serial; f.policy->write();
+    check(!f.security->cleanup_adjudication_current(*grant, now, &f.error) && journal.head() == head,
+        "actual signed role revision changes invalidate adjudication without changing unknown original effects");
+}
+void adjudication_claims() {
+    AdjudicationFixture f; if (!f.ready(2)) { check(false, "adjudication lost receive claim source opens"); return; }
+    auto second = f.request; second.owner.session_id = generate_control_cleanup_id(); second.owner.runtime_id = generate_control_cleanup_id();
+    auto ga = f.grant("adjudication-a"), gb = f.grant("adjudication-b", &second);
+    if (!ga || !gb) { check(false, "two current adjudication grants mint"); return; }
+    const auto before = f.request.journal->sequence();
+    std::shared_ptr<ControlCleanupAdjudicationClaim> a, b; std::string ea, eb;
+    std::thread ta([&] { a = f.request.journal->claim_adjudication(*f.security, ga, now, &ea); });
+    std::thread tb([&] { b = f.request.journal->claim_adjudication(*f.security, gb, now, &eb); }); ta.join(); tb.join();
+    const auto winner = a ? a : b;
+    check(bool(a) != bool(b) && f.request.journal->sequence() == before + 1, "concurrent complete-source claims publish exactly one atomic transaction fence");
+    if (!winner) return;
+    const auto snapshot = f.request.journal->store_history(&f.error);
+    if (!snapshot) { check(false, "acknowledged adjudication frame fully replays"); return; }
+    bool intact = snapshot && winner->current(*f.security, now, &f.error);
+    for (const auto* old : winner->lineage().sessions()) {
+        const auto s = std::find_if(snapshot->sessions().begin(), snapshot->sessions().end(), [&](const auto& value) { return value.context.session_id == old->context.session_id; });
+        intact &= s != snapshot->sessions().end() && s->context == old->context && s->resources == old->resources && s->ended == old->ended &&
+            s->adjudication_session == winner->owner().session_id && s->outstanding();
+        check(!f.request.journal->end(old->context.session_id, &f.error) &&
+            !f.request.journal->prepare(old->context.session_id, 3000, ControlCleanupResourceKind::Media, {1}, &f.error) &&
+            !f.request.journal->retire(old->context.session_id, old->resources.front().id, &f.error) &&
+            !f.request.journal->effect_result(old->context.session_id, old->resources.front().id, 1, {1}, &f.error) &&
+            !f.request.journal->abandon(old->context.session_id, old->resources.front().id, {1}, &f.error),
+            "whole-source fence denies old End, Prepare, retirement, fabricated Result and abandonment");
+    }
+    check(intact && winner->lineage().sessions().size() == 2, "original unknown effects and lost-ACK participant remain byte-for-byte intact behind the adjudicator");
+    const auto later = snapshot ? ControlCleanupRecoveryLineage::read(snapshot, winner->lineage().original().context.session_id, &f.error) : nullptr;
+    check(later && later->sessions().size() == 3 && !ControlCleanupRecoveryProducerSet::observe(later, &f.error),
+        "complete replay includes the adjudicator and cannot replace its live process with another claimed exit");
+    auto unrelated = f.request.owner; unrelated.session_id = generate_control_cleanup_id(); unrelated.runtime_id = generate_control_cleanup_id();
+    check(f.request.journal->begin(unrelated, &f.error) && winner->current(*f.security, now, &f.error),
+        "unrelated transactions do not invalidate the acknowledged protected source of the winning claim");
+    f.security->set_config(f.security->config());
+    check(!winner->current(*f.security, now, &f.error), "actual security configuration replacement invalidates acknowledged adjudication authority");
+}
+void adjudication_faults_and_stale() {
+    for (auto point : {ControlCleanupWritePoint::Staged, ControlCleanupWritePoint::Written, ControlCleanupWritePoint::Flushed, ControlCleanupWritePoint::Published}) {
+        bool armed = false; ControlCleanupJournalOptions options;
+        options.write_checkpoint = [&](auto at) { if (armed && at == point) { armed = false; return false; } return true; };
+        AdjudicationFixture f; if (!f.ready(0, options)) { check(false, "adjudication publication fault fixture opens"); continue; }
+        auto grant = f.grant("adjudication-fault"); const auto before = f.request.journal->sequence(); armed = true;
+        check(!f.request.journal->claim_adjudication(*f.security, grant, now, &f.error) && f.request.journal->sequence() == before,
+            "unacknowledged adjudication publication returns no process-local/native capability");
+        if (point == ControlCleanupWritePoint::Published) {
+            check(f.request.journal->requires_reopen() && f.request.journal->reconcile(&f.error) && f.request.journal->sequence() == before + 1 &&
+                !f.request.journal->claim_adjudication(*f.security, grant, now, &f.error), "reconcile retains the lost-ACK transaction fence and cannot adopt the old grant");
+        } else check(!f.request.journal->requires_reopen() && bool(f.request.journal->claim_adjudication(*f.security, grant, now, &f.error)),
+            "pre-publication rejection can retry the same exact grant without leaving a pending final frame");
+    }
+    AdjudicationFixture f; if (!f.ready()) { check(false, "stale adjudication source opens"); return; }
+    auto grant = f.grant("adjudication-stale"); auto unrelated = f.request.owner;
+    unrelated.session_id = generate_control_cleanup_id(); unrelated.runtime_id = generate_control_cleanup_id();
+    const auto source_count = f.request.journal->sessions().size();
+    check(f.request.journal->begin(unrelated, &f.error) && !f.request.journal->claim_adjudication(*f.security, grant, now, &f.error) &&
+        f.request.journal->sessions().size() == source_count + 1, "append after source verification refuses the stale claim without a partial source fence");
+    ControlCleanupJournalOptions limits; limits.max_sessions = 1; AdjudicationFixture limited;
+    if (!limited.ready(0, limits)) { check(false, "bounded adjudication source opens"); return; }
+    const auto bounded = limited.grant("adjudication-capacity"); const auto before = limited.request.journal->head();
+    check(bounded && !limited.request.journal->claim_adjudication(*limited.security, bounded, now, &limited.error) &&
+        limited.request.journal->head() == before && limited.request.journal->sessions().size() == 1 &&
+        limited.request.journal->sessions().front().adjudication_session.empty(), "insufficient session capacity refuses the entire claim without partial fencing");
+}
+void adjudication_departed_successors() {
+    for (unsigned mode : {0u, 1u}) {
+        AdjudicationFixture f; if (!f.ready(mode, {}, true)) { std::printf("successor: %s\n", f.error.c_str()); check(false, "actual acknowledged/lost-ACK adjudicator exits"); continue; }
+        const auto& source = *f.request.producers->lineage(); const auto previous = source.original().adjudication_session;
+        const auto grant = f.grant("adjudication-departed-successor");
+        const auto claim = f.request.journal->claim_adjudication(*f.security, grant, now, &f.error);
+        check(source.sessions().size() == 2 && !previous.empty() && claim && claim->current(*f.security, now, &f.error),
+            "new independent authorization and actual all-participant exits transfer an acknowledged or lost-ACK adjudication fence");
+        if (!claim) continue;
+        const auto snapshot = f.request.journal->store_history(&f.error);
+        const auto lineage = snapshot ? ControlCleanupRecoveryLineage::read(snapshot, source.original().context.session_id, &f.error) : nullptr;
+        const auto& record = snapshot->records().back().operation;
+        check(lineage && lineage->sessions().size() == 3 && record.kind == ControlCleanupRecordKind::AdjudicationClaim && record.claim &&
+            record.claim->predecessor == previous && record.claim->source_sessions.size() == 2 && lineage->pending_effects() == source.pending_effects(),
+            "successor source retains the exact predecessor, complete claim scope and all original pending effects");
+    }
+}
+void adjudication_scope_replay() {
+    AdjudicationFixture f; if (!f.ready(2)) { check(false, "semantic adjudication source opens"); return; }
+    const auto grant = f.grant("adjudication-scope-replay");
+    const auto claim = f.request.journal->claim_adjudication(*f.security, grant, now, &f.error);
+    const auto source = claim ? f.request.journal->store_history(&f.error) : nullptr;
+    if (!source || !source->records().back().operation.claim) { check(false, "semantic adjudication frame publishes"); return; }
+    const auto& scope = source->records().back().operation.claim->source_sessions;
+    for (unsigned mode = 0; mode != 5; ++mode) {
+        Scratch copy; const auto root = copy.base / "journal";
+        if (!harden_machine_state_directory(root.wstring(), &f.error)) { check(false, "semantic copy is protected"); continue; }
+        auto changed = scope;
+        if (mode == 1) changed.pop_back();
+        if (mode == 2) changed.back() = changed.front();
+        if (mode == 3) changed.back() = std::string(32, 'f');
+        if (mode == 4) std::reverse(changed.begin(), changed.end());
+        bool saved = true;
+        for (const auto& entry : source->records()) {
+            Bytes raw = entry.frame;
+            if (&entry == &source->records().back()) {
+                const size_t count_at = raw.size() - 32 - scope.size() * 36 - 4;
+                raw.resize(count_at);
+                auto u32 = [](Bytes& b, size_t value) { for (unsigned n = 0; n != 4; ++n) b.push_back(static_cast<uint8_t>(value >> (8 * n))); };
+                u32(raw, changed.size()); for (const auto& id : changed) { u32(raw, id.size()); raw.insert(raw.end(), id.begin(), id.end()); }
+                raw.resize(raw.size() + 32);
+                for (unsigned n = 0; n != 4; ++n) raw[44 + n] = static_cast<uint8_t>((raw.size() - 80) >> (8 * n));
+                std::array<uint8_t, 32> hash{}; SHA256(raw.data(), raw.size() - 32, hash.data()); std::copy(hash.begin(), hash.end(), raw.end() - 32);
+            }
+            auto number = std::to_wstring(entry.operation.sequence);
+            const auto destination = root / (L"cleanup-" + std::wstring(20 - number.size(), L'0') + number + L".ccj");
+            { std::ofstream out(destination, std::ios::binary | std::ios::trunc); out.write(reinterpret_cast<const char*>(raw.data()), raw.size()); saved &= bool(out); }
+            saved &= harden_machine_state_file(destination.wstring(), &f.error);
+        }
+        const auto reader = saved ? ControlCleanupJournal::open(root.wstring(), f.request.owner.store, &f.error) : nullptr;
+        check(saved && (mode == 0 ? bool(reader) : !reader),
+            "valid outer hashes cannot conceal an omitted/duplicated/substituted/unsorted adjudication participant scope");
+    }
+    check(claim->current(*f.security, now, &f.error) && f.request.journal->head() == source->head(),
+        "semantic rejection rewrites only isolated protected copies and retains the original acknowledged source and claim");
+}

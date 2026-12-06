@@ -90,8 +90,11 @@ HANDLE create_staged_machine_state_file(const std::wstring& destination,
                 std::to_string(code) + ")";
             return INVALID_HANDLE_VALUE;
         }
-        if (!machine_state_store_identity_matches(file, staged, error) ||
-            !harden_machine_state_file_handle(file, staged, error)) {
+        // CREATE_NEW may inherit a DACL without SE_DACL_PROTECTED. Validate
+        // and harden the exclusive no-follow handle before applying the full
+        // published-file trust check; no contents have been written yet.
+        if (!harden_machine_state_file_handle(file, staged, error) ||
+            !machine_state_store_identity_matches(file, staged, error)) {
             CloseHandle(file);
             DeleteFileW(staged.c_str());
             return INVALID_HANDLE_VALUE;

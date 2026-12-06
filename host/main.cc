@@ -1554,7 +1554,8 @@ void ensure_live_connections() {
         return;
     }
     if (g_app->live_connections && g_app->live_state_path == path) return;
-    g_app->live_connections = std::make_unique<chast::host::LiveConnectionController>(path);
+    g_app->live_connections = std::make_unique<chast::host::LiveConnectionController>(path,
+        g_app->server ? g_app->server->runtime_id() : std::string{});
     g_app->live_state_path = path;
     g_app->live_state_error.clear();
 }
@@ -1945,13 +1946,13 @@ void start_server() {
     }
     g_app->listener_microphone = effective.allow_microphone;
     g_app->listener_privacy = effective.allow_privacy_mode;
-    g_app->server->start();
     // Every start is a new native runtime. Restarting the listener in place
     // (port, password or policy change) already published the previous
     // runtime's terminal snapshot, and the server refuses to resurrect a
     // terminal runtime, so the id must rotate here rather than at first use.
     ensure_live_connections();
-    if (g_app->live_connections) g_app->live_connections->start_runtime();
+    if (g_app->live_connections) g_app->live_connections->start_runtime(g_app->server->runtime_id());
+    g_app->server->start();
     tick_live_connections();
     append_log_line(tr(L"正在等待查看器（端口 ") + std::to_wstring(effective.port) + tr(L"）"));
     start_tunnel();

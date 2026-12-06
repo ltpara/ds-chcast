@@ -569,6 +569,17 @@ std::unique_ptr<InputInjector> InputInjector::create(bool dry_run, std::string* 
 UINT InputInjector::send(const INPUT& input) {
     INPUT tagged = input;
     if (tagged.type == INPUT_KEYBOARD) tagged.ki.dwExtraInfo = kInputInjectionTag;
+    size_t raw_key = raw_held_keys_.size();
+    const bool keyboard_down = tagged.type == INPUT_KEYBOARD && !(tagged.ki.dwFlags & KEYEVENTF_KEYUP);
+    if (tagged.type == INPUT_KEYBOARD) {
+        constexpr DWORD identity = KEYEVENTF_UNICODE | KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY;
+        const auto found = std::find_if(raw_held_keys_.begin(), raw_held_keys_.end(), [&](const INPUT& p) {
+            return p.ki.wVk == tagged.ki.wVk && p.ki.wScan == tagged.ki.wScan &&
+                (p.ki.dwFlags & identity) == (tagged.ki.dwFlags & identity);
+        });
+        raw_key = static_cast<size_t>(found - raw_held_keys_.begin());
+        if (keyboard_down && raw_key == raw_held_keys_.size()) raw_held_keys_.reserve(raw_held_keys_.size() + 1);
+    }
     InputSideEffectIntent intent;
     intent.api = InputSideEffectApi::SendInput;
     intent.inputs.push_back(tagged);
@@ -589,6 +600,7 @@ UINT InputInjector::send(const INPUT& input) {
             api_error = simulated.last_error;
         } catch (...) {
             side_effect_observer_failed_ = true;
+            side_effect_state_unknown_ = ordinary_input_closed_ = true;
             operation_side_effects_succeeded_ = false;
             return 0;
         }
@@ -602,6 +614,11 @@ UINT InputInjector::send(const INPUT& input) {
         // SendInput then drops the event. Look again before the next one.
         desktop_check_due_ = true;
     }
+    if (inserted == 1 && tagged.type == INPUT_KEYBOARD) {
+        if (keyboard_down) {
+            if (raw_key == raw_held_keys_.size()) raw_held_keys_.push_back(tagged);
+        } else if (raw_key != raw_held_keys_.size()) raw_held_keys_.erase(raw_held_keys_.begin() + raw_key);
+    }
     complete_side_effect(intent, inserted, api_error, inserted == 1);
     return inserted;
 }
@@ -614,12 +631,22 @@ bool InputInjector::prepare_side_effect(InputSideEffectIntent& intent) {
         side_effect_observer_failed_ = true;
         return false;
     }
-    if (side_effect_observer_failed_ || side_effect_sequence_ == UINT64_MAX) {
+    if ((ordinary_input_closed_ && !retirement_cleanup_) || side_effect_observer_failed_ ||
+        side_effect_state_unknown_ || side_effect_sequence_ == UINT64_MAX) {
         operation_side_effects_succeeded_ = false;
         side_effect_observer_failed_ = true;
         return false;
     }
     intent.sequence = ++side_effect_sequence_;
+    intent.cleanup = retirement_cleanup_;
+    // Reserve three bounded release passes for every owned desktop, plus the
+    // possible new key and a veto record. A desktop needs five mouse ups, up
+    // to three attempts per touch contact, one pen up and one fallback release.
+    size_t release_calls = held_keys_.size() + raw_held_keys_.size() + 9 + 3 *
+        std::count_if(touch_slots_.begin(), touch_slots_.end(), [](const auto& s) { return s.used; });
+    for (const auto& desktop : abandoned_) release_calls += desktop.keys.size() + desktop.raw_keys.size() + 7 + 3 *
+        std::count_if(desktop.touch.begin(), desktop.touch.end(), [](const auto& s) { return s.used; });
+    intent.cleanup_records_required = 6 * release_calls + 1;
     if (!side_effect_observer_.prepare) return true;
     if (dry_run_) {
         // The test boundary never reaches a desktop. Give journal tests a
@@ -633,6 +660,7 @@ bool InputInjector::prepare_side_effect(InputSideEffectIntent& intent) {
         }
         operation_side_effects_succeeded_ = false;
         side_effect_observer_failed_ = true;
+        ordinary_input_closed_ = true;
         return false;
     }
     const InputDesktopStatus desktop = input_desktop_status();
@@ -640,6 +668,7 @@ bool InputInjector::prepare_side_effect(InputSideEffectIntent& intent) {
         !on_input_desktop()) {
         operation_side_effects_succeeded_ = false;
         side_effect_observer_failed_ = true;
+        ordinary_input_closed_ = side_effect_state_unknown_ = true;
         return false;
     }
     intent.input_desktop_name = desktop.name;
@@ -651,6 +680,7 @@ bool InputInjector::prepare_side_effect(InputSideEffectIntent& intent) {
     }
     operation_side_effects_succeeded_ = false;
     side_effect_observer_failed_ = true;
+    ordinary_input_closed_ = true;
     return false;
 }
 
@@ -670,6 +700,7 @@ void InputInjector::complete_side_effect(const InputSideEffectIntent& intent,
     }
     operation_side_effects_succeeded_ = false;
     side_effect_observer_failed_ = true;
+    ordinary_input_closed_ = true;
 }
 
 HKL InputInjector::keyboard_layout() const {
@@ -734,6 +765,7 @@ void InputInjector::enter_desktop(const std::string& name, bool switched, bool s
     // there, so they wait for their own desktop as well.
     if (has_held_input()) abandon_current_desktop_state();
     held_keys_.clear();
+    raw_held_keys_.clear();
     held_buttons_ = 0;
     locks_seeded_ = false;
     for (TouchSlot& slot : touch_slots_) {
@@ -762,6 +794,7 @@ void InputInjector::abandon_current_desktop_state() {
             [&key](const HeldKey& kept) { return kept.legacy == key.legacy && kept.usage == key.usage; });
         if (!present) state->keys.push_back(key);
     }
+    for (const auto& key : raw_held_keys_) state->raw_keys.push_back(key);
     for (size_t i = 0; i < touch_slots_.size(); ++i) {
         if (touch_slots_[i].used && !state->touch[i].used) state->touch[i] = touch_slots_[i];
     }
@@ -791,6 +824,7 @@ void InputInjector::recover_desktop_state(const std::string& name, bool stopped_
     // aside), so the old state becomes this desktop's held state again.
     held_buttons_ = state.buttons;
     held_keys_ = std::move(state.keys);
+    raw_held_keys_ = std::move(state.raw_keys);
     touch_slots_ = state.touch;
     pen_down_ = state.pen_down;
     pen_x_ = state.pen_x;
@@ -822,6 +856,7 @@ void InputInjector::recover_desktop_state(const std::string& name, bool stopped_
         // a later retry; ordinary current-desktop failures stay unchanged.
         abandon_current_desktop_state();
         held_keys_.clear();
+        raw_held_keys_.clear();
         held_buttons_ = 0;
         for (TouchSlot& slot : touch_slots_) slot = TouchSlot{};
         pen_down_ = false;
@@ -833,10 +868,9 @@ InputCleanupStatus InputInjector::retry_abandoned_release() {
     std::lock_guard stop_lock(stop_mutex_);
     {
         std::lock_guard lock(stats_mutex_);
-        // A running injector retries on its own thread when it gets back to
-        // the desktop; an unknown observer result forbids further effects.
-        if (!cleanup_status_.thread_joined || !cleanup_status_.effects_known ||
-            cleanup_status_.abandoned_desktop_states == 0) {
+        // A running injector retries on its own thread. The original joined
+        // owner may reconcile storage failures, without admitting new input.
+        if (!cleanup_status_.thread_joined || cleanup_status_.complete()) {
             return cleanup_status_;
         }
     }
@@ -855,14 +889,19 @@ InputCleanupStatus InputInjector::retry_abandoned_release() {
 void InputInjector::retry_on_input_desktop() {
     operation_side_effect_count_ = 0;
     operation_side_effects_succeeded_ = true;
+    retirement_cleanup_ = true;
     try {
         std::string name;
         bool switched = false;
         // Only the name decides: this thread starts on the process desktop,
         // not on the one the injection thread last used.
-        if (attach_input_desktop(name, switched)) enter_desktop(name, false, true);
+        if (attach_input_desktop(name, switched)) {
+            enter_desktop(name, false, true);
+            if (has_held_input() || side_effect_observer_failed_) release_for_cleanup();
+        }
     } catch (...) {
         side_effect_observer_failed_ = true;
+        side_effect_state_unknown_ = ordinary_input_closed_ = true;
         ++cleanup_failed_release_attempts_;
     }
     publish_cleanup();
@@ -993,15 +1032,15 @@ InputCleanupStatus InputInjector::cleanup_status() const {
 }
 
 bool InputInjector::has_held_input() const {
-    return !held_keys_.empty() || held_buttons_ != 0 || pen_down_ ||
+    return !held_keys_.empty() || !raw_held_keys_.empty() || held_buttons_ != 0 || pen_down_ ||
         fallback_pointer_ != FallbackPointer::None ||
         std::any_of(touch_slots_.begin(), touch_slots_.end(), [](const auto& slot) { return slot.used; });
 }
 
 void InputInjector::publish_cleanup() {
     InputCleanupStatus snapshot;
-    snapshot.effects_known = !side_effect_observer_failed_;
-    snapshot.held_keys = held_keys_.size();
+    snapshot.effects_known = !side_effect_observer_failed_ && !side_effect_state_unknown_;
+    snapshot.held_keys = (std::max)(held_keys_.size(), raw_held_keys_.size());
     snapshot.held_buttons = held_buttons_;
     snapshot.touch_contacts = std::count_if(touch_slots_.begin(), touch_slots_.end(),
                                            [](const auto& slot) { return slot.used; });
@@ -1019,6 +1058,17 @@ void InputInjector::publish_cleanup() {
 
 void InputInjector::release_for_cleanup() {
     ++cleanup_release_attempts_;
+    if (side_effect_observer_failed_) retirement_cleanup_ = ordinary_input_closed_ = true;
+    if (retirement_cleanup_ && side_effect_observer_.recover_cleanup) {
+        bool known = false;
+        try { known = !side_effect_state_unknown_ && side_effect_observer_.recover_cleanup(side_effect_sequence_); } catch (...) {}
+        if (!known) {
+            side_effect_observer_failed_ = true;
+            ++cleanup_failed_release_attempts_;
+            return;
+        }
+        side_effect_observer_failed_ = false;
+    }
     release_all();
     if (has_held_input() || !operation_side_effects_succeeded_ || side_effect_observer_failed_)
         ++cleanup_failed_release_attempts_;
@@ -1050,6 +1100,8 @@ void InputInjector::run() {
                         if (dry_run_ && release_trace_observer_) {
                             release_trace_observer_("release_all_end");
                         }
+                    } else if (ordinary_input_closed_) {
+                        operation_side_effects_succeeded_ = false;
                     } else if (pending.has_text) {
                         apply_text(pending.text);
                     } else {
@@ -1062,6 +1114,7 @@ void InputInjector::run() {
                     // and let the external recovery owner retain prior intents.
                     operation_side_effects_succeeded_ = false;
                     side_effect_observer_failed_ = true;
+                    side_effect_state_unknown_ = ordinary_input_closed_ = true;
                     if (pending.release) ++cleanup_failed_release_attempts_;
                 }
                 publish_cleanup();
@@ -1090,6 +1143,7 @@ void InputInjector::run() {
                 follow_input_desktop_if_due();
             } catch (...) {
                 side_effect_observer_failed_ = true;
+                side_effect_state_unknown_ = ordinary_input_closed_ = true;
                 ++cleanup_failed_release_attempts_;
             }
         }
@@ -1100,8 +1154,9 @@ void InputInjector::run() {
         }
     }
     lock.unlock();
-    // Retry only on this injector's current desktop and owning thread. An
-    // unknown observer result permanently prohibits further side effects.
+    // Ordinary admission stays closed. Reconcile only original owner evidence
+    // and release on this injector's current desktop and owning thread.
+    retirement_cleanup_ = ordinary_input_closed_ = true;
     for (unsigned attempt = 0; attempt < 3; ++attempt) {
         operation_side_effect_count_ = 0;
         operation_side_effects_succeeded_ = true;
@@ -1109,6 +1164,7 @@ void InputInjector::run() {
             release_for_cleanup();
         } catch (...) {
             side_effect_observer_failed_ = true;
+            side_effect_state_unknown_ = true;
             ++cleanup_failed_release_attempts_;
         }
         publish_cleanup();
@@ -1524,52 +1580,43 @@ void InputInjector::apply_touch(const TouchEvent& event) {
     InputSideEffectIntent intent;
     intent.api = InputSideEffectApi::InjectTouchInput;
     intent.touch_contacts = contacts;
-    if (!prepare_side_effect(intent)) {
-        touch_slots_ = previous_slots;
-        std::lock_guard<std::mutex> lock(stats_mutex_);
-        ++stats_.failed;
-        return;
-    }
-
     uint32_t api_result = 0;
     uint32_t api_error = ERROR_SUCCESS;
-    if (dry_run_) {
-        try {
-            for (unsigned attempt = 0; attempt < 3; ++attempt) {
+    // Every actual retry has its own durable API boundary and exact return.
+    // A later successful retry may finish the logical frame, but cannot erase
+    // an earlier return or authorize a retry after its result failed to save.
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        if (!prepare_side_effect(intent)) {
+            touch_slots_ = previous_slots;
+            std::lock_guard<std::mutex> lock(stats_mutex_);
+            ++stats_.failed;
+            return;
+        }
+        if (dry_run_) {
+            try {
                 const DryRunInputApiResult simulated = dry_run_api_result_provider_
                     ? dry_run_api_result_provider_(intent)
                     : DryRunInputApiResult{1u, ERROR_SUCCESS};
                 api_result = simulated.return_value != 0 ? 1u : 0u;
                 api_error = simulated.last_error;
-                if (api_result != 0 || api_error != ERROR_NOT_READY || attempt == 2)
-                    break;
-                Sleep(1);
+            } catch (...) {
+                side_effect_observer_failed_ = true;
+                side_effect_state_unknown_ = ordinary_input_closed_ = true;
+                operation_side_effects_succeeded_ = false;
+                return;
             }
-        } catch (...) {
-            side_effect_observer_failed_ = true;
-            operation_side_effects_succeeded_ = false;
-            return;
-        }
-    } else {
-        // Windows can reject a touch frame with ERROR_NOT_READY if calls are
-        // too close together. The frame is not invalidated; retry the exact
-        // same frame a small bounded number of times.
-        for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        } else {
             SetLastError(ERROR_SUCCESS);
-            const BOOL injected = InjectTouchInput(
-                static_cast<UINT32>(contacts.size()), contacts.data());
-            if (injected != 0) {
-                api_result = 1;
-                api_error = ERROR_SUCCESS;
-                break;
-            }
-            api_error = GetLastError();
-            if (api_error != ERROR_NOT_READY || attempt == 2) break;
-            Sleep(1);
+            api_result = InjectTouchInput(static_cast<UINT32>(contacts.size()), contacts.data()) != 0 ? 1u : 0u;
+            api_error = api_result ? ERROR_SUCCESS : GetLastError();
         }
+        const bool previous_success = operation_side_effects_succeeded_;
+        complete_side_effect(intent, api_result, api_error, api_result != 0);
+        if (api_result || api_error != ERROR_NOT_READY || attempt == 2 || side_effect_observer_failed_) break;
+        operation_side_effects_succeeded_ = previous_success;
+        Sleep(1);
     }
     const bool ok = api_result != 0;
-    complete_side_effect(intent, api_result, api_error, ok);
     {
         std::lock_guard<std::mutex> lock(stats_mutex_);
         if (ok) {
@@ -1738,6 +1785,7 @@ void InputInjector::apply_pen(const PenEvent& event) {
             api_error = simulated.last_error;
         } catch (...) {
             side_effect_observer_failed_ = true;
+            side_effect_state_unknown_ = ordinary_input_closed_ = true;
             operation_side_effects_succeeded_ = false;
             return;
         }
@@ -2099,6 +2147,14 @@ void InputInjector::release_all() {
         }
         if (inserted != 1) break;
         held_keys_.pop_back();
+    }
+    // Unicode, Tab/Return taps and any accepted down whose higher-level
+    // bookkeeping could not finish still have their exact original payload.
+    if (!held_keys_.empty()) return;
+    while (!raw_held_keys_.empty()) {
+        INPUT up = raw_held_keys_.back();
+        up.ki.dwFlags |= KEYEVENTF_KEYUP;
+        if (send(up) != 1) break;
     }
 }
 

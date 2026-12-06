@@ -353,6 +353,28 @@ void test_disabled_controller() {
     check(controller.tick(host.source(), &error), "a disabled controller is a no-op");
     check(host.disconnects.empty(), "a disabled controller disconnects nothing");
 }
+void test_native_admission_ids(const std::filesystem::path& dir) {
+    FakeHost host;
+    const std::string runtime(32, 'a'), session(32, 'b');
+    auto info = viewer(1, "203.0.113.1:1000"); info.connection_id = session; host.viewers = {info};
+    chast::host::LiveConnectionController controller((dir / "native-ids.json").string(), runtime);
+    auto source = host.source(); source.runtime_id = runtime; std::string error;
+    check(controller.tick(source, &error), "native admission source publishes with its original runtime");
+    chast::host::LiveConnectionState state;
+    chast::host::read_live_connection_state(controller.state_path(), state, &error);
+    check(state.runtime_id == runtime && state.connections.size() == 1 && state.connections[0].connection_id == session,
+        "live state preserves the exact durable runtime and session ID instead of generating replacements");
+    auto other = source; other.runtime_id = std::string(32, 'c');
+    check(!controller.tick(other, &error), "another native listener cannot publish into this runtime");
+    host.viewers.clear(); check(controller.tick(source, &error), "original native viewer departure is observed");
+    info.native_connection_id = 2; host.viewers = {info};
+    check(controller.tick(source, &error), "duplicate durable session ID is safely omitted");
+    chast::host::read_live_connection_state(controller.state_path(), state, &error);
+    check(state.connections.empty(), "a departed durable ID cannot be retargeted to a new native viewer");
+    check(controller.publish_terminal(source, &error), "native listener terminal snapshot is published");
+    controller.start_runtime(runtime);
+    check(controller.ended() && !controller.tick(source, &error), "an externally supplied terminal runtime cannot be resurrected");
+}
 
 void test_command_applies_only_the_target(const std::filesystem::path& dir) {
     const std::filesystem::path path = dir / L"command.json";
@@ -652,6 +674,7 @@ int main() {
     test_snapshot_and_sequence(dir);
     test_terminal(dir);
     test_runtime_restart(dir);
+    test_native_admission_ids(dir);
     test_disabled_controller();
     test_command_applies_only_the_target(dir);
     test_command_rejections(dir);

@@ -354,6 +354,7 @@ endif()
 add_library(chast.clipboard STATIC
     src/clipboard/clipboard.cc
     src/clipboard/clipboard_worker.cc
+    src/clipboard/clipboard_staging.cc
     src/clipboard/clipboard_virtual.cc
     src/clipboard/clipboard_local.cc
     src/clipboard/clipboard_oledata.cc
@@ -368,7 +369,7 @@ target_link_libraries(chast.clipboard PUBLIC chast.base chast.security chast.png
 add_library(chast.transfer STATIC
     src/clipboard/file_transfer.cc)
 target_include_directories(chast.transfer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(chast.transfer PUBLIC chast.base chast.security shell32)
+target_link_libraries(chast.transfer PUBLIC chast.base chast.security shell32 OpenSSL::Crypto)
 
 # chast wire protocol, the MsQuic session and server-side input injection. No
 # DXGI or VPL dependency, so the receiver side links this without the capture
@@ -414,6 +415,36 @@ add_library(chast.host STATIC
     src/host/machine_state_security.cc
     src/host/host_client_strategy.cc
     src/host/live_connection.cc
+    src/host/control_cleanup_journal.cc
+    src/host/control_cleanup_input.cc
+    src/host/control_cleanup_power.cc
+    src/host/control_cleanup_block_input.cc
+    src/host/control_cleanup_wallpaper.cc
+    src/host/control_cleanup_directory.cc
+    src/host/control_cleanup_directory_borrow.cc
+    src/host/control_cleanup_barrier.cc
+    src/host/control_cleanup_receive.cc
+    src/host/control_cleanup_receive_history.cc
+    src/host/control_cleanup_recovery_lineage.cc
+    src/host/control_cleanup_adjudication.cc
+    src/win/control_cleanup_file_adjudication.cc
+    src/win/control_cleanup_producer_exit.cc
+    src/host/control_cleanup_receive_recovery.cc
+    src/host/control_cleanup_receive_verification.cc
+    src/host/control_cleanup_receive_resume.cc
+    src/host/control_cleanup_file_tree.cc
+    src/win/directory_owner.cc
+    src/host/control_cleanup_file.cc
+    src/host/control_cleanup_file_access.cc
+    src/host/control_cleanup_file_access_scope.cc
+    src/host/control_cleanup_source.cc
+    src/host/file_send_source.cc
+    src/win/file_owner.cc
+    src/win/file_access_owner.cc
+    src/win/file_access_scope.cc
+    src/win/observed_wallpaper.cc
+    src/win/block_input.cc
+    src/host/control_cleanup_admission.cc
     src/host/host_server.cc
     src/host/port_forward_relay.cc
     src/host/terminal_relay.cc
@@ -731,6 +762,50 @@ if(CHAST_BUILD_TESTS)
     # File-only, so it needs no GPU, network or interactive desktop.
     add_executable(chast-host-live-connection-test tests/host_live_connection_test.cc)
     target_link_libraries(chast-host-live-connection-test PRIVATE chast.host)
+    # Immutable machine-store cleanup intent/result records. Uses protected
+    # isolated files and synthetic effects; never changes desktop/devices.
+    add_executable(chast-control-cleanup-journal-test tests/control_cleanup_journal_test.cc)
+    target_link_libraries(chast-control-cleanup-journal-test PRIVATE chast.host)
+    add_executable(chast-control-cleanup-store-writer-test tests/control_cleanup_store_writer_test.cc)
+    target_link_libraries(chast-control-cleanup-store-writer-test PRIVATE chast.host)
+    add_executable(chast-control-cleanup-history-test tests/control_cleanup_history_test.cc)
+    target_link_libraries(chast-control-cleanup-history-test PRIVATE chast.host)
+    add_executable(chast-control-cleanup-receive-history-test tests/control_cleanup_receive_history_test.cc)
+    target_link_libraries(chast-control-cleanup-receive-history-test PRIVATE chast.host)
+    add_executable(chast-control-cleanup-receive-recovery-test tests/control_cleanup_receive_recovery_test.cc)
+    target_link_libraries(chast-control-cleanup-receive-recovery-test PRIVATE chast.host)
+    add_executable(chast-control-cleanup-input-test tests/control_cleanup_input_test.cc)
+    target_link_libraries(chast-control-cleanup-input-test PRIVATE chast.host)
+    add_executable(chast-control-cleanup-power-test tests/control_cleanup_power_test.cc)
+    target_link_libraries(chast-control-cleanup-power-test PRIVATE chast.host)
+    add_executable(chast-control-cleanup-block-input-test tests/control_cleanup_block_input_test.cc)
+    target_link_libraries(chast-control-cleanup-block-input-test PRIVATE chast.host)
+    add_executable(chast-control-cleanup-wallpaper-test tests/control_cleanup_wallpaper_test.cc)
+    target_link_libraries(chast-control-cleanup-wallpaper-test PRIVATE chast.host)
+    add_executable(chast-control-cleanup-directory-test tests/control_cleanup_directory_test.cc)
+    target_link_libraries(chast-control-cleanup-directory-test PRIVATE chast.host)
+    add_executable(chast-control-cleanup-file-test tests/control_cleanup_file_test.cc)
+    target_link_libraries(chast-control-cleanup-file-test PRIVATE chast.host)
+    add_executable(chast-control-cleanup-tree-test tests/control_cleanup_tree_test.cc)
+    target_link_libraries(chast-control-cleanup-tree-test PRIVATE chast.host)
+    add_executable(chast-control-cleanup-staging-lifetime-test tests/control_cleanup_staging_lifetime_test.cc)
+    target_link_libraries(chast-control-cleanup-staging-lifetime-test PRIVATE chast.host)
+    add_executable(chast-control-cleanup-receive-test tests/control_cleanup_receive_test.cc)
+    target_link_libraries(chast-control-cleanup-receive-test PRIVATE chast.host)
+    add_executable(chast-control-cleanup-file-tree-test tests/control_cleanup_file_tree_test.cc)
+    target_link_libraries(chast-control-cleanup-file-tree-test PRIVATE chast.host)
+    add_executable(chast-control-cleanup-sidecar-test tests/control_cleanup_sidecar_test.cc)
+    target_link_libraries(chast-control-cleanup-sidecar-test PRIVATE chast.host)
+    add_executable(chast-control-cleanup-checkpoint-test tests/control_cleanup_checkpoint_test.cc)
+    target_link_libraries(chast-control-cleanup-checkpoint-test PRIVATE chast.host)
+    add_executable(chast-control-cleanup-file-access-test tests/control_cleanup_file_access_test.cc)
+    target_link_libraries(chast-control-cleanup-file-access-test PRIVATE chast.host)
+    add_executable(chast-control-cleanup-file-access-scope-test tests/control_cleanup_file_access_scope_test.cc)
+    target_link_libraries(chast-control-cleanup-file-access-scope-test PRIVATE chast.host)
+    add_executable(chast-control-cleanup-source-test tests/control_cleanup_source_test.cc)
+    target_link_libraries(chast-control-cleanup-source-test PRIVATE chast.host)
+    add_executable(chast-control-cleanup-admission-test tests/control_cleanup_admission_test.cc)
+    target_link_libraries(chast-control-cleanup-admission-test PRIVATE chast.host)
 
     # Process-wide session leases are tested with callbacks; the test never
     # creates a real Windows power request.
@@ -872,6 +947,9 @@ if(CHAST_BUILD_TESTS)
     # session, so it skips itself when no interactive desktop exists.
     add_executable(chast-host-control-test tests/host_control_test.cc)
     target_link_libraries(chast-host-control-test PRIVATE chast.host)
+
+    add_executable(chast-clipboard-staging-test tests/clipboard_staging_test.cc)
+    target_link_libraries(chast-clipboard-staging-test PRIVATE chast.net)
 
     add_executable(chast-clipboard-async-test tests/clipboard_async_test.cc
         app/windows/viewer/viewer_engine.cc app/windows/viewer/display_video_receiver.cc)
@@ -1209,6 +1287,76 @@ if(CHAST_BUILD_TESTS)
     set_tests_properties(host_voice PROPERTIES TIMEOUT 180)
     add_test(NAME host_control COMMAND chast-host-control-test)
     set_tests_properties(host_control PROPERTIES TIMEOUT 180)
+    add_test(NAME clipboard_staging COMMAND chast-clipboard-staging-test)
+    add_test(NAME control_cleanup_journal COMMAND chast-control-cleanup-journal-test)
+    set_tests_properties(control_cleanup_journal PROPERTIES TIMEOUT 45)
+    add_test(NAME control_cleanup_store_writer COMMAND chast-control-cleanup-store-writer-test)
+    set_tests_properties(control_cleanup_store_writer PROPERTIES TIMEOUT 60)
+    add_test(NAME control_cleanup_history COMMAND chast-control-cleanup-history-test)
+    set_tests_properties(control_cleanup_history PROPERTIES TIMEOUT 90)
+    add_test(NAME control_cleanup_store_history COMMAND chast-control-cleanup-history-test --store-history-tests)
+    set_tests_properties(control_cleanup_store_history PROPERTIES TIMEOUT 90)
+    add_test(NAME control_cleanup_receive_history COMMAND chast-control-cleanup-receive-history-test)
+    set_tests_properties(control_cleanup_receive_history PROPERTIES TIMEOUT 120)
+    add_test(NAME control_cleanup_receive_recovery COMMAND chast-control-cleanup-receive-recovery-test)
+    set_tests_properties(control_cleanup_receive_recovery PROPERTIES TIMEOUT 120)
+    add_test(NAME control_cleanup_receive_resume COMMAND chast-control-cleanup-receive-recovery-test --resume-tests)
+    set_tests_properties(control_cleanup_receive_resume PROPERTIES TIMEOUT 180)
+    add_test(NAME control_cleanup_receive_publication COMMAND chast-control-cleanup-receive-recovery-test --publication-tests)
+    set_tests_properties(control_cleanup_receive_publication PROPERTIES TIMEOUT 180)
+    add_test(NAME control_cleanup_receive_host COMMAND chast-control-cleanup-receive-recovery-test --host-resume-tests)
+    set_tests_properties(control_cleanup_receive_host PROPERTIES TIMEOUT 180)
+    add_test(NAME control_cleanup_receive_resume_history COMMAND chast-control-cleanup-receive-recovery-test --resume-history-tests)
+    set_tests_properties(control_cleanup_receive_resume_history PROPERTIES TIMEOUT 180)
+    add_test(NAME control_cleanup_receive_restart COMMAND chast-control-cleanup-receive-recovery-test --restart-tests)
+    set_tests_properties(control_cleanup_receive_restart PROPERTIES TIMEOUT 240)
+    add_test(NAME control_cleanup_recovery_lineage COMMAND chast-control-cleanup-receive-recovery-test --lineage-tests)
+    set_tests_properties(control_cleanup_recovery_lineage PROPERTIES TIMEOUT 180)
+    add_test(NAME control_cleanup_adjudication COMMAND chast-control-cleanup-receive-recovery-test --adjudication-tests)
+    set_tests_properties(control_cleanup_adjudication PROPERTIES TIMEOUT 180)
+    add_test(NAME control_cleanup_file_adjudication COMMAND chast-control-cleanup-receive-recovery-test --file-adjudication-tests)
+    set_tests_properties(control_cleanup_file_adjudication PROPERTIES TIMEOUT 180)
+    add_test(NAME control_cleanup_input COMMAND chast-control-cleanup-input-test)
+    set_tests_properties(control_cleanup_input PROPERTIES TIMEOUT 45)
+    add_test(NAME control_cleanup_power COMMAND chast-control-cleanup-power-test)
+    set_tests_properties(control_cleanup_power PROPERTIES TIMEOUT 45)
+    add_test(NAME control_cleanup_block_input COMMAND chast-control-cleanup-block-input-test)
+    set_tests_properties(control_cleanup_block_input PROPERTIES TIMEOUT 45)
+    add_test(NAME control_cleanup_wallpaper COMMAND chast-control-cleanup-wallpaper-test)
+    set_tests_properties(control_cleanup_wallpaper PROPERTIES TIMEOUT 45)
+    add_test(NAME control_cleanup_directory COMMAND chast-control-cleanup-directory-test)
+    set_tests_properties(control_cleanup_directory PROPERTIES TIMEOUT 45)
+    add_test(NAME control_cleanup_file COMMAND chast-control-cleanup-file-test)
+    set_tests_properties(control_cleanup_file PROPERTIES TIMEOUT 60)
+    add_test(NAME control_cleanup_tree COMMAND chast-control-cleanup-tree-test)
+    set_tests_properties(control_cleanup_tree PROPERTIES TIMEOUT 90)
+    add_test(NAME control_cleanup_staging_lifetime COMMAND chast-control-cleanup-staging-lifetime-test)
+    set_tests_properties(control_cleanup_staging_lifetime PROPERTIES TIMEOUT 90)
+    add_test(NAME control_cleanup_receive COMMAND chast-control-cleanup-receive-test)
+    set_tests_properties(control_cleanup_receive PROPERTIES TIMEOUT 180)
+    add_test(NAME control_cleanup_file_tree COMMAND chast-control-cleanup-file-tree-test)
+    set_tests_properties(control_cleanup_file_tree PROPERTIES TIMEOUT 180)
+    add_test(NAME control_cleanup_sidecar COMMAND chast-control-cleanup-sidecar-test)
+    set_tests_properties(control_cleanup_sidecar PROPERTIES TIMEOUT 180)
+    add_test(NAME control_cleanup_checkpoint COMMAND chast-control-cleanup-checkpoint-test)
+    set_tests_properties(control_cleanup_checkpoint PROPERTIES TIMEOUT 240)
+    add_test(NAME control_cleanup_file_access COMMAND chast-control-cleanup-file-access-test)
+    set_tests_properties(control_cleanup_file_access PROPERTIES TIMEOUT 240)
+    add_test(NAME control_cleanup_file_access_scope COMMAND chast-control-cleanup-file-access-scope-test)
+    set_tests_properties(control_cleanup_file_access_scope PROPERTIES TIMEOUT 240)
+    add_test(NAME control_cleanup_source COMMAND chast-control-cleanup-source-test)
+    set_tests_properties(control_cleanup_source PROPERTIES TIMEOUT 240)
+    add_test(NAME control_cleanup_source_host COMMAND chast-host-control-test --durable-source)
+    set_tests_properties(control_cleanup_source_host PROPERTIES TIMEOUT 240)
+    add_test(NAME control_cleanup_source_legacy_host COMMAND chast-host-control-test --file-source)
+    set_tests_properties(control_cleanup_source_legacy_host PROPERTIES TIMEOUT 120)
+    add_test(NAME control_cleanup_admission COMMAND chast-control-cleanup-admission-test)
+    set_tests_properties(control_cleanup_admission PROPERTIES TIMEOUT 60)
+    add_test(NAME control_cleanup_host COMMAND chast-host-control-test --durable-admission)
+    set_tests_properties(control_cleanup_host PROPERTIES TIMEOUT 90)
+    add_test(NAME control_cleanup_wallpaper_host COMMAND chast-host-control-test --durable-wallpaper)
+    set_tests_properties(control_cleanup_wallpaper_host PROPERTIES TIMEOUT 90)
+    set_tests_properties(clipboard_staging PROPERTIES TIMEOUT 45)
     add_test(NAME clipboard_async COMMAND chast-clipboard-async-test)
     set_tests_properties(clipboard_async PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     add_test(NAME clipboard_listener COMMAND chast-clipboard-listener-test)
@@ -1486,6 +1634,40 @@ if(CHAST_BUILD_TESTS)
     # Fail-closed allowlist: new CTests stay out of the reviewed safe batch
     # until their side effects have been audited explicitly.
     set(CHAST_REVIEWED_NONDESTRUCTIVE_TESTS
+        control_cleanup_journal
+        control_cleanup_store_writer
+        control_cleanup_history
+        control_cleanup_store_history
+        control_cleanup_receive_history
+        control_cleanup_receive_recovery
+        control_cleanup_receive_resume
+        control_cleanup_receive_publication
+        control_cleanup_receive_host
+        control_cleanup_receive_resume_history
+        control_cleanup_receive_restart
+        control_cleanup_recovery_lineage
+        control_cleanup_adjudication
+        control_cleanup_file_adjudication
+        control_cleanup_input
+        control_cleanup_power
+        control_cleanup_block_input
+        control_cleanup_wallpaper
+        control_cleanup_directory
+        control_cleanup_file
+        control_cleanup_tree
+        control_cleanup_staging_lifetime
+        control_cleanup_receive
+        control_cleanup_file_tree
+        control_cleanup_sidecar
+        control_cleanup_checkpoint
+        control_cleanup_file_access
+        control_cleanup_file_access_scope
+        control_cleanup_source
+        control_cleanup_source_host
+        control_cleanup_source_legacy_host
+        control_cleanup_admission
+        control_cleanup_host
+        control_cleanup_wallpaper_host
         cursor
         capture_transform
         png_writer
@@ -1554,6 +1736,7 @@ if(CHAST_BUILD_TESTS)
         clipboard_write_registration
         clipboard_listener_startup
         clipboard_oledata
+        clipboard_staging
         lock_after_session
         virtual_display
         machine_state_security
@@ -1586,9 +1769,9 @@ if(CHAST_BUILD_TESTS)
     )
     list(LENGTH CHAST_REVIEWED_NONDESTRUCTIVE_TESTS
          CHAST_REVIEWED_NONDESTRUCTIVE_TEST_COUNT)
-    if(NOT CHAST_REVIEWED_NONDESTRUCTIVE_TEST_COUNT EQUAL 97)
+    if(NOT CHAST_REVIEWED_NONDESTRUCTIVE_TEST_COUNT EQUAL 132)
         message(FATAL_ERROR
-            "The reviewed non-destructive CTest allowlist must contain 97 tests")
+            "The reviewed non-destructive CTest allowlist must contain 132 tests")
     endif()
     foreach(test_name IN LISTS CHAST_REVIEWED_NONDESTRUCTIVE_TESTS)
         if(NOT test_name IN_LIST CHAST_TESTS)

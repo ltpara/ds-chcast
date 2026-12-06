@@ -14,6 +14,8 @@
 
 #include "chast/protocol.h"
 #include "chast/security.h"
+#include "chast/file_owner.h"
+#include <openssl/evp.h>
 
 namespace chast {
 
@@ -569,6 +571,19 @@ struct FileReader::Impl {
     std::unique_ptr<Sha256> hash;
     std::mutex operation;
     bool retired = false;
+    bool source_mode = false;
+    bool source_retained = false;
+    FileSourceObserver source_observer;
+    std::shared_ptr<IObservedFileObject> original_source;
+    EVP_MD_CTX* source_hash = nullptr;
+    std::atomic<bool> source_closed{false};
+    FileSourceIntent source_intent;
+    FileSourceResult source_result;
+    uint64_t source_sequence = 0, source_position = 0, source_size = 0, source_hashed = 0, source_reads = 0;
+    bool source_pending = false, source_authorized = false, source_veto = false;
+    bool source_bound = false, source_hash_started = false, source_hash_finished = false, source_eof = false, source_hash_returned = false;
+    std::array<uint8_t,32> source_digest{};
+    std::string source_error;
     std::shared_ptr<detail::FileCleanupResult> result = std::make_shared<detail::FileCleanupResult>();
     struct Call {
         Impl& state;
@@ -581,8 +596,71 @@ struct FileReader::Impl {
             state.result->status.in_progress = false; state.result->status.calls_drained = true;
         }
     };
-    ~Impl() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); }
+    ~Impl() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); EVP_MD_CTX_free(source_hash); }
+    bool source_prefix(EVP_MD_CTX* context, std::array<uint8_t,32>& digest) {
+        std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> copy(EVP_MD_CTX_new(), EVP_MD_CTX_free); unsigned length = 0;
+        return copy && context && EVP_MD_CTX_copy_ex(copy.get(), context) == 1 && EVP_DigestFinal_ex(copy.get(), digest.data(), &length) == 1 && length == digest.size();
+    }
+    FileSourceCallStatus source_status_locked() const {
+        FileSourceCallStatus s; s.binding = source_observer.binding; s.observed = source_mode; s.ordinary_closed = source_closed;
+        s.sequence = source_sequence; s.position = source_position; s.hashed = source_hashed; s.returned_reads = source_reads;
+        s.calls_drained = true; s.effects_known = !source_pending; s.bound = source_bound; s.hash_started = source_hash_started;
+        s.hash_finished = source_hash_finished; s.hash_returned = source_hash_returned; s.hash_released = source_hash == nullptr;
+        s.source_released = !original_source; s.digest = source_digest; s.error = source_error; return s;
+    }
+    FileSourceCallStatus source_status() {
+        std::unique_lock lock(operation, std::try_to_lock); if (lock.owns_lock()) return source_status_locked();
+        FileSourceCallStatus s; s.binding = source_observer.binding; s.observed = source_mode; s.ordinary_closed = source_closed; s.calling = true; return s;
+    }
+    FileCleanupStatus observed_source_status() {
+        const auto source = source_status(); FileCleanupStatus s; s.observed = source.observed; s.resource = "file_source";
+        s.transfer_id = source.binding.request.transfer_id; s.name = sanitize_received_name(wide_to_utf8(source.binding.request.final_leaf));
+        s.cleanup_requested = source.ordinary_closed; s.in_progress = source.calling; s.calls_drained = source.calls_drained;
+        s.hash_closed = source.hash_released; s.file_closed = source.source_released && source_observer.native_verified && source_observer.native_verified();
+        s.artifacts_resolved = true; s.disposition = FileCleanupDisposition::NoFiles; s.error = source.error; return s;
+    }
+    template<class F> bool source_call(FileSourceApi api, uint64_t offset, uint32_t requested, F&& execute, std::string* error) {
+        if (!source_retained || source_pending || source_sequence == UINT64_MAX || (api != FileSourceApi::Release && source_closed)) { if (error) *error = "original source ordinary admission is closed"; return false; }
+        FileSourceNativeEvidence before; const bool native = api == FileSourceApi::Read || api == FileSourceApi::HashChunk || api == FileSourceApi::Seek;
+        if (native && (!source_observer.native_evidence || !source_observer.native_evidence(before, &source_error))) { source_closed = true; if (error) *error = source_error; return false; }
+        source_intent = {source_observer.binding.object, ++source_sequence, native ? before.sequence+1 : 0, native ? before.handle : 0,
+            offset, requested, api, api == FileSourceApi::Release};
+        source_pending = true; source_authorized = source_veto = false; source_result = {};
+        try { source_authorized = source_observer.prepare(source_intent); } catch (...) {}
+        if (!source_authorized || (api != FileSourceApi::Release && source_closed)) {
+            try { source_veto = source_observer.not_submitted(source_intent); } catch (...) {} source_authorized = false;
+            source_closed = true; source_error = "original source operation was not submitted"; if (error) *error = source_error; return false;
+        }
+        source_result.sequence = source_sequence; source_result.api = api;
+        try { execute(source_result); } catch (...) { source_result.success = false; source_result.error = "original source operation failed before its result returned"; }
+        source_result.hashed = source_hashed; source_result.position = source_position; source_result.digest = source_digest;
+        if (source_result.error.size() > 1024) source_result.error.resize(1024); for (auto& c : source_result.error) if (!c) c = '?';
+        bool saved = false; try { saved = source_observer.complete(source_result); } catch (...) {}
+        if (saved) source_pending = false;
+        if (!saved || !source_result.success) { source_closed = true; source_error = !saved ? "original source result was not acknowledged" :
+            source_result.error.empty() ? "original source operation failed" : source_result.error; }
+        else source_error.clear();
+        if (error) *error = source_error; return saved && source_result.success;
+    }
+    bool source_native_return(FileSourceResult& r) {
+        FileSourceNativeEvidence n; std::string error;
+        if (!source_observer.native_evidence(n, &error)) { r.error = error; return false; }
+        if (n.sequence != source_intent.native_sequence) { r.error = "original source native operation was not observed"; return false; }
+        r.native = std::move(n); source_position = r.native.position; return true;
+    }
+    bool close_source(std::string* error) {
+        source_closed = true; std::unique_lock lock(operation, std::try_to_lock);
+        if (!lock.owns_lock()) { if (error) *error = "original source call is still in flight"; return false; }
+        if (!source_retained) { original_source.reset(); if (error) error->clear(); return true; }
+        if (source_pending && source_authorized && !source_veto) { try { source_observer.complete(source_result); } catch (...) {} }
+        bool reconciled = false; try { reconciled = source_observer.recover_cleanup(); } catch (...) {}
+        if (!reconciled) { if (error) *error = "original source journal cannot reconcile its outcome"; return false; }
+        source_pending = false; source_error.clear();
+        if (!original_source && !source_hash) { if (error) error->clear(); return true; }
+        return source_call(FileSourceApi::Release, 0, 0, [&](auto& r) { EVP_MD_CTX_free(source_hash); source_hash = nullptr; original_source.reset(); r.success = true; }, error);
+    }
     bool close(std::string* error = nullptr, bool only_if_needed = false) {
+        if (source_mode) return close_source(error);
         std::lock_guard lock(operation);
         if (only_if_needed && retired) return false;
         { std::lock_guard result_lock(result->mutex); if (result->status.complete()) { if (error) error->clear(); return true; } }
@@ -607,7 +685,35 @@ struct FileReader::Impl {
 FileReader::FileReader() : impl_(std::make_shared<Impl>()) {}
 FileReader::~FileReader() { (void)impl_->close(nullptr, true); }
 FileCleanupObservation FileReader::observe_cleanup() const {
+    if (impl_->source_mode) return FileCleanupObservation([state = impl_] { return state->observed_source_status(); }, [state = impl_] { return state->close_source(nullptr); });
     return FileCleanupObservation(impl_->result, [state = impl_] { return state->close(); });
+}
+FileSourceCallObservation FileReader::observe_source() const {
+    if (!impl_->source_mode) return {}; FileSourceCallObservation o; const auto state = impl_;
+    o.read = [state] { return state->source_status(); }; o.close_admission = [state] { state->source_closed = true; };
+    o.retry = [state] { return state->close_source(nullptr); }; return o;
+}
+std::unique_ptr<FileReader> FileReader::open_observed(std::shared_ptr<IObservedFileObject> original, FileSourceObserver observer,
+    std::string* error, FileCleanupObservation* cleanup) {
+    if (error) error->clear();
+    if (!original || !observer.retain_original || !observer.accept_file || !observer.native_evidence || !observer.native_verified ||
+        !observer.prepare || !observer.not_submitted || !observer.complete || !observer.recover_cleanup) { if (error) *error = "source reader lacks its original file and durable callbacks"; return {}; }
+    auto reader = std::unique_ptr<FileReader>(new FileReader()); auto& state = *reader->impl_;
+    state.source_mode = true; state.source_observer = std::move(observer); state.original_source = std::move(original);
+    std::lock_guard operation(state.operation);
+    if (cleanup) *cleanup = reader->observe_cleanup(); bool retained = false;
+    try { retained = state.source_observer.retain_original(reader->observe_source()); } catch (...) {}
+    if (!retained) { state.source_closed = true; state.original_source.reset(); if (error) *error = "original source reader retention was not acknowledged"; return {}; }
+    state.source_retained = true;
+    if (!state.source_observer.accept_file(state.original_source, error)) { state.source_closed = true; return {}; }
+    const auto status = state.original_source->status();
+    const bool initialized = state.source_call(FileSourceApi::Bind, 0, 0, [&](auto& r) {
+        if (!state.source_observer.native_evidence(r.native, &r.error)) return;
+        r.success = state.original_source->ready() && status.mode == FileObjectMode::Source && status.object_id == state.source_observer.binding.file_object &&
+            r.native.acknowledged && r.native.succeeded && r.native.position == 0 && r.native.length <= kMaxFileTransferBytes;
+        if (r.success) { state.source_bound = true; state.source_size = r.native.length; state.source_position = r.native.position; }
+    }, error);
+    return initialized && !state.source_closed ? std::move(reader) : std::unique_ptr<FileReader>{};
 }
 std::unique_ptr<FileReader> FileReader::open(const std::string& path, std::string* error,
     FileCleanupObservation* cleanup, uint32_t transfer_id, bool hashing, const std::function<bool()>& cancelled) {
@@ -623,19 +729,40 @@ std::unique_ptr<FileReader> FileReader::open(const std::string& path, std::strin
     const auto resolved = absolute_path(utf8_to_wide(path));
     if (resolved.empty()) { if (error) *error = "the file path is not usable"; return {}; }
     state.file = CreateFileW(long_path(resolved).c_str(), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_SHARE_READ, nullptr, OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (state.file == INVALID_HANDLE_VALUE) {
         if (error) *error = "cannot open " + path + " (error " + std::to_string(GetLastError()) + ")";
         return {};
     }
     if (!plain_handle(state.file, false)) { if (error) *error = "the source is not a regular file"; return {}; }
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(state.file, &size) || size.QuadPart < 0 || static_cast<uint64_t>(size.QuadPart) > kMaxFileTransferBytes) {
+        if (error) *error = "the source size is unavailable or past the protocol limit"; return {};
+    }
     return reader;
 }
 bool FileReader::read(uint8_t* bytes, size_t capacity, size_t& received, std::string* error,
     const std::function<bool()>& cancelled) {
     received = 0;
     std::lock_guard operation(impl_->operation);
+    if (impl_->source_mode) {
+        auto& state = *impl_;
+        if (!state.source_bound || !state.source_hash_finished || state.source_closed || state.source_pending || !state.original_source ||
+            read_cancelled(cancelled, error)) { if (error && error->empty()) *error = "original source read is closed or has no confirmed hash"; return false; }
+        if (!capacity) { if (error) error->clear(); return true; }
+        if (!bytes) { if (error) *error = "source read requires an output buffer"; return false; }
+        const auto bounded = std::min<size_t>(capacity, kIoChunk); std::vector<uint8_t> original(bounded);
+        const bool observed = state.source_call(FileSourceApi::Read, state.source_position, static_cast<uint32_t>(bounded), [&](auto& r) {
+            size_t got = 0; const bool read = state.original_source->read(original, got, &r.error);
+            if (!state.source_native_return(r)) return;
+            r.success = read && got == r.native.transferred && state.source_position <= state.source_size && !state.source_closed && !read_cancelled(cancelled, &r.error);
+            if (r.success) { r.count = got; r.eof = got == 0; }
+        }, error);
+        if (!observed || state.source_closed || read_cancelled(cancelled, error)) return false;
+        received = static_cast<size_t>(state.source_result.count); std::copy_n(original.begin(), received, bytes); ++state.source_reads;
+        if (error) error->clear(); return true;
+    }
     if (impl_->retired || impl_->file == INVALID_HANDLE_VALUE) { if (error) *error = "the source file is closed"; return false; }
     Impl::Call call(*impl_);
     if (read_cancelled(cancelled, error)) return false;
@@ -651,6 +778,16 @@ bool FileReader::read(uint8_t* bytes, size_t capacity, size_t& received, std::st
 }
 bool FileReader::seek(uint64_t offset, std::string* error) {
     std::lock_guard operation(impl_->operation);
+    if (impl_->source_mode) {
+        auto& state = *impl_;
+        if (!state.source_bound || state.source_closed || state.source_pending || !state.original_source || offset > state.source_size) {
+            if (error) *error = "original source seek exceeds its confirmed file or ordinary admission"; return false;
+        }
+        return state.source_call(FileSourceApi::Seek, offset, 0, [&](auto& r) {
+            const bool moved = state.original_source->seek(offset, &r.error);
+            if (!state.source_native_return(r)) return; r.success = moved && r.native.position == offset && !state.source_closed;
+        }, error) && !state.source_closed;
+    }
     if (impl_->retired || impl_->file == INVALID_HANDLE_VALUE || offset > kMaxFileTransferBytes) {
         if (error) *error = "the source file cannot seek to that offset"; return false;
     }
@@ -665,6 +802,52 @@ bool FileReader::hash(uint64_t& size, std::array<uint8_t, 32>& digest, std::stri
     const std::function<bool()>& cancelled) {
     size = 0; digest.fill(0);
     std::lock_guard operation(impl_->operation);
+    if (impl_->source_mode) {
+        auto& state = *impl_;
+        if (!state.source_bound || state.source_closed || state.source_pending || !state.original_source || state.source_hash_started || read_cancelled(cancelled, error)) {
+            if (error && error->empty()) *error = "original source hash is unavailable or already consumed"; return false;
+        }
+        std::vector<uint8_t> original(kIoChunk);
+        if (state.source_position && !state.source_call(FileSourceApi::Seek, 0, 0, [&](auto& r) {
+            const bool moved = state.original_source->seek(0, &r.error); if (!state.source_native_return(r)) return;
+            r.success = moved && r.native.position == 0 && !state.source_closed;
+        }, error)) return false;
+        if (!state.source_call(FileSourceApi::HashStart, 0, 0, [&](auto& r) {
+            std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+            std::array<uint8_t,32> prefix{};
+            if (!context || EVP_DigestInit_ex(context.get(), EVP_sha256(), nullptr) != 1 || !state.source_prefix(context.get(), prefix)) {
+                r.error = "cannot initialize the original source hash"; return;
+            }
+            state.source_hash = context.release(); state.source_hash_started = true; state.source_digest = prefix; r.success = true;
+        }, error)) return false;
+        for (;;) {
+            if (state.source_closed || read_cancelled(cancelled, error)) { state.source_closed = true; return false; }
+            const bool observed = state.source_call(FileSourceApi::HashChunk, state.source_position, static_cast<uint32_t>(original.size()), [&](auto& r) {
+                // Commit a copied hash state only after its actual read and
+                // prefix computation succeed. A failed allocation/query leaves
+                // the original hash state unchanged, with no native read replay.
+                std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> next(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+                if (!next || EVP_MD_CTX_copy_ex(next.get(), state.source_hash) != 1) { r.error = "cannot prepare the next original source hash state"; return; }
+                size_t got = 0; const bool read = state.original_source->read(original, got, &r.error);
+                if (!state.source_native_return(r)) return;
+                if (!read || got != r.native.transferred || state.source_position > state.source_size || state.source_hashed > state.source_size - got ||
+                    state.source_closed || read_cancelled(cancelled, &r.error)) return;
+                std::array<uint8_t,32> prefix{};
+                if (EVP_DigestUpdate(next.get(), original.data(), got) != 1 || !state.source_prefix(next.get(), prefix)) { r.error = "original source hash update failed"; return; }
+                EVP_MD_CTX_free(state.source_hash); state.source_hash = next.release(); state.source_hashed += got; state.source_digest = prefix;
+                state.source_eof = got == 0; r.count = got; r.eof = state.source_eof; r.success = true;
+            }, error);
+            if (!observed || state.source_closed) return false; if (state.source_eof) break;
+        }
+        if (!state.source_call(FileSourceApi::HashFinish, 0, 0, [&](auto& r) {
+            std::array<uint8_t,32> final{};
+            if (state.source_hashed != state.source_size || !state.source_prefix(state.source_hash, final) || final != state.source_digest) {
+                r.error = "original source size or final hash could not be verified"; return;
+            }
+            state.source_hash_finished = true; r.success = true;
+        }, error) || state.source_closed || read_cancelled(cancelled, error)) return false;
+        size = state.source_hashed; digest = state.source_digest; state.source_hash_returned = true; if (error) error->clear(); return true;
+    }
     if (impl_->retired || impl_->file == INVALID_HANDLE_VALUE) { if (error) *error = "the source file is closed"; return false; }
     Impl::Call call(*impl_);
     if (read_cancelled(cancelled, error)) return false;
@@ -732,13 +915,60 @@ struct FileReceiver::Impl {
     std::array<uint8_t, 32> digest{};
     std::array<uint8_t, 16> generation{};
     HANDLE file = INVALID_HANDLE_VALUE;
-    std::unique_ptr<Sha256> hash = std::make_unique<Sha256>();
+    std::unique_ptr<Sha256> hash;
+    EVP_MD_CTX* observed_hash = nullptr;
+    const bool observed_mode;
+    const bool resumed_mode;
+    std::shared_ptr<IResumedFileReceive> resumed_owner;
+    std::shared_ptr<IObservedFileObject> original_file;
+    FileReceiveObserver receive_observer;
+    std::optional<FileReceiveCheckpoint> checkpoint_observation;
+    std::atomic<bool> receive_closed{false};
     FileArtifact part, sidecar;
     bool keep_on_destroy = false, cleanup_requested = false, preserve = false;
     bool published = false, discard_required = false;
     std::function<bool()> cancelled;
     std::mutex operation;
     std::shared_ptr<detail::FileCleanupResult> result = std::make_shared<detail::FileCleanupResult>();
+    explicit Impl(bool observed, bool resumed = false) : observed_mode(observed), resumed_mode(resumed) {
+        if (resumed) return;
+        if (!observed) hash = std::make_unique<Sha256>();
+        else { observed_hash = EVP_MD_CTX_new(); if (observed_hash && EVP_DigestInit_ex(observed_hash, EVP_sha256(), nullptr) != 1) {
+            EVP_MD_CTX_free(observed_hash); observed_hash = nullptr;
+        } }
+    }
+    bool hash_ready() const { return observed_mode ? observed_hash != nullptr : hash && hash->ready(); }
+    bool hash_update(const uint8_t* bytes, size_t size) { return observed_mode ? observed_hash && EVP_DigestUpdate(observed_hash, bytes, size) == 1 : hash->update(bytes, size); }
+    bool hash_finish(std::array<uint8_t, 32>& digest) {
+        if (!observed_mode) return hash->finish(digest); unsigned length = 0;
+        return observed_hash && EVP_DigestFinal_ex(observed_hash, digest.data(), &length) == 1 && length == digest.size();
+    }
+    bool hash_close() {
+        if (!observed_mode) return !hash || hash->close(); EVP_MD_CTX_free(observed_hash); observed_hash = nullptr; return true;
+    }
+    void close_receive_admission() {
+        receive_closed = true; if (resumed_owner) resumed_owner->close_admission(); std::shared_ptr<IObservedFileObject> file;
+        { std::lock_guard lock(result->mutex); file = original_file; } if (file) file->close_admission();
+    }
+    FileCleanupStatus observed_status() const {
+        FileCleanupStatus status; { std::lock_guard lock(result->mutex); status = result->status; }
+        const bool verified = receive_observer.file_verified && receive_observer.file_verified();
+        status.file_closed = status.artifacts_resolved = verified;
+        if (status.cleanup_requested) {
+            status.disposition = verified ? (receive_observer.file_opened && receive_observer.file_opened() ? FileCleanupDisposition::Removed : FileCleanupDisposition::NoFiles) : FileCleanupDisposition::Unknown;
+            status.error = verified && status.hash_closed ? std::string{} : "original staging file/call cleanup remains pending";
+        }
+        return status;
+    }
+    FileCleanupStatus resumed_status() const {
+        auto status = resumed_owner ? resumed_owner->cleanup_status() : FileCleanupStatus{};
+        std::lock_guard lock(result->mutex);
+        status.cleanup_requested = status.cleanup_requested || result->status.cleanup_requested;
+        status.cleanup_attempts = result->status.cleanup_attempts;
+        status.calls_drained = status.calls_drained && result->status.calls_drained;
+        status.in_progress = status.in_progress || result->status.in_progress;
+        return status;
+    }
     struct Call {
         Impl& impl;
         explicit Call(Impl& value) : impl(value) {
@@ -751,11 +981,15 @@ struct FileReceiver::Impl {
         }
     };
     ~Impl() {
+        EVP_MD_CTX_free(observed_hash);
         if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
         if (part.deleting != INVALID_HANDLE_VALUE) CloseHandle(part.deleting);
         if (sidecar.deleting != INVALID_HANDLE_VALUE) CloseHandle(sidecar.deleting);
     }
-    bool is_cancelled() const { return cancelled && cancelled(); }
+    bool is_cancelled() const {
+        if (receive_closed) return true;
+        try { return cancelled && cancelled(); } catch (...) { return true; }
+    }
     bool valid_resume(std::string& error, bool& retryable) {
         HANDLE opened = CreateFileW(long_path(part_path).c_str(), GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
@@ -820,6 +1054,22 @@ struct FileReceiver::Impl {
         return remove_owned_artifact(sidecar_path, sidecar, error, retryable);
     }
     bool cleanup_locked(bool keep_partial) {
+        if (resumed_mode) {
+            receive_closed = true; cleanup_requested = true;
+            resumed_owner->close_admission(); const bool completed = resumed_owner->cleanup(nullptr);
+            auto actual = resumed_owner->cleanup_status(); std::lock_guard lock(result->mutex);
+            actual.cleanup_requested = true; actual.cleanup_attempts = result->status.cleanup_attempts + 1;
+            actual.calls_drained = result->status.calls_drained; actual.in_progress = result->status.in_progress;
+            result->status = std::move(actual); return completed;
+        }
+        if (observed_mode) {
+            receive_closed = true; cleanup_requested = true; if (original_file) original_file->close_admission();
+            const bool released = hash_close(); const bool verified = receive_observer.file_verified && receive_observer.file_verified();
+            std::lock_guard lock(result->mutex); auto& status = result->status;
+            status.cleanup_requested = true; ++status.cleanup_attempts; status.hash_closed = released;
+            status.file_closed = status.artifacts_resolved = verified; status.error = verified ? std::string{} : "original staging file retirement remains pending";
+            return released && verified;
+        }
         if (!cleanup_requested) {
             cleanup_requested = true;
             preserve = keep_partial && !discard_required && !published;
@@ -832,7 +1082,7 @@ struct FileReceiver::Impl {
             else if (!CloseHandle(file)) error = "cannot close the partial file";
             else file = INVALID_HANDLE_VALUE;
         }
-        const bool hash_closed = !hash || hash->close();
+        const bool hash_closed = hash_close();
         if (!hash_closed && error.empty()) error = "cannot close the file hash provider";
         bool resolved = false;
         FileCleanupDisposition disposition = published ? FileCleanupDisposition::Published : FileCleanupDisposition::Unknown;
@@ -1591,9 +1841,92 @@ FileCode split_file_share_path(const std::vector<FileShareRoot>& shares,
     return FileCode::NotFound;
 }
 
-FileReceiver::FileReceiver() : impl_(std::make_shared<Impl>()) {}
+FileReceiver::FileReceiver(bool observed, bool resumed) : impl_(std::make_shared<Impl>(observed, resumed)) {}
 FileReceiver::~FileReceiver() {
-    if (impl_) (void)impl_->cleanup(impl_->keep_on_destroy, nullptr, true);
+    if (!impl_) return;
+    if (!impl_->observed_mode) { (void)impl_->cleanup(impl_->keep_on_destroy, nullptr, true); return; }
+    impl_->close_receive_admission();
+    bool closed; { std::lock_guard lock(impl_->result->mutex); closed = impl_->result->status.hash_closed; }
+    if (!closed) { try { std::thread([impl = impl_] { try { impl->cleanup(false); } catch (...) {} }).detach(); } catch (...) {} }
+}
+
+std::unique_ptr<FileReceiver> FileReceiver::create_observed(const FileReceiveOptions& options, FileReceiveObserver observer,
+    std::function<std::shared_ptr<IObservedFileObject>(std::string*)> factory, std::string* error, FileCleanupObservation* cleanup) {
+    if (error) error->clear();
+    auto receiver = std::unique_ptr<FileReceiver>(new FileReceiver(true)); auto& impl = *receiver->impl_;
+    impl.receive_observer = std::move(observer); impl.size = options.size; impl.digest = options.sha256; impl.cancelled = options.cancelled;
+    impl.name = sanitize_received_name(options.name); impl.final_name = utf8_to_wide(impl.name);
+    impl.result->status.observed = true; impl.result->status.resource = "file_receive_staging";
+    impl.result->status.transfer_id = options.transfer_id; impl.result->status.name = impl.name;
+    if (cleanup) *cleanup = receiver->observe_cleanup();
+    std::lock_guard operation(impl.operation); Impl::Call call(impl);
+    const auto& binding = impl.receive_observer.binding;
+    if (!factory || !impl.receive_observer.retain_original || !impl.receive_observer.accept_file || !impl.receive_observer.confirm_digest || !impl.receive_observer.file_verified || !impl.receive_observer.file_opened ||
+        binding.offer.transfer_id != options.transfer_id || binding.offer.size != options.size || binding.offer.digest != options.sha256 || binding.offer.final_leaf != impl.final_name ||
+        binding.object.empty() || binding.file_object.empty() || (binding.sidecar_required && !impl.receive_observer.ensure_sidecar) || options.allow_resume || options.overwrite) {
+        if (error) *error = "observed receiver requires its exact original staging offer without path adoption or replacement"; return {};
+    }
+    bool retained = false; try { retained = impl.receive_observer.retain_original(receiver->observe_receive_calls()); } catch (...) {}
+    if (!retained) { if (error) *error = "original receiver retention was not acknowledged"; return {}; }
+    if (!impl.hash_ready() || impl.is_cancelled()) { if (error) *error = "original receiver hash is unavailable or admission was cancelled"; return {}; }
+    std::shared_ptr<IObservedFileObject> original;
+    try { original = factory(error); } catch (...) { if (error) *error = "original staging factory did not return; keep its native obligation"; return {}; }
+    bool accepted = false; try { accepted = impl.receive_observer.accept_file(original, error); } catch (...) {}
+    if (!accepted || !original) { if (error && error->empty()) *error = "staging factory has no accepted original file"; return {}; }
+    { std::lock_guard lock(impl.result->mutex); impl.original_file = original; }
+    const auto status = original->status();
+    if (!original->ready() || !status.observed || status.object_id != binding.file_object || status.mode != FileObjectMode::Staging || !status.position_known || status.position || status.published) {
+        if (error && error->empty()) *error = "staging factory did not return the original unopened receive position"; return {};
+    }
+    impl.directory = std::filesystem::path(original->path()).parent_path().wstring();
+    impl.final_path = (std::filesystem::path(impl.directory) / impl.final_name).wstring();
+    std::string relative;
+    if (!sanitize_received_directory(options.relative_path, relative)) { if (error) *error = "original receive directory component is invalid"; return {}; }
+    const auto expected = absolute_path(join(absolute_path(utf8_to_wide(options.directory)), utf8_to_wide(relative)));
+    if (expected.empty() || _wcsicmp(expected.c_str(), impl.directory.c_str()) != 0) { if (error) *error = "receive options do not name the original borrowed directory"; return {}; }
+    uint64_t available = 0;
+    if (!free_space(impl.directory, available) || options.size > available || available - options.size < kMinReceiveFreeSpace || impl.is_cancelled()) {
+        if (error) *error = "original staging receive has insufficient space or closed admission"; return {};
+    }
+    if (binding.sidecar_required && !impl.receive_observer.ensure_sidecar(original, error)) {
+        if (error && error->empty()) *error = "original sidecar confirmation was not acknowledged"; return {};
+    }
+    return receiver;
+}
+std::unique_ptr<FileReceiver> FileReceiver::create_resumed(const FileReceiveOptions& options, const std::shared_ptr<IResumedFileReceive>& owner,
+    uint64_t* resume_offset, std::string* error, FileCleanupObservation* cleanup) {
+    if (resume_offset) *resume_offset = 0; if (error) error->clear(); if (cleanup) *cleanup = {};
+    std::string relative;
+    if (!owner || !options.allow_resume || options.overwrite || !sanitize_received_directory(options.relative_path, relative) || relative != options.relative_path ||
+        options.transfer_id != owner->offer().transfer_id || options.size != owner->offer().size || options.sha256 != owner->offer().digest) {
+        if (error) *error = "resumed receiver needs the exact sealed offer without replacement"; return {};
+    }
+    FileReceiveOfferBinding offer = owner->offer(); offer.final_leaf = utf8_to_wide(sanitize_received_name(options.name));
+    const auto parent = std::filesystem::path(utf8_to_wide(options.directory)) / utf8_to_wide(relative);
+    if (read_cancelled(options.cancelled, error) || !owner->bind_receiver(offer, parent, options.cancelled, error)) return {};
+    auto receiver = std::unique_ptr<FileReceiver>(new FileReceiver(false, true)); auto& impl = *receiver->impl_;
+    impl.resumed_owner = owner; impl.size = options.size; impl.digest = options.sha256; impl.name = sanitize_received_name(options.name); impl.cancelled = options.cancelled;
+    impl.final_name = offer.final_leaf; impl.final_path = (parent / offer.final_leaf).wstring();
+    impl.result->status.observed = true; impl.result->status.resource = "file_receive_resume"; impl.result->status.name = impl.name;
+    impl.result->status.transfer_id = options.transfer_id; impl.result->status.calls_drained = true;
+    if (cleanup) *cleanup = receiver->observe_cleanup();
+    {
+        Impl::Call call(impl);
+        if (!owner->start(error) || impl.is_cancelled()) {
+            const auto reason = error && !error->empty() ? *error : std::string("resumed receive was cancelled during original file verification");
+            (void)impl.cleanup_locked(true); if (error) *error = reason; return {};
+        }
+        const auto confirmed_offset = owner->offset(); uint64_t available = 0;
+        if (confirmed_offset > impl.size || !free_space(parent.wstring(), available) || impl.size - confirmed_offset > available ||
+            available - (impl.size - confirmed_offset) < kMinReceiveFreeSpace || impl.is_cancelled()) {
+            (void)impl.cleanup_locked(true);
+            if (error) *error = "resumed receive has insufficient remaining space or closed admission";
+            return {};
+        }
+        impl.received = confirmed_offset;
+    }
+    if (resume_offset) *resume_offset = impl.received;
+    return receiver;
 }
 
 std::unique_ptr<FileReceiver> FileReceiver::create(const FileReceiveOptions& options,
@@ -1613,7 +1946,7 @@ std::unique_ptr<FileReceiver> FileReceiver::create(const FileReceiveOptions& opt
     Impl::Call call(impl);
     impl.size = options.size;
     impl.digest = options.sha256;
-    if (!impl.hash->ready()) {
+    if (!impl.hash_ready()) {
         if (error) {
             *error = "SHA-256 is unavailable";
         }
@@ -1747,7 +2080,7 @@ std::unique_ptr<FileReceiver> FileReceiver::create(const FileReceiveOptions& opt
                 const DWORD want = static_cast<DWORD>(std::min<uint64_t>(left, kIoChunk));
                 DWORD read = 0;
                 if (!ReadFile(impl.file, buffer.data(), want, &read, nullptr) || read == 0 ||
-                    !impl.hash->update(buffer.data(), read)) {
+                    !impl.hash_update(buffer.data(), read)) {
                     if (error) {
                         *error = "cannot hash the partial file";
                     }
@@ -1813,7 +2146,21 @@ std::unique_ptr<FileReceiver> FileReceiver::create(const FileReceiveOptions& opt
 bool FileReceiver::write(const uint8_t* data, size_t size, std::string* error) {
     Impl& impl = *impl_;
     std::lock_guard operation(impl.operation);
-    if (impl.file == INVALID_HANDLE_VALUE || impl.cleanup_requested) {
+    if (impl.resumed_mode) {
+        if (impl.cleanup_requested || impl.is_cancelled() || impl.received > impl.size || size > impl.size - impl.received || (!data && size)) {
+            if (error) *error = "resumed receiver is closed or its chunk is outside the original offer"; return false;
+        }
+        Impl::Call call(impl); size_t offset = 0;
+        while (offset != size) {
+            const auto count = std::min<size_t>(kIoChunk, size - offset);
+            if (impl.is_cancelled() || !impl.resumed_owner->write(impl.received, {data + offset, count}, error)) {
+                impl.close_receive_admission(); return false;
+            }
+            impl.received += count; offset += count;
+        }
+        return true;
+    }
+    if ((impl.observed_mode ? !impl.original_file : impl.file == INVALID_HANDLE_VALUE) || impl.cleanup_requested) {
         if (error) {
             *error = "the receiver is not open";
         }
@@ -1832,14 +2179,18 @@ bool FileReceiver::write(const uint8_t* data, size_t size, std::string* error) {
         if (impl.is_cancelled()) { if (error) *error = "file receive was cancelled"; return false; }
         const DWORD want = static_cast<DWORD>(std::min<size_t>(left, kIoChunk));
         DWORD written = 0;
-        if (!WriteFile(impl.file, cursor, want, &written, nullptr) || written == 0) {
+        size_t original_written = 0;
+        const bool wrote = impl.observed_mode ? impl.original_file->write({cursor, want}, original_written, error) : WriteFile(impl.file, cursor, want, &written, nullptr) != FALSE;
+        if (impl.observed_mode) written = static_cast<DWORD>(original_written);
+        if (!wrote || !written || written > want) {
+            if (impl.observed_mode) { if (error && error->empty()) *error = "original staging write was not acknowledged"; return false; }
             if (error) {
                 *error = "cannot write the partial file (error " +
                          std::to_string(GetLastError()) + ")";
             }
             return false;
         }
-        if (!impl.hash->update(cursor, written)) {
+        if (!impl.hash_update(cursor, written)) {
             if (error) {
                 *error = "SHA-256 failed";
             }
@@ -1852,11 +2203,63 @@ bool FileReceiver::write(const uint8_t* data, size_t size, std::string* error) {
     return true;
 }
 
+bool FileReceiver::checkpoint(FileReceiveCheckpoint& out, std::string* error) {
+    out = {}; if (error) error->clear(); auto& impl = *impl_; std::lock_guard operation(impl.operation);
+    if (!impl.observed_mode || !impl.receive_observer.binding.sidecar_required || !impl.receive_observer.confirm_checkpoint ||
+        !impl.receive_observer.checkpoint_confirmed || !impl.original_file || impl.cleanup_requested || impl.is_cancelled()) {
+        if (error) *error = "checkpoint requires the original open receiver and its durable sidecar callbacks"; return false;
+    }
+    Impl::Call call(impl);
+    const auto fail = [&](const char* message) {
+        const auto reason = error && !error->empty() ? *error : std::string(message);
+        (void)impl.cleanup_locked(false); if (error) *error = reason; return false;
+    };
+    std::optional<FileReceiveCheckpoint> previous;
+    { std::lock_guard lock(impl.result->mutex); previous = impl.checkpoint_observation; }
+    if (previous && previous->offset == impl.received) {
+        bool confirmed = false; try { confirmed = impl.receive_observer.checkpoint_confirmed(*previous); } catch (...) {}
+        if (!confirmed) return fail("the original checkpoint has no durable confirmation"); out = *previous; return true;
+    }
+    if (previous && previous->ordinal == kMaxReceiveCheckpoints) {
+        if (error) *error = "original receiver checkpoint capacity exhausted"; return false;
+    }
+    FileReceiveCheckpoint checkpoint; checkpoint.binding = impl.receive_observer.binding;
+    checkpoint.ordinal = previous ? previous->ordinal + 1 : 1; checkpoint.offset = impl.received;
+    EVP_MD_CTX* copy = EVP_MD_CTX_new(); unsigned length = 0;
+    const bool cloned = copy && impl.observed_hash && EVP_MD_CTX_copy_ex(copy, impl.observed_hash) == 1 &&
+        EVP_DigestFinal_ex(copy, checkpoint.prefix_digest.data(), &length) == 1 && length == checkpoint.prefix_digest.size();
+    EVP_MD_CTX_free(copy); if (!cloned) return fail("original prefix SHA-256 snapshot failed");
+    { std::lock_guard lock(impl.result->mutex); impl.checkpoint_observation = checkpoint; }
+    if (impl.is_cancelled() || !impl.original_file->flush(error)) return fail("original checkpoint Flush was not acknowledged");
+    const auto native = impl.original_file->status(); checkpoint.flush_sequence = native.sequence;
+    { std::lock_guard lock(impl.result->mutex); impl.checkpoint_observation = checkpoint; }
+    bool confirmed = false;
+    try { confirmed = impl.receive_observer.confirm_checkpoint(checkpoint, error) && impl.receive_observer.checkpoint_confirmed(checkpoint); } catch (...) {}
+    if (!confirmed || impl.is_cancelled()) return fail("original checkpoint prefix/native confirmation was not acknowledged");
+    out = checkpoint; return true;
+}
+bool FileReceiver::checkpoint(FileReceiveResumeCheckpoint& out, std::string* error) {
+    if (error) error->clear(); auto& impl = *impl_; std::lock_guard operation(impl.operation);
+    if (!impl.resumed_mode || impl.cleanup_requested || impl.is_cancelled()) { if (error) *error = "checkpoint requires its actual open resumed receiver"; return false; }
+    Impl::Call call(impl); FileReceiveResumeCheckpoint checkpoint;
+    if (!impl.resumed_owner->checkpoint(checkpoint, error) || impl.is_cancelled()) { impl.close_receive_admission(); return false; }
+    out = std::move(checkpoint); return true;
+}
+
 bool FileReceiver::finish(std::string& final_path, std::string* error) {
     Impl& impl = *impl_;
     std::lock_guard operation(impl.operation);
     final_path.clear();
-    if (impl.file == INVALID_HANDLE_VALUE || impl.cleanup_requested) {
+    if (impl.resumed_mode) {
+        if (impl.cleanup_requested || impl.is_cancelled() || impl.received != impl.size) { if (error) *error = "resumed receive is closed or incomplete"; return false; }
+        Impl::Call call(impl);
+        if (!impl.resumed_owner->finish(error) || impl.is_cancelled() || !impl.resumed_owner->publish(final_path, error) || impl.is_cancelled()) {
+            const auto reason = error && !error->empty() ? *error : std::string("resumed publication was cancelled or unconfirmed");
+            final_path.clear(); (void)impl.cleanup_locked(true); if (error) *error = reason; return false;
+        }
+        impl.published = true; (void)impl.cleanup_locked(false); return true;
+    }
+    if ((impl.observed_mode ? !impl.original_file : impl.file == INVALID_HANDLE_VALUE) || impl.cleanup_requested) {
         if (error) {
             *error = "the receiver is not open";
         }
@@ -1877,13 +2280,17 @@ bool FileReceiver::finish(std::string& final_path, std::string* error) {
         return false;
     }
     std::array<uint8_t, 32> digest{};
-    if (!impl.hash->finish(digest)) {
+    if (!impl.hash_finish(digest)) {
         impl.discard_required = true;
         (void)impl.cleanup_locked(false);
         if (error) {
             *error = "SHA-256 failed";
         }
         return false;
+    }
+    if (impl.observed_mode && !impl.receive_observer.confirm_digest(impl.received, digest, error)) {
+        const auto original_error = error ? *error : std::string{}; impl.discard_required = true; (void)impl.cleanup_locked(false);
+        if (error) *error = original_error.empty() ? "original receive digest was not acknowledged" : original_error; return false;
     }
     if (digest != impl.digest) {
         impl.discard_required = true;
@@ -1892,6 +2299,13 @@ bool FileReceiver::finish(std::string& final_path, std::string* error) {
             *error = "the received bytes do not match the offered SHA-256";
         }
         return false;
+    }
+    if (impl.observed_mode) {
+        if (impl.is_cancelled() || !impl.original_file->flush(error) || !impl.original_file->publish(impl.final_name, false, error)) {
+            const auto original_error = error ? *error : std::string{}; (void)impl.cleanup_locked(false);
+            if (error) *error = original_error.empty() ? "original staging publication was not acknowledged" : original_error; return false;
+        }
+        impl.published = true; (void)impl.cleanup_locked(false); final_path = wide_to_utf8(impl.final_path); return true;
     }
     if (!FlushFileBuffers(impl.file)) {
         (void)impl.cleanup_locked(true);
@@ -1937,9 +2351,20 @@ bool FileReceiver::abort(bool keep_partial, std::string* error) {
 }
 
 FileCleanupObservation FileReceiver::observe_cleanup() const {
+    if (impl_->resumed_mode) return FileCleanupObservation([impl = impl_] { return impl->resumed_status(); }, [impl = impl_] { return impl->cleanup(true); });
+    if (impl_->observed_mode) return FileCleanupObservation([impl = impl_] { return impl->observed_status(); }, [impl = impl_] { return impl->cleanup(false); });
     return FileCleanupObservation(impl_->result, [impl = impl_] {
         return impl->cleanup(false); // An existing disposition is read under operation.
     });
+}
+FileReceiveCallObservation FileReceiver::observe_receive_calls() const {
+    if (!impl_->observed_mode) return {};
+    return {[impl = impl_] {
+        std::lock_guard lock(impl->result->mutex); FileReceiveCallStatus status; status.binding = impl->receive_observer.binding;
+        status.observed = impl->result->status.observed; status.ordinary_closed = impl->receive_closed;
+        status.calls_drained = impl->result->status.calls_drained; status.hash_released = impl->result->status.hash_closed;
+        status.checkpoint = impl->checkpoint_observation; return status;
+    }, [impl = impl_] { impl->close_receive_admission(); }, [impl = impl_] { return impl->cleanup(false); }};
 }
 
 FileCleanupObservation FileReceiver::discard_preserved() {
@@ -1954,7 +2379,7 @@ FileCleanupObservation FileReceiver::discard_preserved() {
         (void)impl_->cleanup_locked(false);
         return observe_cleanup();
     }
-    auto removal = std::make_shared<Impl>();
+    auto removal = std::make_shared<Impl>(false);
     removal->part_path = impl_->part_path; removal->sidecar_path = impl_->sidecar_path;
     removal->part = impl_->part; removal->sidecar = impl_->sidecar;
     removal->size = impl_->size; removal->digest = impl_->digest; removal->generation = impl_->generation;
@@ -1970,6 +2395,8 @@ FileCleanupObservation FileReceiver::discard_preserved() {
 uint64_t FileReceiver::received() const {
     return impl_->received;
 }
+
+bool FileReceiver::resumed() const { return impl_->resumed_mode; }
 
 uint64_t FileReceiver::size() const {
     return impl_->size;

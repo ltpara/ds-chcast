@@ -35,6 +35,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <string>
 #include <thread>
 #include <vector>
@@ -46,6 +47,7 @@
 #include "chast/display_privacy.h"
 #include "chast/virtual_display.h"
 #include "chast/wallpaper.h"
+#include "chast/block_input.h"
 #include "chast/camera.h"
 #include "chast/clipboard.h"
 #include "chast/clipboard_worker.h"
@@ -61,6 +63,7 @@
 #include "chast/media_cleanup.h"
 #include "chast/protocol.h"
 #include "chast/quic.h"
+#include "chast/control_cleanup_admission.h"
 
 namespace chast {
 
@@ -77,6 +80,10 @@ struct HostCleanupLedger;
 class SharedWallpaper;
 class FileSendCleanup;
 struct FileSendAccess;
+class BlockInputOwner;
+class ClipboardStaging;
+class ControlCleanupCoordinator;
+struct ControlCleanupStoreIdentity;
 
 // Outstanding backend calls or failed local-input restoration, retained after
 // a viewer worker departs. An empty list is not an all-resource receipt.
@@ -91,6 +98,8 @@ struct HostResourceCleanup {
     bool transport_pending = false;
     QuicTransportCleanupStatus transport;
     bool clipboard_files_pending = false;
+    bool clipboard_staging_pending = false;
+    std::vector<FileCleanupStatus> clipboard_staging;
     bool media_pending = false;
     std::vector<MediaCleanupStatus> media;
     bool elevation_pending = false;
@@ -185,6 +194,8 @@ struct HostServerStats {
     std::vector<FileCleanupStatus> file_receive_cleanup;
     bool file_source_cleanup_observed = false;
     std::vector<FileCleanupStatus> file_source_cleanup;
+    bool clipboard_staging_cleanup_observed = false;
+    std::vector<FileCleanupStatus> clipboard_staging_cleanup;
     uint64_t input_events = 0;
     uint64_t input_releases = 0;
     // Clipboard updates applied locally (received from the viewer) and sent
@@ -356,6 +367,7 @@ struct HostStatus {
     // any live reduction. 0 when no viewer was admitted yet.
     PermissionMask session_permissions = 0;
     std::string peer_address;  // "ip:port" of the current or last viewer
+    std::string session_id;
     uint16_t requested_display = kDisplayAuto;
     size_t display_index = 0;
     std::string display_name;
@@ -386,6 +398,7 @@ struct HostStatus {
 
 struct HostViewer {
     uint64_t id = 0;
+    std::string session_id;
     std::string peer_address;
     SessionMode mode = SessionMode::Desktop;
     PermissionMask permissions = 0;
@@ -411,10 +424,30 @@ struct ElevationRequestContext {
 
 struct HostServerConfig {
     HostSettings settings;
+    // Trusted producer/broker owns this factory. It receives the actual host
+    // certificate and OS owner; never accepts a viewer/policy-selected root.
+    std::function<std::shared_ptr<ControlCleanupCoordinator>(const ControlCleanupStoreIdentity&, std::string*)>
+        cleanup_coordinator_factory;
+    // Optional trusted recovery participant. The actual admitted connection
+    // is supplied by the host; only a sealed, separately authorized owner is
+    // accepted. A configured rejection never falls back to path-only resume.
+    // This does not bypass old obligations in the admission coordinator.
+    std::function<std::shared_ptr<IResumedFileReceive>(const ControlCleanupContext&, const FileReceiveOptions&, bool clipboard, std::string*)>
+        file_receive_resume_factory;
     // Held only after admission and released on every session exit. Tests
     // can observe ownership without changing the machine's power behavior.
     std::function<std::unique_ptr<ISessionPowerRequest>(bool, std::string*)>
         power_request_factory = create_session_power_request;
+    std::function<std::shared_ptr<ISessionPowerRequest>(bool, std::string*, PowerRequestObserver)>
+        observed_power_request_factory;
+    // Explicit synthetic/native boundary. A custom legacy host_control
+    // callback is never silently replaced with real BlockInput in durable mode.
+    BlockInputApiProvider observed_block_input_api;
+    // File-source tests query/duplicate only their own handles and synthesize
+    // original-thread SetTarget/Restore. Production leaves these unset.
+    FileAccessApiProvider observed_file_access_api;
+    FileAccessScopeApiProvider observed_file_access_scope_api;
+    FileObjectApiProvider observed_file_source_api;
     // Injectable platform boundaries for deterministic host integration tests.
     // Defaults prefer DXGI capture and fall back to GDI while retaining GPU
     // conversion and hardware encoding.
@@ -614,6 +647,10 @@ struct HostServerConfig {
     // the operator's desktop. Only called while settings.remove_wallpaper is
     // set.
     std::function<std::unique_ptr<WallpaperRemoval>(std::string*)> wallpaper_remover;
+    // A custom legacy wallpaper factory cannot supply durable ownership.
+    // Synthetic providers must be explicit; an empty provider uses native SPI.
+    std::function<std::shared_ptr<IObservedWallpaperRemoval>(WallpaperObserver, std::string*)> observed_wallpaper_factory;
+    WallpaperApiProvider observed_wallpaper_api;
     // Injects Ctrl+Alt+Del. Empty uses the platform SendSAS in service mode and
     // answers Unsupported otherwise (the tray host cannot call it). The
     // loopback check substitutes a callback so it never touches the real
@@ -623,7 +660,8 @@ struct HostServerConfig {
     // the local keyboard and pointer. Empty uses the Win32 backend. The
     // loopback check substitutes callbacks so a test never reboots or blocks
     // the operator's input; returning false fills the reason and reports
-    // Failed.
+    // Failed. Block/unblock runs on a dedicated owning thread, which can keep
+    // retrying after the viewer departs; callbacks must own captured state.
     std::function<bool(HostAction action, bool block_input, std::string*)> host_control;
     // Reads what the host can type an OS password into. Empty uses the Win32
     // backend, which reports Unavailable when this process cannot open the
@@ -693,6 +731,7 @@ public:
     // The token CLI/automation needs right now. Rotates after a one-time
     // session.
     std::string token() const;
+    const std::string& runtime_id() const { return runtime_id_; }
 
     // Generates a new temporary password and returns it (empty in click and
     // service modes). Safe to call from the UI thread.
@@ -814,7 +853,7 @@ private:
         return !config_.clipboard_read && !config_.clipboard_read_files;
     }
     std::chrono::milliseconds clipboard_poll_interval() const;
-    void cancel_clipboard_work();
+    ClipboardWorker::Cancellation cancel_clipboard_work();
     // Drops the announced ".chast-clipboard/<index>" whitelist together with
     // the capture that backs it, so a later request cannot resolve an old
     // index against another copy. Callers clear the channel first when the
@@ -888,6 +927,7 @@ private:
     bool release_block_input(HostServerStats& stats, std::string* error, bool* peer_left,
                              bool notify);
     bool release_block_input_local();
+    bool change_block_input(bool block, std::string* error);
     void record_block_input_cleanup(bool pending);
     // `retry` is kept with an unresolved entry when a desktop switch left
     // input on another desktop, so the obligation can heal after the worker.
@@ -902,6 +942,7 @@ private:
     std::vector<DisplayCleanupObservation> session_display_cleanup_;
     void record_display_cleanup();
     std::vector<FileCleanupObservation> session_file_receive_cleanup_;
+    std::vector<FileCleanupObservation> session_clipboard_staging_cleanup_;
     void record_file_receive_cleanup();
     std::unique_ptr<FileReceiver> make_file_receiver(FileReceiveOptions options, uint32_t transfer_id,
         bool clipboard, uint64_t* resume_offset, std::string* error);
@@ -914,6 +955,8 @@ private:
     void retire_file_source();
     void reap_file_hasher(bool wait = false);
     void close_file_reader();
+    std::shared_ptr<FileReader> open_file_source(const std::filesystem::path&, const std::shared_ptr<FileSendCleanup>&,
+        const std::shared_ptr<FileSendAccess>&, std::string*, uint64_t* modified_time = nullptr);
     void cancel_elevation_task(bool reset = false);
     void record_elevation_cleanup();
     std::shared_ptr<SharedWallpaper> wallpaper_pool_;
@@ -944,6 +987,9 @@ private:
     // calls the approval wrapper only when the policy asks the operator.
     ClientAuthResult authenticate_client(const ClientRequest& request);
     ClientApproval approve_client(const ClientRequest& request);
+    QuicAdmissionResult prepare_client_admission(const ClientRequest&, PermissionMask);
+    void attach_cleanup_proofs(const std::shared_ptr<QuicClientAdmission>&,
+        std::function<ControlCleanupProof()> wallpaper, std::function<ControlCleanupProof()> power);
     void commit_security();
     HostSecurity::Config security_config(const std::string& fingerprint);
     void refresh_security_config();
@@ -954,6 +1000,12 @@ private:
 
     HostServerConfig config_;
     HostSettings settings_;
+    std::string runtime_id_;
+    std::string cleanup_session_id_;
+    uint64_t prepared_connection_id_ = 0;
+    std::shared_ptr<ControlCleanupCoordinator> cleanup_coordinator_;
+    std::vector<ClipboardWorker::Cancellation> session_clipboard_cancellations_;
+    std::vector<ClipboardFileChannel::Cancellation> session_clipboard_file_cancellations_;
     // The policy outlives listener reopens so lockouts and the temporary
     // password survive a reconnect; a new HostServer replaces it. Viewer
     // workers share their parent's policy, which is thread-safe.
@@ -986,11 +1038,11 @@ private:
     std::atomic<bool> disconnect_requested_{false};
     std::atomic<bool> running_{false};
     bool started_ = false;
-    // True while this session's block-input action is in effect. The OS
-    // releases the block when the calling thread exits, but the session may
-    // end first; the guard calls the platform again so the operator's input
-    // returns before the worker exits.
+    // True while this session's block-input action is in effect. The owner
+    // retains the calling thread after the viewer departs, and retries failed
+    // release there. The cleanup ledger also retains that owner until success.
     std::atomic<bool> block_input_active_{false};
+    std::shared_ptr<BlockInputOwner> block_input_owner_;
     std::atomic<bool> strategy_admission_allowed_{true};
     std::atomic<uint32_t> strategy_locked_preferences_{0};
     // Captured when this viewer/session is admitted. A remote policy refresh
@@ -1071,6 +1123,7 @@ private:
         std::string path;
         std::shared_ptr<FileSendAccess> file_access_token;
         std::shared_ptr<FileSendCleanup> cleanup;
+        std::shared_ptr<FileReader> reader;
         bool clipboard = false;
         std::string name;
         std::string error;
@@ -1109,6 +1162,8 @@ private:
     bool pending_download_clipboard_ = false;
     std::shared_ptr<FileSendAccess> pending_download_token_;
     std::shared_ptr<FileSendCleanup> pending_download_cleanup_;
+    std::shared_ptr<FileReader> pending_download_reader_;
+    uint64_t pending_download_modified_time_ = 0;
     // Preassigned for a viewer-requested download so the answer can name the
     // transfer id before hashing starts; 0 for an operator download.
     uint32_t pending_download_transfer_id_ = 0;
@@ -1137,6 +1192,7 @@ private:
     struct ClipboardIncoming {
         bool active = false;
         std::string directory;  // staging root (UTF-8)
+        std::shared_ptr<ClipboardStaging> staging;
         std::vector<ClipboardFileEntry> entries;
         std::vector<std::string> landed;  // final path per entry
         // Per entry: the staging directory below the root and the CF_HDROP
@@ -1147,7 +1203,6 @@ private:
         uint64_t identity = 0;
     };
     ClipboardIncoming clipboard_incoming_;
-    uint64_t clipboard_stage_seq_ = 0;
 
     // ----- file transfer shared by both session kinds -----
     //
@@ -1246,7 +1301,7 @@ private:
         std::map<std::string, int64_t> records;
     };
     std::shared_ptr<DenialAuditState> denial_audit_ = std::make_shared<DenialAuditState>();
-    std::unique_ptr<FileReader> download_stream_;
+    std::shared_ptr<FileReader> download_stream_;
     double download_tokens_ = 0.0;
     std::chrono::steady_clock::time_point download_token_time_;
 

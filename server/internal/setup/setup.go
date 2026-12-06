@@ -215,11 +215,12 @@ func Install(payload *Payload, opts Options) error {
 	}
 	log.write("preflight passed")
 	// An earlier install of this root may have stopped after an uncertain
-	// driver outcome. Rerunning the installer is a supported way to finish
-	// that recovery, so the records stay until this install fully succeeds.
+	// driver outcome. Only a successful driver finalization can supersede
+	// those records; installing files alone does not resolve device effects.
 	pendingRecovery := pendingInstallRecovery(opts.Root)
+	pendingBackups := hasOrphanedInstallBackups(opts.Root)
 	for _, record := range pendingRecovery {
-		opts.logf("warning: an earlier install left the recovery record %s; it is kept unless this install, including any driver step, completes", record)
+		opts.logf("warning: an earlier install left the recovery record %s; it is kept until driver finalization succeeds", record)
 	}
 	restart, err := prepareInstall(opts)
 	if err != nil {
@@ -308,6 +309,13 @@ func Install(payload *Payload, opts Options) error {
 	backup.discard()
 	registration.discard()
 	if len(pendingRecovery) > 0 || hasOrphanedInstallBackups(opts.Root) {
+		if finalize == nil && (len(pendingRecovery) > 0 || pendingBackups) {
+			// A normal reinstall may replace the management programs, but it
+			// cannot prove that an earlier driver operation completed. Keep
+			// both mapped and orphaned backups until a driver retry succeeds.
+			opts.logf("installed chast %s to %s; earlier virtual display recovery remains pending", opts.Version, opts.Root)
+			return log.fail(fmt.Errorf("%w: installed files were updated, but no driver finalization ran; recovery records and previous backups were kept at %s; inspect chast-host --vdisplay status and finish driver recovery", ErrInstallRecoveryRequired, opts.Root))
+		}
 		// The install itself succeeded; failing it now would misreport its
 		// state, so a cleanup problem is only logged.
 		if err := removeObsoleteInstallRecovery(opts.Root, pendingRecovery); err != nil {

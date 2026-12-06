@@ -1,5 +1,11 @@
 # S04：helper 与壁纸清理结果
 
+后续 [文件阶段](control-role-file-object-cleanup-2026-12-06.md) 已补原文件逐 API 日志及失败发布后处置核实。完整暂存树、其余媒体/helper/display 的持久效果和可信跨进程恢复仍待；本页原 helper/壁纸证据与范围保持。
+
+后续 [目录阶段](control-role-directory-cleanup-2026-12-06.md) 已实现原目录根/父锚点、逐操作日志与独立后台 runner。完整暂存树和 HostServer 持久接线、helper/display 等实际资源持久证据及可信跨进程恢复仍待；本页继续保留原 helper/壁纸阶段证据。
+
+后续 [持久阶段](control-role-durable-journal-2026-12-06.md) 已新增壁纸原基线/API 和各共享租约逐原 context 的获取/释放日志，并接入可配置主机准入及后台协调。原返回值、实时恢复/外部改变证据、工厂身份和未执行效果分别核实；持久路径保留旧备份且不自动恢复它，证据仍在或无法检查时拒绝新基线。旧备份可信迁移、跨进程恢复和默认 producer/broker 仍待，下方验证保持原进程内阶段范围。
+
 承接 [功能完成台账](functional-completion-2026-12-06.md)。本阶段把提权启动、helper RPC、清理确认、进程退出和共享壁纸恢复接入按连接的内存清理账本。整体功能仍在推进，C03 历史异常退出继续最后处理。
 
 ## Helper 与提权

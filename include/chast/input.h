@@ -110,6 +110,8 @@ enum class InputSideEffectApi : uint8_t {
 struct InputSideEffectIntent {
     uint64_t sequence = 0;
     InputSideEffectApi api = InputSideEffectApi::SendInput;
+    bool cleanup = false; // set only by the original injector's retirement path
+    size_t cleanup_records_required = 0;
     // Name of the WinSta0 desktop to which the injector thread is attached
     // when this API call is prepared. Safety-sensitive journals use it to
     // prevent recovery from releasing old-desktop state on a new desktop.
@@ -132,14 +134,18 @@ struct InputSideEffectResult {
 struct InputSideEffectObserver {
     // Called synchronously on the injector thread before the OS API. For a
     // safety-sensitive journal, true must mean the intent has been durably
-    // recorded; false/throw vetoes injection and permanently fails this
-    // injector closed.
+    // recorded; false/throw vetoes injection and permanently closes ordinary
+    // input. The original owner may subsequently reconcile cleanup only.
     std::function<bool(const InputSideEffectIntent&)> prepare;
     // Called after the OS API with its exact result. false/throw means the
     // result could not be committed/acknowledged; the prepare record remains
-    // unresolved and this injector permanently fails closed. This callback
+    // unresolved and ordinary input stays closed. This callback
     // does not itself provide durable storage or crash recovery.
     std::function<bool(const InputSideEffectResult&)> complete;
+    // Called on the original release thread (or joined owner's desktop retry).
+    // True proves this exact sequence was vetoed or its original result saved,
+    // under durable retirement. It never authorizes ordinary input again.
+    std::function<bool(uint64_t)> recover_cleanup;
 };
 
 struct DryRunInputApiResult {
@@ -309,6 +315,9 @@ private:
     DryRunInputApiResultProvider dry_run_api_result_provider_;
     uint64_t side_effect_sequence_ = 0;
     bool side_effect_observer_failed_ = false;
+    bool side_effect_state_unknown_ = false;
+    bool ordinary_input_closed_ = false;
+    bool retirement_cleanup_ = false;
     // Per logical queued item; all constituent OS calls must succeed before
     // submit_and_wait() reports success.
     uint32_t operation_side_effect_count_ = 0;
@@ -339,6 +348,9 @@ private:
     // Keys currently down, in press order, so release_all lifts them in
     // reverse. HID usage distinguishes left/right keys and Pause's fallback.
     std::deque<HeldKey> held_keys_;
+    // Exact accepted keyboard downs, including Unicode/text taps. Capacity is
+    // acquired before SendInput, so success cannot lose ownership on allocation.
+    std::vector<INPUT> raw_held_keys_;
     uint64_t recovered_desktop_states_ = 0;
     uint64_t cleanup_release_attempts_ = 0;
     uint64_t cleanup_failed_release_attempts_ = 0;
@@ -371,6 +383,7 @@ private:
         std::string desktop;
         uint16_t buttons = 0;
         std::deque<HeldKey> keys;
+        std::vector<INPUT> raw_keys;
         std::array<TouchSlot, kMaxTouchContacts> touch{};
         bool pen_down = false;
         int32_t pen_x = 0;

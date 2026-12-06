@@ -1,0 +1,210 @@
+static_assert(!std::is_default_constructible_v<ControlCleanupFileHistory>);
+static_assert(!std::is_copy_constructible_v<ControlCleanupFileHistory>);
+static_assert(!std::is_default_constructible_v<ControlCleanupFileAdjudication>);
+bool produce_native_file(const std::filesystem::path& base, unsigned mode) {
+    bool armed = false; ControlCleanupJournalOptions options;
+    options.write_checkpoint = [&](auto point) { if (armed && point == ControlCleanupWritePoint::Published) { armed = false; return false; } return true; };
+    chast_test_receive::Fixture f(options, base / "producer"); if (!f.admission) return false;
+    const auto file_mode = mode == 1 || mode == 2 ? FileObjectMode::Source : FileObjectMode::Temporary;
+    const auto kind = file_mode == FileObjectMode::Source ? ControlCleanupResourceKind::FileSource : ControlCleanupResourceKind::FileReceive;
+    std::string error;
+    const auto record = ControlCleanupFileJournal::allocate(f.journal, f.context, 4095, kind, file_mode, &error); if (!record) return false;
+    const auto leaf = L"original-source.bin";
+    if (file_mode == FileObjectMode::Source) {
+        { std::ofstream out(f.resources / leaf, std::ios::binary); out << payload; }
+        if (mode == 2 && !CreateHardLinkW((f.resources / L"external-link.bin").c_str(), (f.resources / leaf).c_str(), nullptr)) return false;
+    }
+    auto observer = record->observer(); std::shared_ptr<IObservedFileObject> retained;
+    observer.retain_original = [&](auto owner) { if (!record->bind_original()) return false; retained = owner; return true; };
+    const auto complete = observer.complete;
+    observer.complete = [&](const auto& result) { if (mode == 3 && result.api == FileObjectApi::Open) armed = true; return complete(result); };
+    const auto owner = create_observed_file_object(f.resources, file_mode, file_mode == FileObjectMode::Source ? leaf : L"", std::move(observer), &error);
+    if (mode == 3) { if (!owner || owner->ready() || !f.journal->requires_reopen()) return false; }
+    else if (!owner || !owner->ready()) return false;
+    if (mode == 0) {
+        size_t written = 0;
+        if (!owner->write({reinterpret_cast<const uint8_t*>(payload.data()), payload.size()}, written, &error) || written != payload.size() ||
+            !owner->flush(&error) || !owner->publish(L"published-original.bin", false, &error)) return false;
+    }
+    ExitProcess(0);
+}
+struct NativeAdjudicationFixture : AdjudicationFixture {
+    std::shared_ptr<const ControlCleanupFileHistory> history;
+    std::shared_ptr<ControlCleanupAdjudicationClaim> claim;
+    bool ready_native(unsigned mode = 0, ControlCleanupJournalOptions options = {}, bool resumed = false) {
+        if (resumed) {
+            DWORD code = 99;
+            if (!child.launch(L"--produce-resume-history \"" + scratch.base.wstring() + L"\" " + std::to_wstring(mode)) ||
+                WaitForSingleObject(child.value.hProcess, 15000) != WAIT_OBJECT_0 || !GetExitCodeProcess(child.value.hProcess, &code) || code || !source(std::move(options))) return false;
+        } else if (!ready(mode, std::move(options))) return false;
+        const auto& lineage = request.producers->lineage();
+        uint64_t file = 0;
+        for (const auto& r : lineage->original().resources) if (r.prepared.size() >= 4 && std::equal(r.prepared.begin(), r.prepared.begin() + 4, "CFO4")) file = r.id;
+        history = ControlCleanupFileHistory::read(lineage, lineage->original().context.session_id, file, &error);
+        const auto g = grant("native-file-adjudication"); claim = request.journal->claim_adjudication(*security, g, now, &error);
+        return history && claim;
+    }
+    auto owner() { return ControlCleanupFileAdjudication::allocate(claim, security, history, [] { return now; }, &error); }
+    bool ready_plain(unsigned mode, ControlCleanupJournalOptions options = {}) {
+        DWORD code = 99;
+        if (!child.launch(L"--produce-native-file \"" + scratch.base.wstring() + L"\" " + std::to_wstring(mode)) ||
+            WaitForSingleObject(child.value.hProcess, 15000) != WAIT_OBJECT_0 || !GetExitCodeProcess(child.value.hProcess, &code) || code || !source(std::move(options))) return false;
+        history = ControlCleanupFileHistory::read(request.producers->lineage(), request.producers->lineage()->original().context.session_id, 4095, &error);
+        const auto g = grant("native-plain-file"); claim = request.journal->claim_adjudication(*security, g, now, &error); return history && claim;
+    }
+    auto file() const { return std::filesystem::path(history->preparation().parent) / history->preparation().leaf; }
+    size_t calls(uint8_t api) const {
+        const auto source = request.journal->store_history(nullptr); if (!source) return SIZE_MAX;
+        size_t n = 0; for (const auto& entry : source->records()) if (entry.session == claim->owner().session_id &&
+            entry.operation.data.size() >= 5 && std::equal(entry.operation.data.begin(), entry.operation.data.begin() + 4, "AFI1") && entry.operation.data[4] == api) ++n;
+        return n;
+    }
+    bool original_intact() const {
+        const auto current = request.journal->sessions();
+        for (const auto* source : history->lineage()->sessions()) {
+            const auto found = std::find_if(current.begin(), current.end(), [&](const auto& s) { return s.context.session_id == source->context.session_id; });
+            if (found == current.end() || found->context != source->context || found->resources != source->resources || found->ended != source->ended) return false;
+        }
+        return true;
+    }
+};
+void native_file_disposition() {
+    for (unsigned mode : {0u, 1u, 2u}) {
+        NativeAdjudicationFixture f; if (!f.ready_native(mode)) { std::printf("native source: %s\n", f.error.c_str()); check(false, "complete actual native source reconstructs without checkpoint/claim availability"); continue; }
+        const auto source = f.history->lineage()->source(); const auto derived = source->resource_history(f.history->original().context().session_id, f.history->original().resource_id(), &f.error);
+        check(derived && derived->resource() == f.history->original().resource() && derived->sequence() == source->sequence() && derived->head() == source->head(),
+            "complete source derives exact sealed resource views without another disk replay or adopting old handles");
+        auto owner = f.owner(); if (!owner) { check(false, "actual file adjudicator allocates"); continue; }
+        check(!f.owner(), "one retained actual owner excludes another adjudicator for the same source file");
+        const bool inspected = owner->inspect(&f.error);
+        if (!inspected) std::printf("native inspect: %s\n", f.error.c_str());
+        check(inspected && owner->status().state == ControlCleanupFileNamespace::Temporary && owner->status().observed.same_object(f.history->identity()),
+            "new relative handle independently matches the original file and complete parent identity chain");
+        const bool disposed = owner->dispose(&f.error); if (!disposed) std::printf("native dispose: %s\n", f.error.c_str());
+        check(disposed && owner->status().resolved && owner->status().delete_accepted && owner->status().observed.same_object(f.history->identity()) &&
+            !std::filesystem::exists(f.file()) && f.original_intact() && f.calls(5) == 1,
+            "acknowledged new Delete/Close and actual namespace probes resolve only the original staging file, preserving old unknown effects");
+        check(owner->cleanup(&f.error) && owner->status().cleaned && !owner->evidence().empty() && f.original_intact(),
+            "new file/parent handles have their own independently verified cleanup and cannot retire original resource outcomes");
+        if (mode == 1) check(f.history->unknown_effects() && f.history->original().resource().effect_pending && !f.history->original().resource().effect_not_submitted,
+            "unknown original native Write remains unknown after independent actual namespace disposition");
+    }
+}
+void native_file_publication() {
+    for (unsigned mode : {1u, 5u}) {
+        NativeAdjudicationFixture f; if (!f.ready_native(mode, {}, true)) { std::printf("native publication source: %s\n", f.error.c_str()); check(false, "actual later publication source reconstructs"); continue; }
+        check(f.history->publication_attempted() && f.history->names().size() == 2,
+            "original file source includes the exact later native publication name, even if its public ACK was lost");
+        auto owner = f.owner(); if (!owner) { check(false, "publication adjudicator allocates"); continue; }
+        check(owner->inspect(&f.error) && owner->status().state == ControlCleanupFileNamespace::Published,
+            "actual published file identity is discovered under its original pinned parent without repeating Rename");
+        const auto published = std::filesystem::path(f.history->preparation().parent) / f.history->names().back();
+        check(owner->dispose(&f.error) && !std::filesystem::exists(published) && f.calls(5) == 1 && owner->cleanup(&f.error) && f.original_intact(),
+            "published staging disposition uses one new Delete and separate owner cleanup; original Rename/ACK history is untouched");
+    }
+}
+void native_file_refusals() {
+    for (unsigned mode = 0; mode != 4; ++mode) {
+        NativeAdjudicationFixture f; if (!f.ready_native()) { check(false, "actual native refusal source opens"); continue; }
+        const auto original = f.file(); const auto other = original.parent_path() / L"externally-retained.bin";
+        if (mode == 0) { std::filesystem::rename(original, other); std::ofstream out(original, std::ios::binary); out << "foreign file"; }
+        if (mode == 1 && !CreateHardLinkW(other.c_str(), original.c_str(), nullptr)) { check(false, "isolated hard-link guard fixture creates a real same-volume link"); continue; }
+        std::filesystem::path moved;
+        if (mode == 2) { const auto parent = original.parent_path(); moved = parent.parent_path() / L"retained-parent"; std::filesystem::rename(parent, moved); std::filesystem::create_directory(parent); }
+        HANDLE external = INVALID_HANDLE_VALUE;
+        if (mode == 3) external = CreateFileW(original.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        auto owner = f.owner(); if (!owner) { check(false, "refusal actual owner allocates"); if (external != INVALID_HANDLE_VALUE) CloseHandle(external); continue; }
+        const bool inspected = owner->inspect(&f.error);
+        if (mode < 2) check(inspected && !owner->dispose(&f.error) && f.calls(5) == 0 && std::filesystem::exists(original) && std::filesystem::exists(other),
+            "replacement or multiple links require independent adjudication; neither the foreign file nor external link is deleted");
+        if (mode == 2) check(!inspected && f.calls(5) == 0 && std::filesystem::exists(moved / original.filename()),
+            "a replacement parent directory cannot redirect cleanup of the original native file");
+        if (mode == 3) {
+            check(external != INVALID_HANDLE_VALUE && !inspected && f.calls(5) == 0, "external live file readers prevent exclusive disposition without being treated as closed");
+            CloseHandle(external); external = INVALID_HANDLE_VALUE;
+            check(owner->inspect(&f.error) && owner->dispose(&f.error), "actual external close permits a new exclusive identity check and disposition");
+        }
+        check(owner->cleanup(&f.error) && owner->status().cleaned && f.original_intact(), "refused original disposition still closes only the new actual owner's independent handles");
+    }
+}
+void native_file_confirmation_faults() {
+    for (unsigned phase : {0u, 1u, 2u, 3u}) {
+        bool armed = false; unsigned calls = 0; const unsigned fail_at = phase == 0 ? 1 : phase == 1 || phase == 2 ? 2 : 4;
+        ControlCleanupJournalOptions options;
+        options.write_checkpoint = [&](auto point) { if (armed && point == ControlCleanupWritePoint::Published && ++calls == fail_at) { armed = false; return false; } return true; };
+        NativeAdjudicationFixture f; if (!f.ready_native(0, options)) { check(false, "native confirmation-fault source opens"); continue; }
+        auto owner = f.owner(); if (!owner) { check(false, "native confirmation-fault owner allocates"); continue; }
+        if (phase >= 2 && !owner->inspect(&f.error)) { check(false, "native disposition fault begins after confirmed independent inspection"); owner->cleanup(&f.error); continue; }
+        armed = true;
+        check(!(phase < 2 ? owner->inspect(&f.error) : owner->dispose(&f.error)) && owner->status().pending,
+            "lost native Intent/Result/Close confirmation exposes no resolved state and retains its exact actual owner");
+        if (phase == 0) {
+            check(owner->cleanup(&f.error) && owner->status().cleaned && f.calls(5) == 0 && std::filesystem::exists(f.file()),
+                "unsubmitted new inspection intent records original-owner NotSubmitted and closes without modifying the old file");
+            auto next = f.owner(); check(next && next->dispose(&f.error) && next->cleanup(&f.error), "verified old new-owner cleanup permits an independently allocated actual retry");
+        } else {
+            check((phase == 1 ? owner->inspect(&f.error) && owner->dispose(&f.error) : owner->dispose(&f.error)) && f.calls(5) == 1 && owner->cleanup(&f.error),
+                "same retained actual owner reconciles its returned API and never repeats native Delete or a completed Close");
+        }
+        check(f.original_intact(), "native fault reconciliation never fabricates an original source result");
+    }
+}
+void native_file_preservation_and_absence() {
+    for (unsigned mode = 0; mode != 4; ++mode) {
+        NativeAdjudicationFixture f; if (!f.ready_plain(mode)) { std::printf("plain native source: %s\n", f.error.c_str()); check(false, "original native Temporary/Source/linked/unknown file history reconstructs"); continue; }
+        auto owner = f.owner(); if (!owner) { check(false, "plain native adjudicator allocates"); continue; }
+        const auto original = mode == 0 ? std::filesystem::path(f.history->preparation().parent) / L"published-original.bin" : f.file();
+        const bool inspected = owner->inspect(&f.error);
+        if (mode < 2) check(inspected && owner->dispose(&f.error) && f.calls(5) == 0 && std::filesystem::exists(original),
+            "published Temporary and ordinary Source preserve the original file and create no Delete intent");
+        else check(inspected && owner->status().state == ControlCleanupFileNamespace::Ambiguous && !owner->dispose(&f.error) &&
+            !owner->status().error.empty() && f.calls(5) == 0 && std::filesystem::exists(original),
+            "original multiple-link facts or missing identity remain unresolved instead of granting deletion authority");
+        check(owner->cleanup(&f.error) && owner->status().cleaned && f.original_intact(), "preserved/ambiguous original files still independently close all new handles");
+    }
+    NativeAdjudicationFixture f; if (!f.ready_native()) { check(false, "absent namespace native source opens"); return; }
+    std::filesystem::remove(f.file()); auto owner = f.owner();
+    check(owner && owner->dispose(&f.error) && owner->status().state == ControlCleanupFileNamespace::Absent && !owner->status().delete_accepted &&
+        f.calls(5) == 0 && owner->cleanup(&f.error) && f.original_intact(), "actual absent recorded names resolve only this file obligation, without deleting or changing the original pending transaction");
+}
+void native_file_cleanup_and_revocation_faults() {
+    for (auto point : {ControlCleanupWritePoint::Staged, ControlCleanupWritePoint::Written, ControlCleanupWritePoint::Flushed, ControlCleanupWritePoint::Published}) {
+        bool armed = false; ControlCleanupJournalOptions options;
+        options.write_checkpoint = [&](auto at) { if (armed && at == point) { armed = false; return false; } return true; };
+        NativeAdjudicationFixture f; if (!f.ready_native(0, options)) { check(false, "preparation fault original source opens"); continue; }
+        armed = true; auto owner = f.owner();
+        check(owner && owner->cleanup(&f.error) && owner->status().cleaned && !owner->status().inspected && f.calls(5) == 0 && f.original_intact(),
+            "lost new preparation confirmation retains the actual owner and independently retires without a native call");
+    }
+    for (unsigned phase : {0u, 1u, 2u}) {
+        bool armed = false; unsigned writes = 0, fail_at = 0;
+        ControlCleanupJournalOptions options;
+        options.write_checkpoint = [&](auto at) {
+            if (!armed || at != ControlCleanupWritePoint::Published) return true;
+            ++writes;
+            if (writes == fail_at) { armed = false; return false; } return true;
+        };
+        NativeAdjudicationFixture f;
+        if (!f.ready_native(0, options)) { check(false, "independent cleanup fault source opens"); continue; }
+        auto owner = f.owner(); if (!owner || !owner->dispose(&f.error)) { check(false, "independent cleanup fault follows resolved original namespace"); continue; }
+        // Select Verify exactly by the known number of remaining parents,
+        // avoiding journal inspection inside the writer callback.
+        fail_at = phase == 0 ? 2 : phase == 1 ? 3 : static_cast<unsigned>(2 + 2 * f.history->parent_chain().size());
+        armed = true;
+        const bool cleaned = owner->cleanup(&f.error);
+        if (phase < 2) check(!cleaned && owner->status().pending && owner->cleanup(&f.error) && owner->status().cleaned,
+            "lost independent Close Intent/Result confirmation is reconciled by its actual owner without double Close");
+        else check(cleaned && owner->status().cleaned && !armed && writes == fail_at, "lost Verify confirmation is reconciled as this same actual owner's matching terminal evidence");
+        check(f.calls(5) == 1 && f.original_intact(), "independent cleanup confirmation faults cannot repeat Delete or settle original unknown results");
+    }
+    for (bool after_intent : {false, true}) {
+        bool armed = false; std::shared_ptr<HostSecurity> security; ControlCleanupJournalOptions options;
+        options.write_checkpoint = [&](auto point) { if (armed && point == ControlCleanupWritePoint::Published) { armed = false; security->set_default_permissions(kPermissionFileTransfer); } return true; };
+        NativeAdjudicationFixture f; if (!f.ready_native(0, options)) { check(false, "revocation original source opens"); continue; }
+        security = f.security; auto owner = f.owner(); if (!owner || !owner->inspect(&f.error)) { check(false, "revocation starts after independent inspection"); continue; }
+        if (after_intent) armed = true; else security->set_default_permissions(kPermissionFileTransfer);
+        check(!owner->dispose(&f.error) && std::filesystem::exists(f.file()) && !owner->status().delete_accepted && !f.error.empty(),
+            "current authorization is required both before Delete Intent and again after its durable acknowledgment");
+        check(owner->cleanup(&f.error) && owner->status().cleaned && f.original_intact(), "revocation still permits this retained owner's independent Close and exact NotSubmitted evidence");
+    }
+}

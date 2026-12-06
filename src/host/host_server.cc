@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <condition_variable>
 #include <cstdio>
 #include <ctime>
@@ -32,6 +33,9 @@
 #include "host/desktop_stream.h"
 #include "host/shared_wallpaper.h"
 #include "host/file_send_cleanup.h"
+#include "host/file_send_source.h"
+#include "host/block_input_owner.h"
+#include "chast/clipboard_staging.h"
 #include "chast/user_context.h"
 #include "host/display_selection.h"
 #include "host/display_topology.h"
@@ -56,6 +60,22 @@
 namespace chast {
 
 namespace {
+uint64_t next_native_connection_id() {
+    static std::atomic<uint64_t> next{1};
+    uint64_t value = next.load(std::memory_order_relaxed);
+    while (value != UINT64_MAX && !next.compare_exchange_weak(value, value + 1, std::memory_order_relaxed)) {}
+    return value == UINT64_MAX ? 0 : value;
+}
+bool durable_wallpaper_backup_clear(const std::string& path, std::string* error) {
+    if (path.empty()) return true;
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(std::filesystem::path(std::u8string(path.begin(), path.end())), ec);
+    if (status.type() == std::filesystem::file_type::not_found &&
+        (!ec || ec == std::errc::no_such_file_or_directory)) return true;
+    if (error) *error = ec ? "legacy wallpaper recovery evidence cannot be checked: " + ec.message()
+        : "legacy wallpaper recovery evidence remains; durable removal requires trusted recovery or migration";
+    return false;
+}
 class ScopedFileAccess {
 public:
     explicit ScopedFileAccess(const std::shared_ptr<void>& token) {
@@ -251,11 +271,13 @@ private:
 struct HostCleanupLedger {
     struct Entry {
         HostResourceCleanup resource;
+        std::shared_ptr<BlockInputOwner> block_input;
         ClipboardWorker::Cancellation clipboard;
         // Retries input a desktop switch left on another desktop. Holds the
         // stopped injector, which is the only owner of that state.
         std::function<InputCleanupStatus()> input_retry;
         std::vector<ClipboardFileChannel::Cancellation> clipboard_files;
+        std::vector<FileCleanupObservation> clipboard_staging;
         std::vector<MediaCleanupObservation> media;
         std::vector<std::shared_ptr<IElevationTask>> elevation;
         std::vector<SharedWallpaper::Observation> wallpaper;
@@ -263,10 +285,12 @@ struct HostCleanupLedger {
         std::vector<FileCleanupObservation> file_receivers;
         std::vector<FileCleanupObservation> file_sources;
         bool complete() const {
-            return !resource.block_input_pending && !resource.input_pending &&
+            return (!resource.block_input_pending || (block_input && block_input->released())) && !resource.input_pending &&
                 !resource.transport_pending && clipboard.complete() &&
                 std::all_of(clipboard_files.begin(), clipboard_files.end(),
                     [](const auto& cancellation) { return cancellation.complete(); }) &&
+                std::all_of(clipboard_staging.begin(), clipboard_staging.end(),
+                    [](const auto& observation) { return observation.complete(); }) &&
                 std::all_of(media.begin(), media.end(), [](const auto& observation) { return observation.complete(); }) &&
                 std::all_of(elevation.begin(), elevation.end(), [](const auto& task) { return task->cleanup_status().complete(); }) &&
                 std::all_of(wallpaper.begin(), wallpaper.end(), [](const auto& observation) { return observation.complete(); }) &&
@@ -296,6 +320,7 @@ HostServer::HostServer(HostServerConfig config)
       session_auto_disconnect_minutes_(settings_.auto_disconnect_minutes),
       next_session_auto_disconnect_minutes_(settings_.auto_disconnect_minutes),
       strategy_locked_preferences_(settings_.managed_locked_preferences) {
+    runtime_id_ = generate_control_cleanup_id();
     cleanup_ledger_ = std::make_shared<HostCleanupLedger>();
     wallpaper_pool_ = std::make_shared<SharedWallpaper>();
 }
@@ -1178,9 +1203,8 @@ bool lock_host_workstation(std::string* error) {
 }
 
 bool block_host_input(bool block, std::string* error) {
-    // BlockInput binds the block to the calling thread: the session loop keeps
-    // running on this thread, and Windows releases the block if the thread
-    // ever exits without calling it again.
+    // BlockInput binds the block to the calling thread. BlockInputOwner keeps
+    // that thread available for release even after the viewer worker departs.
     if (!BlockInput(block ? TRUE : FALSE)) {
         *error = std::string("BlockInput(") + (block ? "on" : "off") + ") failed (" +
                  last_error_text() + ")";
@@ -1312,6 +1336,10 @@ private:
 
 std::unique_ptr<HostServer> HostServer::create(HostServerConfig config, std::string* error) {
     std::unique_ptr<HostServer> server(new HostServer(std::move(config)));
+    if (server->runtime_id_.empty()) {
+        *error = "cannot generate the native host runtime identity";
+        return nullptr;
+    }
     if (server->settings_.access_token.empty()) {
         server->settings_.access_token = generate_access_token();
         if (server->config_.token_changed) {
@@ -1320,7 +1348,7 @@ std::unique_ptr<HostServer> HostServer::create(HostServerConfig config, std::str
     }
     server->permission_policy_ = std::make_shared<std::atomic<PermissionMask>>(
         server->policy_permissions());
-    if (!server->settings_.wallpaper_state.empty()) {
+    if (!server->settings_.wallpaper_state.empty() && !server->config_.cleanup_coordinator_factory) {
         // A previous host may have been killed before it put the wallpaper
         // back; the backup file outlives the process for exactly this case.
         std::string wallpaper_error;
@@ -1328,6 +1356,10 @@ std::unique_ptr<HostServer> HostServer::create(HostServerConfig config, std::str
                                          &wallpaper_error)) {
             server->log("restore wallpaper from the last run failed: " + wallpaper_error);
         }
+    } else if (server->config_.cleanup_coordinator_factory) {
+        std::string wallpaper_error;
+        if (!durable_wallpaper_backup_clear(server->settings_.wallpaper_state, &wallpaper_error))
+            server->log(wallpaper_error);
     }
     if (!server->open_session(error)) {
         return nullptr;
@@ -1529,11 +1561,29 @@ bool HostServer::open_session(std::string* error) {
     quic.approve_client = [this](const ClientRequest& request) {
         return approve_client(request);
     };
+    if (config_.cleanup_coordinator_factory) {
+        quic.prepare_admission = [this](const ClientRequest& request, PermissionMask permissions) {
+            return prepare_client_admission(request, permissions);
+        };
+    }
     session_ = QuicSession::create_server(quic, error);
     if (!session_) {
         return false;
     }
     const std::string fingerprint = session_->server_fingerprint();
+    if (config_.cleanup_coordinator_factory && !cleanup_coordinator_) {
+        ControlCleanupContext context;
+        context.store.host_id = settings_.tunnel_id;
+        context.store.host_fingerprint = fingerprint;
+        std::transform(context.store.host_fingerprint.begin(), context.store.host_fingerprint.end(),
+            context.store.host_fingerprint.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (!capture_control_cleanup_process(context, error)) return false;
+        cleanup_coordinator_ = config_.cleanup_coordinator_factory(context.store, error);
+        if (!cleanup_coordinator_) {
+            if (error->empty()) *error = "trusted cleanup coordinator is unavailable";
+            return false;
+        }
+    }
     {
         std::lock_guard<std::mutex> lock(status_mutex_);
         status_.fingerprint = fingerprint;
@@ -1656,7 +1706,11 @@ ClientAuthResult HostServer::authenticate_client(const ClientRequest& request) {
         std::lock_guard lock(cleanup_ledger_->mutex);
         input_cleanup_pending =
             std::any_of(cleanup_ledger_->entries.begin(), cleanup_ledger_->entries.end(),
-                        [](const auto& entry) { return entry.second.resource.input_pending; });
+                        [](const auto& entry) {
+                            return entry.second.resource.input_pending ||
+                                (entry.second.resource.block_input_pending &&
+                                    (!entry.second.block_input || !entry.second.block_input->released()));
+                        });
     }
     // Unresolved input refuses every session that has an input surface. A
     // control-only mode (files, terminal, camera, port forwarding) cannot
@@ -1766,6 +1820,37 @@ ClientAuthResult HostServer::authenticate_client(const ClientRequest& request) {
     return auth;
 }
 
+QuicAdmissionResult HostServer::prepare_client_admission(const ClientRequest& request, PermissionMask) {
+    ControlCleanupContext context;
+    context.store.host_id = settings_.tunnel_id;
+    context.store.host_fingerprint = session_->server_fingerprint();
+    std::transform(context.store.host_fingerprint.begin(), context.store.host_fingerprint.end(),
+        context.store.host_fingerprint.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    context.runtime_id = runtime_id_;
+    context.session_id = generate_control_cleanup_id();
+    context.connection_id = next_native_connection_id();
+    context.subject = pending_security_.ticket_subject;
+    context.revision = pending_security_.ticket_control_role_revision;
+    context.policy_serial = pending_security_.ticket_control_policy_serial;
+    std::string error;
+    if (!cleanup_coordinator_ || !capture_control_cleanup_process(context, &error))
+        return {{}, Error(Status::Unavailable, error.empty() ? "trusted cleanup coordinator is unavailable" : error)};
+    if (pending_security_.via_access_ticket &&
+        (!security_->control_role_allows(context.subject, context.revision, nullptr, &error) ||
+            (pending_security_.ticket_expires_at > 0 && pending_security_.ticket_expires_at <= unix_now())))
+        return {{}, Error(Status::PermissionDenied, error.empty() ? "the access ticket expired during admission" : error)};
+    auto admitted = cleanup_coordinator_->prepare(context, request.mode == SessionMode::Desktop && settings_.allow_input);
+    if (admitted.error.ok() && pending_security_.via_access_ticket &&
+        (!security_->control_role_allows(context.subject, context.revision, nullptr, &error) ||
+            (pending_security_.ticket_expires_at > 0 && pending_security_.ticket_expires_at <= unix_now())))
+        admitted.error = Error(Status::PermissionDenied, error.empty() ? "the access ticket expired during durable preparation" : error);
+    if (admitted.error.ok()) {
+        prepared_connection_id_ = context.connection_id;
+        cleanup_session_id_ = context.session_id;
+    }
+    return admitted;
+}
+
 ClientApproval HostServer::approve_client(const ClientRequest& request) {
     if (!config_.approve_client) {
         return ClientApproval{};
@@ -1802,7 +1887,8 @@ ClientApproval HostServer::approve_client(const ClientRequest& request) {
         std::string role_error;
         if (!security_->control_role_allows(pending_security_.ticket_subject,
                                             pending_security_.ticket_control_role_revision,
-                                            &role_ceiling,&role_error)) {
+                                            &role_ceiling,&role_error,
+                                            &pending_security_.ticket_control_policy_serial)) {
             approval.allow=false;approval.permissions=0;
             log("the managed role changed while approval was pending: "+role_error);
             return approval;
@@ -1933,7 +2019,7 @@ std::vector<HostViewer> HostServer::viewers() const {
     const auto append = [&](const HostServer& viewer, bool controls) {
         const auto state = viewer.status();
         if (state.connection_id && state.state == HostState::Streaming)
-            result.push_back({state.connection_id, state.peer_address, state.session_mode,
+            result.push_back({state.connection_id, state.session_id, state.peer_address, state.session_mode,
                 state.session_permissions, state.approved_permissions, controls,
                 viewer.disconnect_requested_.load()});
     };
@@ -1971,9 +2057,15 @@ std::vector<HostResourceCleanup> HostServer::resource_cleanup() const {
     std::lock_guard lock(cleanup_ledger_->mutex);
     for (auto it = cleanup_ledger_->entries.begin(); it != cleanup_ledger_->entries.end();) {
         auto& entry = it->second;
+        if (entry.block_input) entry.resource.block_input_pending = !entry.block_input->released();
         entry.resource.clipboard_pending = !entry.clipboard.complete();
         entry.resource.clipboard_files_pending = std::any_of(entry.clipboard_files.begin(), entry.clipboard_files.end(),
             [](const auto& cancellation) { return !cancellation.complete(); });
+        entry.resource.clipboard_staging.clear();
+        for (const auto& observation : entry.clipboard_staging)
+            entry.resource.clipboard_staging.push_back(observation.status());
+        entry.resource.clipboard_staging_pending = std::any_of(entry.resource.clipboard_staging.begin(),
+            entry.resource.clipboard_staging.end(), [](const auto& status) { return !status.complete(); });
         entry.resource.media.clear();
         for (const auto& observation : entry.media) entry.resource.media.push_back(observation.status());
         entry.resource.media_pending = std::any_of(entry.resource.media.begin(), entry.resource.media.end(),
@@ -2018,6 +2110,7 @@ void HostServer::record_block_input_cleanup(bool pending) {
     entry.resource.subject = pending_security_.ticket_subject;
     entry.resource.control_role_revision = pending_security_.ticket_control_role_revision;
     entry.resource.block_input_pending = pending;
+    entry.block_input = block_input_owner_;
     if (entry.complete())
         cleanup_ledger_->entries.erase(cleanup_connection_id_);
 }
@@ -2057,9 +2150,92 @@ void HostServer::record_transport_cleanup(const QuicTransportCleanupStatus& stat
     if (entry.complete()) cleanup_ledger_->entries.erase(cleanup_connection_id_);
 }
 
+namespace {
+struct CleanupEvidence {
+    std::vector<uint8_t> bytes{'C', 'H', 'P', '1'};
+    void number(uint64_t value) { for (size_t i = 0; i != 8; ++i) bytes.push_back(static_cast<uint8_t>(value >> (i * 8))); }
+    void flags(std::initializer_list<bool> values) { for (bool value : values) bytes.push_back(value); }
+    void text(const std::string& value) { number(value.size()); bytes.insert(bytes.end(), value.begin(), value.end()); }
+    void add(const MediaCleanupStatus& s) {
+        text(s.resource); flags({s.observed, s.subscription_detached, s.callbacks_drained, s.source_stop_required,
+            s.source_thread_joined, s.recording_required, s.recording_finalized}); text(s.error);
+    }
+    void add(const FileCleanupStatus& s) {
+        text(s.resource); text(s.name); number(s.transfer_id); flags({s.observed, s.cleanup_requested, s.calls_drained,
+            s.file_closed, s.hash_closed, s.worker_joined, s.access_released, s.artifacts_resolved, s.in_progress});
+        number(s.cleanup_attempts); number(static_cast<uint8_t>(s.disposition)); text(s.error);
+    }
+    void add(const DisplayCleanupStatus& s) {
+        text(s.resource); number(s.recovery_id); flags({s.observed, s.owner_released, s.restoration_required, s.in_progress});
+        number(s.restore_attempts); number(static_cast<uint8_t>(s.outcome)); text(s.error);
+    }
+    void add(const ElevationCleanupStatus& s) {
+        flags({s.supported, s.cancellation_requested, s.startup_finished, s.calls_drained, s.no_external_effects,
+            s.cleanup_acknowledged, s.process_exit_observed, s.handoff_completed}); text(s.error);
+    }
+};
+template<class Observation> auto cleanup_reader(std::vector<Observation> observations) {
+    return [observations = std::move(observations)] {
+        CleanupEvidence evidence;
+        evidence.number(observations.size());
+        bool complete = true;
+        for (const auto& observation : observations) {
+            const auto status = observation.status();
+            complete = complete && status.complete();
+            evidence.add(status);
+        }
+        // Empty means the original application owned no resource in this
+        // scope, after its loop and shutdown barriers. It is not a ledger read.
+        return ControlCleanupProof{true, complete, std::move(evidence.bytes)};
+    };
+}
+}
+void HostServer::attach_cleanup_proofs(const std::shared_ptr<QuicClientAdmission>& base,
+        std::function<ControlCleanupProof()> wallpaper, std::function<ControlCleanupProof()> power) {
+    auto admission = std::dynamic_pointer_cast<ControlCleanupAdmission>(base);
+    if (!admission) return;
+    using Kind = ControlCleanupResourceKind;
+    // Cancel and capture actual original owners even if their completed rows
+    // have already been pruned from the operator's in-memory cleanup ledger.
+    cancel_clipboard_work();
+    cancel_and_record_clipboard_files();
+    admission->attach_resource_proof(Kind::Clipboard,
+        [clipboard = session_clipboard_cancellations_, files = session_clipboard_file_cancellations_] {
+            CleanupEvidence evidence;
+            evidence.number(clipboard.size()); evidence.number(files.size());
+            bool complete = true;
+            for (const auto& cancellation : clipboard) { const bool done = cancellation.complete(); complete &= done; evidence.flags({done}); }
+            for (const auto& cancellation : files) { const bool done = cancellation.complete(); complete &= done; evidence.flags({done}); }
+            return ControlCleanupProof{true, complete, std::move(evidence.bytes)};
+        });
+    if (!block_input_owner_ || !block_input_owner_->observed()) admission->attach_resource_proof(Kind::BlockInput, [owner = block_input_owner_] {
+        const bool released = !owner || owner->released();
+        return ControlCleanupProof{true, released, {'C', 'B', 'P', '1', static_cast<uint8_t>(owner != nullptr), static_cast<uint8_t>(released)}};
+    });
+    admission->attach_resource_proof(Kind::ClipboardStaging, cleanup_reader(session_clipboard_staging_cleanup_));
+    admission->attach_resource_proof(Kind::Media, cleanup_reader(session_media_cleanup_));
+    // Recording has its own journal scope and the same original source
+    // observations, including finalization. Transport close cannot settle it.
+    admission->attach_resource_proof(Kind::Recording, cleanup_reader(session_media_cleanup_));
+    admission->attach_resource_proof(Kind::Display, cleanup_reader(session_display_cleanup_));
+    admission->attach_resource_proof(Kind::FileReceive, cleanup_reader(session_file_receive_cleanup_));
+    std::vector<FileCleanupObservation> sources;
+    { std::lock_guard lock(file_source_cleanup_mutex_); for (const auto& source : session_file_sources_) sources.push_back(source->observe()); }
+    admission->attach_resource_proof(Kind::FileSource, cleanup_reader(std::move(sources)));
+    admission->attach_resource_proof(Kind::Elevation, [tasks = session_elevation_cleanup_] {
+        CleanupEvidence evidence; evidence.number(tasks.size()); bool complete = true;
+        for (const auto& task : tasks) { const auto status = task->cleanup_status(); complete &= status.complete(); evidence.add(status); }
+        return ControlCleanupProof{true, complete, std::move(evidence.bytes)};
+    });
+    if (wallpaper) admission->attach_resource_proof(Kind::Wallpaper, std::move(wallpaper));
+    if (power) admission->attach_resource_proof(Kind::Power, std::move(power));
+    const auto result = admission->retry();
+    if (!result.ok()) log("durable cleanup: " + result.to_string());
+}
+
 std::unique_ptr<IDxgiCapturer> HostServer::track_media_capture(std::unique_ptr<IDxgiCapturer> capture) {
     if (capture) {
-        std::erase_if(session_media_cleanup_, [](const auto& observation) { return observation.complete(); });
+        if (!cleanup_coordinator_) std::erase_if(session_media_cleanup_, [](const auto& observation) { return observation.complete(); });
         session_media_cleanup_.push_back(DesktopStreamPool::observe_cleanup(*capture));
     }
     return capture;
@@ -2146,6 +2322,27 @@ void HostServer::close_file_reader() {
     if (!download_stream_->close(&error)) log("file source close pending: " + error);
     download_stream_.reset();
 }
+std::shared_ptr<FileReader> HostServer::open_file_source(const std::filesystem::path& path,
+    const std::shared_ptr<FileSendCleanup>& context, const std::shared_ptr<FileSendAccess>& lease, std::string* error, uint64_t* modified_time) {
+    if (modified_time) *modified_time = 0;
+    const auto admission = std::dynamic_pointer_cast<ControlCleanupAdmission>(session_->client_admission());
+    const auto token = lease ? lease->token : std::shared_ptr<void>{};
+    if (admission) return open_durable_file_source(admission, context, path, token, error,
+        config_.observed_file_access_api, config_.observed_file_access_scope_api, config_.observed_file_source_api, modified_time);
+    ScopedFileAccess access(token);
+    if (!access.ok()) { if (error) *error = "the operator's file access token is unavailable"; return {}; }
+    FileCleanupObservation cleanup;
+    const auto utf8 = path.u8string();
+    auto reader = FileReader::open(std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size()), error, &cleanup, context->original_status().transfer_id);
+    if (cleanup.status().observed) context->add(std::move(cleanup));
+    if (reader && modified_time) {
+        std::error_code ec; const auto stamp = std::filesystem::last_write_time(path, ec);
+        if (!ec) { const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::clock_cast<std::chrono::system_clock>(stamp).time_since_epoch()).count();
+            if (seconds > 0) *modified_time = static_cast<uint64_t>(seconds); }
+    }
+    return std::shared_ptr<FileReader>(std::move(reader));
+}
 void HostServer::reap_file_hasher(bool wait) {
     if (!send_hasher_.joinable()) return;
     std::shared_ptr<FileSendCleanup> context;
@@ -2157,10 +2354,12 @@ void HostServer::reap_file_hasher(bool wait) {
 void HostServer::retire_file_source() {
     send_hasher_cancel_ = true;
     std::shared_ptr<FileSendCleanup> context;
-    { std::lock_guard lock(download_mutex_); context = send_.cleanup; send_.file_access_token.reset(); }
+    std::shared_ptr<FileReader> reader;
+    { std::lock_guard lock(download_mutex_); context = send_.cleanup; send_.file_access_token.reset(); reader = std::move(send_.reader); }
     if (context) context->retire();
     if (context) session_->release_file_transfer_id(context->observe().status().transfer_id);
     close_file_reader();
+    if (reader) reader->close(nullptr);
     reap_file_hasher();
     record_file_source_cleanup();
 }
@@ -2171,6 +2370,7 @@ void HostServer::retry_input_cleanup(bool force) {
     std::vector<SharedWallpaper::Observation> wallpaper;
     std::vector<FileCleanupObservation> file_receivers;
     std::vector<FileCleanupObservation> file_sources;
+    std::vector<FileCleanupObservation> clipboard_staging;
     {
         std::lock_guard lock(cleanup_ledger_->mutex);
         const auto now = std::chrono::steady_clock::now();
@@ -2189,6 +2389,8 @@ void HostServer::retry_input_cleanup(bool force) {
                 if (!observation.complete()) file_receivers.push_back(observation);
             for (const auto& observation : entry.file_sources)
                 if (!observation.complete()) file_sources.push_back(observation);
+            for (const auto& observation : entry.clipboard_staging)
+                if (!observation.complete()) clipboard_staging.push_back(observation);
         }
     }
     for (auto& [id, retry] : retries) {
@@ -2217,6 +2419,7 @@ void HostServer::retry_input_cleanup(bool force) {
     for (const auto& observation : wallpaper) observation.schedule_retry();
     for (const auto& observation : file_receivers) observation.schedule_retry();
     for (const auto& observation : file_sources) observation.schedule_retry();
+    for (const auto& observation : clipboard_staging) observation.schedule_retry();
     { std::lock_guard lock(cleanup_ledger_->mutex); cleanup_ledger_->prune_locked(); }
 }
 
@@ -2501,28 +2704,9 @@ bool HostServer::start_file_download(uint64_t id, const std::string& utf8_path, 
     } pending_guard{session_.get(), transfer_id, context};
     auto access_lease = context->access(std::move(file_access_token));
     const std::filesystem::path path = path_from_utf8(utf8_path);
-    std::error_code code;
-    uintmax_t size = 0;
-    {
-        ScopedFileAccess access(access_lease ? access_lease->token : std::shared_ptr<void>{});
-        if (!access.ok()) return fail("the operator's file access token is unavailable");
-        size = std::filesystem::file_size(path, code);
-        if (code || !std::filesystem::is_regular_file(path, code) || code)
-            return fail("the path is not a readable file");
-        // Directory enumeration can expose size/attributes even when the
-        // file's DACL denies reading its contents. Refuse the IPC operation
-        // immediately instead of deferring that refusal to the hasher.
-        if (access_lease) {
-            FileCleanupObservation cleanup;
-            std::string read_error;
-            auto readable = FileReader::open(utf8_path, &read_error, &cleanup, transfer_id);
-            context->add(std::move(cleanup));
-            if (!readable || !readable->close(&read_error)) return fail("the path is not a readable file: " + read_error);
-        }
-    }
-    if (size > kMaxFileTransferBytes) {
-        return fail("the file exceeds the protocol's 16 GiB limit");
-    }
+    uint64_t modified_time = 0;
+    auto reader = open_file_source(path, context, access_lease, error, &modified_time);
+    if (!reader) return false;
     if (stopping_.load() || disconnect_requested_.load() || context->cancelled())
         return fail("the requesting session ended during file validation");
     {
@@ -2544,6 +2728,8 @@ bool HostServer::start_file_download(uint64_t id, const std::string& utf8_path, 
         pending_download_clipboard_ = false;
         pending_download_token_ = std::move(access_lease);
         pending_download_cleanup_ = context;
+        pending_download_reader_ = std::move(reader);
+        pending_download_modified_time_ = modified_time;
         pending_download_transfer_id_ = transfer_id;
         pending_guard.queued = true;
     }
@@ -2817,22 +3003,90 @@ bool HostServer::serve_current_session(HostServerStats& stats, bool rotate_token
     stats.file_receive_cleanup_observed = false;
     stats.file_receive_cleanup.clear();
     stats.file_source_cleanup_observed = false;
+    stats.clipboard_staging_cleanup.clear();
+    stats.clipboard_staging_cleanup_observed = false;
     stats.file_source_cleanup.clear();
+    const auto admission = session_->client_admission();
+    if (admission) {
+        std::string role_error;
+        if (pending_security_.via_access_ticket &&
+            (!security_->control_role_allows(pending_security_.ticket_subject, pending_security_.ticket_control_role_revision,
+                    nullptr, &role_error) ||
+                (pending_security_.ticket_expires_at > 0 && pending_security_.ticket_expires_at <= unix_now()))) {
+            *error = role_error.empty() ? "the access ticket expired before application startup" : role_error;
+            ClientStats ignored; bool received = false;
+            session_->finish_server(std::chrono::milliseconds(500), ignored, received);
+            return false;
+        }
+        const auto begun = admission->begin_application();
+        if (!begun.ok()) {
+            *error = begun.to_string();
+            ClientStats ignored; bool received = false;
+            session_->finish_server(std::chrono::milliseconds(500), ignored, received);
+            return false;
+        }
+    }
+    // Scope histories belong to this admission, independently of UI pruning.
+    session_clipboard_cancellations_.clear();
+    session_clipboard_file_cancellations_.clear();
     const SessionMode mode = session_->requested_mode();
-    std::unique_ptr<ISessionPowerRequest> power_request;
-    if (settings_.keep_awake) {
+    const bool power_requested = settings_.keep_awake;
+    const bool wallpaper_requested = settings_.remove_wallpaper && mode == SessionMode::Desktop;
+    std::shared_ptr<ISessionPowerRequest> power_request;
+    bool power_observed = false;
+    if (power_requested) {
         std::string power_error;
-        power_request = config_.power_request_factory(mode == SessionMode::Desktop, &power_error);
+        if (const auto durable = std::dynamic_pointer_cast<ControlCleanupAdmission>(admission)) {
+            power_observed = true;
+            try {
+                PowerRequestObserver observer;
+                if (durable->prepare_power_request(mode == SessionMode::Desktop, observer, &power_error)) {
+                    if (config_.observed_power_request_factory)
+                        power_request = config_.observed_power_request_factory(mode == SessionMode::Desktop, &power_error, std::move(observer));
+                    else {
+                        using NativeFactory = std::unique_ptr<ISessionPowerRequest> (*)(bool, std::string*);
+                        const auto native = config_.power_request_factory.target<NativeFactory>();
+                        if (native && *native == &create_session_power_request)
+                            power_request = create_observed_session_power_request(mode == SessionMode::Desktop, &power_error, std::move(observer));
+                        else power_error = "custom power backend does not provide a durable observer";
+                    }
+                    std::string binding_error;
+                    if (!durable->accept_power_request(power_request, &binding_error)) {
+                        power_error = binding_error; power_request.reset();
+                    }
+                }
+            } catch (...) { power_error = "observed power backend failed; its original owner remains retained"; }
+        } else power_request = config_.power_request_factory(mode == SessionMode::Desktop, &power_error);
         if (!power_request || !power_error.empty())
             log("keep awake: " + (power_error.empty() ? std::string("power request unavailable") : power_error));
     }
     std::unique_ptr<SharedWallpaper::Lease> wallpaper;
-    if (settings_.remove_wallpaper && mode == SessionMode::Desktop) {
+    bool wallpaper_observed = false;
+    if (wallpaper_requested) {
         std::string wallpaper_error;
-        wallpaper = wallpaper_pool_->acquire([&](std::string* error) {
-            return config_.wallpaper_remover ? config_.wallpaper_remover(error)
-                : create_wallpaper_removal(settings_.wallpaper_state, error);
-        }, &wallpaper_error);
+        if (const auto durable = std::dynamic_pointer_cast<ControlCleanupAdmission>(admission)) {
+            wallpaper_observed = true;
+            try {
+                std::shared_ptr<ControlCleanupWallpaperLeaseJournal> lease;
+                SharedWallpaper::RetainLease retain;
+                if (durable->prepare_wallpaper_lease(lease, retain, &wallpaper_error)) {
+                    wallpaper = wallpaper_pool_->acquire_durable([&](std::string* failure) {
+                        SharedWallpaper::DurableBaseline baseline; WallpaperObserver observer;
+                        if (!durable_wallpaper_backup_clear(settings_.wallpaper_state, failure)) return baseline;
+                        if (!durable->prepare_wallpaper_baseline(observer, baseline.journal, failure)) return baseline;
+                        if (config_.observed_wallpaper_factory) baseline.backend = config_.observed_wallpaper_factory(std::move(observer), failure);
+                        else if (!config_.wallpaper_remover || config_.observed_wallpaper_api)
+                            baseline.backend = create_observed_wallpaper_removal(std::move(observer), failure, config_.observed_wallpaper_api);
+                        else if (failure) *failure = "custom wallpaper backend does not provide a durable observer";
+                        if (!durable->accept_wallpaper_baseline(baseline.journal, baseline.backend, failure)) baseline.backend.reset();
+                        return baseline;
+                    }, std::move(lease), std::move(retain), &wallpaper_error);
+                }
+            } catch (...) { wallpaper_error = "observed wallpaper startup failed; its original owners remain retained"; }
+        } else wallpaper = wallpaper_pool_->acquire([&](std::string* error) {
+                return config_.wallpaper_remover ? config_.wallpaper_remover(error)
+                    : create_wallpaper_removal(settings_.wallpaper_state, error);
+            }, &wallpaper_error);
         if (!wallpaper || !wallpaper_error.empty()) {
             log("remove wallpaper: " +
                 (wallpaper_error.empty() ? std::string("unavailable") : wallpaper_error));
@@ -2853,6 +3107,12 @@ bool HostServer::serve_current_session(HostServerStats& stats, bool rotate_token
             Clock::now() + std::chrono::seconds((std::max)(int64_t{0}, remaining));
     }
     update_file_source_deadline();
+    // A sequential listener may have served a file-only connection while an
+    // older block was being released. Start a fresh owner only after release.
+    if (block_input_owner_ && block_input_owner_->released()) {
+        block_input_active_ = false;
+        block_input_owner_.reset();
+    }
     ++stats.sessions;
     stats.client_connected = true;
     const std::string peer = session_->client_address();
@@ -2879,24 +3139,26 @@ bool HostServer::serve_current_session(HostServerStats& stats, bool rotate_token
     session_audit_ref_absent_ = viewer_ref_absent;
     const int64_t audit_started_ms = unix_now_ms();
     {
-        static std::atomic<uint64_t> next_connection{1};
         std::lock_guard action(operator_mutex_);
         { std::lock_guard lock(chat_mutex_); pending_chat_.clear(); }
         { std::lock_guard lock(permission_mutex_); permission_update_pending_ = false; }
         { std::lock_guard lock(download_mutex_);
-          pending_download_path_.clear(); pending_download_token_.reset();
+          pending_download_path_.clear(); pending_download_token_.reset(); pending_download_reader_.reset(); pending_download_modified_time_ = 0;
           session_->release_file_transfer_id(pending_download_transfer_id_); pending_download_transfer_id_ = 0;
           if (pending_download_cleanup_) pending_download_cleanup_->retire(); pending_download_cleanup_.reset(); }
         disconnect_requested_ = false;
-        connection_id_ = next_connection.fetch_add(1);
+        connection_id_ = prepared_connection_id_ ? prepared_connection_id_ : next_native_connection_id();
+        prepared_connection_id_ = 0;
         cleanup_connection_id_ = connection_id_.load();
         session_media_cleanup_.clear();
         session_elevation_cleanup_.clear();
         session_display_cleanup_.clear();
         session_file_receive_cleanup_.clear();
+        session_clipboard_staging_cleanup_.clear();
         { std::lock_guard lock(file_source_cleanup_mutex_); session_file_sources_.clear(); }
         std::lock_guard<std::mutex> lock(status_mutex_);
         status_.connection_id = connection_id_;
+        status_.session_id = cleanup_session_id_;
         status_.session_mode = session_->requested_mode();
         status_.approved_permissions = approved_permissions_;
         status_.peer_address = peer;
@@ -2977,7 +3239,7 @@ bool HostServer::serve_current_session(HostServerStats& stats, bool rotate_token
         operator_disconnected = disconnect_requested_.load();
         connection_id_ = 0;
         { std::lock_guard lock(download_mutex_);
-          pending_download_path_.clear(); pending_download_token_.reset();
+          pending_download_path_.clear(); pending_download_token_.reset(); pending_download_reader_.reset(); pending_download_modified_time_ = 0;
           session_->release_file_transfer_id(pending_download_transfer_id_); pending_download_transfer_id_ = 0;
           if (pending_download_cleanup_) pending_download_cleanup_->retire(); pending_download_cleanup_.reset(); }
         std::lock_guard lock(status_mutex_);
@@ -3028,11 +3290,39 @@ bool HostServer::serve_current_session(HostServerStats& stats, bool rotate_token
     for (const auto& observation : session_file_receive_cleanup_) stats.file_receive_cleanup.push_back(observation.status());
     stats.file_receive_cleanup_observed = true;
     record_file_receive_cleanup();
+    stats.clipboard_staging_cleanup.clear();
+    for (const auto& observation : session_clipboard_staging_cleanup_)
+        stats.clipboard_staging_cleanup.push_back(observation.status());
+    stats.clipboard_staging_cleanup_observed = true;
     stats.file_source_cleanup.clear();
     { std::lock_guard lock(file_source_cleanup_mutex_);
       for (const auto& context : session_file_sources_) stats.file_source_cleanup.push_back(context->observe().status()); }
     stats.file_source_cleanup_observed = true;
     record_file_source_cleanup();
+    std::function<ControlCleanupProof()> wallpaper_proof;
+    if (wallpaper && !wallpaper_observed) {
+        const auto observation = wallpaper->observe();
+        wallpaper_proof = [observation] {
+            const auto status = observation.status();
+            ControlCleanupProof result{status.observed, status.complete(), {'C', 'W', 'P', '1'}};
+            for (bool value : {status.lease_released, status.restoration_required, status.restored, status.external_change, status.restoring})
+                result.evidence.push_back(value);
+            return result;
+        };
+    } else if (!wallpaper_requested) {
+        wallpaper_proof = [] { return ControlCleanupProof{true, true, {'C', 'W', 'N', '1'}}; };
+    }
+    std::function<ControlCleanupProof()> power_proof;
+    if (power_request && !power_observed) {
+        power_proof = [power_request] {
+            const auto status = power_request->cleanup();
+            return ControlCleanupProof{status.observed, status.complete(), {'C', 'P', 'P', '1',
+                static_cast<uint8_t>(status.system_released), static_cast<uint8_t>(status.display_released), static_cast<uint8_t>(status.handle_closed)}};
+        };
+    } else if (!power_requested) {
+        power_proof = [] { return ControlCleanupProof{true, true, {'C', 'P', 'N', '1'}}; };
+    }
+    attach_cleanup_proofs(admission, std::move(wallpaper_proof), std::move(power_proof));
     stats.input_releases = session_->input_release_requests();
     const auto audio_send = session_->audio_datagram_send_stats();
     stats.audio_datagrams_framed = audio_send.framed;
@@ -3301,6 +3591,8 @@ void HostServer::start_viewer(std::unique_ptr<QuicSession> connection,
     viewer->registry_ = registry_;
     viewer->cleanup_ledger_ = cleanup_ledger_;
     viewer->wallpaper_pool_ = wallpaper_pool_;
+    viewer->runtime_id_ = runtime_id_;
+    viewer->cleanup_coordinator_ = cleanup_coordinator_;
     // All workers play into the same speakers; share one AEC reference so a
     // viewer's host-microphone capture cancels every viewer, not only itself.
     viewer->voice_reference_ = registry_->voice_reference;
@@ -3314,7 +3606,10 @@ void HostServer::start_viewer(std::unique_ptr<QuicSession> connection,
     HostServer* raw = viewer.get();
     viewer->session_->set_server_callbacks(
         [raw](const ClientRequest& request) { return raw->authenticate_client(request); },
-        [raw](const ClientRequest& request) { return raw->approve_client(request); });
+        [raw](const ClientRequest& request) { return raw->approve_client(request); },
+        cleanup_coordinator_ ? std::function<QuicAdmissionResult(const ClientRequest&, PermissionMask)>(
+            [raw](const ClientRequest& request, PermissionMask permissions) { return raw->prepare_client_admission(request, permissions); })
+            : std::function<QuicAdmissionResult(const ClientRequest&, PermissionMask)>{});
     {
         std::lock_guard<std::mutex> lock(registry_->mutex);
         ++registry_->pending;
@@ -7760,7 +8055,38 @@ std::unique_ptr<FileReceiver> HostServer::make_file_receiver(FileReceiveOptions 
             !session_->incoming_file_offer_live(transfer_id);
     };
     FileCleanupObservation cleanup;
-    auto receiver = FileReceiver::create(options, resume_offset, error, &cleanup);
+    std::unique_ptr<FileReceiver> receiver;
+    if (options.allow_resume && config_.file_receive_resume_factory) {
+        if (resume_offset) *resume_offset = 0;
+        if (error) error->clear();
+        const auto admission = std::dynamic_pointer_cast<ControlCleanupAdmission>(session_->client_admission());
+        if (!admission || (session_->permissions() & (kPermissionFileTransfer | kPermissionClipboard)) != (kPermissionFileTransfer | kPermissionClipboard)) {
+            if (error) *error = "trusted file resume requires the actual durable connection and file/clipboard capabilities";
+            return {};
+        }
+        std::shared_ptr<IResumedFileReceive> owner;
+        try { owner = config_.file_receive_resume_factory(admission->context(), options, clipboard, error); }
+        catch (...) { if (error) *error = "trusted file resume factory failed"; }
+        if (!owner) { if (error && error->empty()) *error = "trusted file resume did not return a sealed owner"; return {}; }
+        // Retain cleanup even when binding/start is refused. It settles only
+        // this new participant's native owners, never the original tree.
+        cleanup = FileCleanupObservation([owner] { return owner->cleanup_status(); }, [owner] { return owner->cleanup(nullptr); });
+        auto connection = owner->context();
+        const auto& admitted = admission->context();
+        const bool independent = !connection.runtime_id.empty() && !connection.session_id.empty() &&
+            connection.runtime_id != admitted.runtime_id && connection.session_id != admitted.session_id;
+        connection.runtime_id = admitted.runtime_id; connection.session_id = admitted.session_id;
+        if (!independent || connection != admitted) {
+            owner->close_admission(); (void)owner->cleanup(nullptr);
+            if (error) *error = "trusted file resume owner belongs to another connection, identity or policy";
+        } else {
+            FileCleanupObservation transport_cleanup;
+            receiver = FileReceiver::create_resumed(options, owner, resume_offset, error, &transport_cleanup);
+            if (transport_cleanup.status().observed) cleanup = std::move(transport_cleanup);
+            if (!receiver) { owner->close_admission(); (void)owner->cleanup(nullptr); }
+        }
+    } else receiver = FileReceiver::create(options, resume_offset, error, &cleanup);
+    if (clipboard && clipboard_incoming_.staging) clipboard_incoming_.staging->add_receiver(cleanup);
     session_file_receive_cleanup_.push_back(std::move(cleanup));
     record_file_receive_cleanup();
     return receiver;
@@ -7811,7 +8137,7 @@ void HostServer::begin_file_session() {
     upload_.reset();
     held_upload_.reset();
     preserved_uploads_.clear();
-    clipboard_incoming_ = ClipboardIncoming{};
+    reset_clipboard_incoming(true);
     last_file_identity_ = 0;
     last_file_entries_.clear();
     last_file_paths_.clear();
@@ -7857,6 +8183,7 @@ void HostServer::end_file_session() {
         if (pending_download_cleanup_) pending_download_cleanup_->retire();
         pending_download_token_.reset();
         pending_download_cleanup_.reset();
+        pending_download_reader_.reset(); pending_download_modified_time_ = 0;
         session_->release_file_transfer_id(pending_download_transfer_id_);
         pending_download_transfer_id_ = 0;
         send_.file_access_token.reset();
@@ -7900,10 +8227,24 @@ bool HostServer::clipboard_transfer_allowed() const {
 }
 
 void HostServer::reset_clipboard_incoming(bool remove_directory) {
-    if (clipboard_write_pending_ && clipboard_write_is_files_) cancel_clipboard_work();
-    if (remove_directory && !clipboard_incoming_.directory.empty()) {
-        std::error_code ec;
-        std::filesystem::remove_all(path_from_utf8(clipboard_incoming_.directory), ec);
+    ClipboardWorker::Cancellation publication;
+    if ((clipboard_write_pending_ && clipboard_write_is_files_) ||
+        (remove_directory && clipboard_incoming_.staging)) publication = cancel_clipboard_work();
+    if (remove_directory && clipboard_incoming_.staging) {
+        const auto observation = clipboard_incoming_.staging->observe();
+        clipboard_incoming_.staging->retire(std::move(publication));
+        session_clipboard_staging_cleanup_.push_back(observation);
+        if (cleanup_connection_id_) {
+            std::lock_guard lock(cleanup_ledger_->mutex);
+            cleanup_ledger_->prune_locked();
+            auto& entry = cleanup_ledger_->entries[cleanup_connection_id_];
+            entry.resource.connection_id = cleanup_connection_id_;
+            entry.resource.subject = pending_security_.ticket_subject;
+            entry.resource.control_role_revision = pending_security_.ticket_control_role_revision;
+            std::erase_if(entry.clipboard_staging, [](const auto& old) { return old.complete(); });
+            entry.clipboard_staging.push_back(observation);
+            if (entry.complete()) cleanup_ledger_->entries.erase(cleanup_connection_id_);
+        }
     }
     clipboard_incoming_ = ClipboardIncoming{};
 }
@@ -7921,30 +8262,28 @@ bool HostServer::begin_clipboard_incoming(const std::vector<ClipboardFileEntry>&
                    stats);
     }
     reset_clipboard_incoming(true);
+    {
+        std::lock_guard lock(cleanup_ledger_->mutex);
+        cleanup_ledger_->prune_locked();
+        size_t pending = 0;
+        for (const auto& [id, entry] : cleanup_ledger_->entries)
+            pending += std::count_if(entry.clipboard_staging.begin(), entry.clipboard_staging.end(),
+                [](const auto& stage) { return !stage.complete(); });
+        if (pending >= 64) {
+            *error = "the clipboard staging cleanup limit was reached; earlier directories remain pending";
+            return false;
+        }
+    }
     std::error_code ec;
     const std::filesystem::path base = std::filesystem::temp_directory_path(ec);
     if (ec || base.empty()) {
         *error = "no temporary directory is available";
         return false;
     }
-    std::filesystem::path root;
-    bool created = false;
-    for (int attempt = 0; attempt < 100 && !created; ++attempt) {
-        root = base / ("chast-clipboard-" +
-                       std::to_string(static_cast<unsigned long long>(std::time(nullptr))) +
-                       "-" + std::to_string(++clipboard_stage_seq_) + "-in");
-        created = std::filesystem::create_directories(root, ec);
-        if (ec) {
-            *error = "cannot create the clipboard staging folder: " + ec.message();
-            return false;
-        }
-    }
-    if (!created) {
-        *error = "cannot create the clipboard staging folder";
-        return false;
-    }
-    const std::u8string u8root = root.u8string();
-    clipboard_incoming_.directory.assign(u8root.begin(), u8root.end());
+    clipboard_incoming_.staging = ClipboardStaging::create(base, error);
+    if (!clipboard_incoming_.staging) return false;
+    if (!error->empty()) { reset_clipboard_incoming(true); return false; }
+    clipboard_incoming_.directory = clipboard_incoming_.staging->directory();
     clipboard_incoming_.entries = entries;
     clipboard_incoming_.landed.assign(entries.size(), std::string());
     clipboard_incoming_.relative.resize(entries.size());
@@ -8466,6 +8805,14 @@ void HostServer::drain_file_data(HostServerStats& stats) {
             return;
         }
         upload_->written += chunk.data.size();
+        if (upload_->receiver->resumed()) {
+            FileReceiveResumeCheckpoint checkpoint;
+            if (!upload_->receiver->checkpoint(checkpoint, &write_error)) {
+                const bool revoked = upload_->offer.clipboard ? !clipboard_transfer_allowed() : !file_transfer_allowed();
+                end_upload(revoked ? FileCode::Cancelled : FileCode::IoError, write_error, true, !revoked, stats);
+                return;
+            }
+        }
     }
     FileUploadState state;
     if (!session_->file_upload_state(transfer_id, state)) {
@@ -8586,6 +8933,7 @@ void HostServer::drain_file_cancel(HostServerStats& stats) {
                     pending_download_path_.clear();
                     pending_download_token_.reset();
                     pending_download_cleanup_.reset();
+                    pending_download_reader_.reset(); pending_download_modified_time_ = 0;
                     session_->release_file_transfer_id(pending_download_transfer_id_);
                     pending_download_transfer_id_ = 0;
                     pending_download_clipboard_ = false;
@@ -8907,6 +9255,8 @@ void HostServer::drive_file_download(HostServerStats& stats) {
         std::string requested;
         std::shared_ptr<FileSendAccess> file_access_token;
         std::shared_ptr<FileSendCleanup> context;
+        std::shared_ptr<FileReader> reader;
+        uint64_t source_modified_time = 0;
         uint32_t preassigned_transfer_id = 0;
         bool clipboard = false;
         {
@@ -8920,6 +9270,8 @@ void HostServer::drive_file_download(HostServerStats& stats) {
                 pending_download_clipboard_ = false;
                 file_access_token = std::move(pending_download_token_);
                 context = std::move(pending_download_cleanup_);
+                reader = std::move(pending_download_reader_);
+                source_modified_time = pending_download_modified_time_; pending_download_modified_time_ = 0;
                 pending_download_path_.clear();
                 preassigned_transfer_id = pending_download_transfer_id_;
                 pending_download_transfer_id_ = 0;
@@ -8942,6 +9294,7 @@ void HostServer::drive_file_download(HostServerStats& stats) {
                                                              : allocate_file_send_id();
             transfer_id = send_.transfer_id;
             send_.cleanup = context;
+            send_.reader = reader;
         }
         if (!context) {
             context = std::make_shared<FileSendCleanup>(transfer_id, sanitize_received_name(requested));
@@ -8956,41 +9309,26 @@ void HostServer::drive_file_download(HostServerStats& stats) {
             return;
         }
         try {
-        send_hasher_ = std::thread([this, transfer_id, context, path = requested, clipboard,
+        send_hasher_ = std::thread([this, transfer_id, context, path = requested, clipboard, reader = std::move(reader), source_modified_time,
                                     worker_access = std::move(worker_access)]() mutable {
             struct Completion { std::shared_ptr<FileSendCleanup> context; ~Completion() { context->worker_finished(); } } completion{context};
             uint64_t size = 0;
-            uint64_t modified_time = 0;
+            uint64_t modified_time = source_modified_time;
             std::array<uint8_t, 32> digest{};
             std::string error;
             bool ok = false;
-            FileCleanupObservation hash_cleanup;
             try {
-                ScopedFileAccess access(worker_access ? worker_access->token : std::shared_ptr<void>{});
-                ok = access.ok() && sha256_file(path, size, digest, &error, [this, context, clipboard] {
+                if (!reader) reader = open_file_source(path_from_utf8(path), context, worker_access, &error, &modified_time);
+                ok = reader && reader->hash(size, digest, &error, [this, context, clipboard] {
                     const auto mask = session_->permissions();
                     return context->cancelled() || send_hasher_cancel_.load() || stopping_.load() || disconnect_requested_.load() ||
                         !(mask & (clipboard ? kPermissionClipboard : kPermissionFileTransfer));
-                }, &hash_cleanup, transfer_id);
-                if (ok && !context->cancelled()) {
-                std::error_code stamp_error;
-                const auto stamp = std::filesystem::last_write_time(
-                    path_from_utf8(path), stamp_error);
-                if (!stamp_error) {
-                    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
-                        std::chrono::clock_cast<std::chrono::system_clock>(stamp)
-                            .time_since_epoch());
-                    if (seconds.count() > 0) {
-                        modified_time = static_cast<uint64_t>(seconds.count());
-                    }
-                }
-                }
+                });
             } catch (const std::exception& exception) {
                 ok = false; error = std::string("file hash worker failed: ") + exception.what();
             } catch (...) {
                 ok = false; error = "file hash worker failed";
             }
-            if (hash_cleanup.status().observed) context->add(std::move(hash_cleanup));
             worker_access.reset(); // After impersonation reverted and all file calls returned.
             if (ok && size > kMaxFileTransferBytes) {
                 ok = false;
@@ -8999,14 +9337,17 @@ void HostServer::drive_file_download(HostServerStats& stats) {
             std::lock_guard<std::mutex> lock(download_mutex_);
             if (send_.transfer_id != transfer_id ||
                 send_.cleanup != context || send_.stage != FileSend::Stage::kHashing) {
+                if (reader) reader->close(nullptr);
                 return;
             }
             if (ok && !context->cancelled()) {
                 send_.size = size;
                 send_.modified_time = modified_time;
                 send_.digest = digest;
+                send_.reader = std::move(reader);
                 send_.stage = FileSend::Stage::kReady;
             } else {
+                if (reader) reader->close(nullptr);
                 send_.stage = FileSend::Stage::kFailed;
                 send_.error = error.empty() ? "the file could not be hashed" : error;
             }
@@ -9297,16 +9638,8 @@ void HostServer::start_file_send(uint32_t transfer_id, uint64_t resume_offset,
     if (!snapshot.cleanup || snapshot.cleanup->cancelled()) {
         send_file_failure("the file request is no longer authorized", true, stats, true); return;
     }
-    FileCleanupObservation read_cleanup;
     std::string read_error;
-    {
-        ScopedFileAccess access(snapshot.file_access_token ? snapshot.file_access_token->token : std::shared_ptr<void>{});
-        if (access.ok()) {
-            download_stream_ = FileReader::open(snapshot.path, &read_error, &read_cleanup, transfer_id, false,
-                [context = snapshot.cleanup] { return context->cancelled(); });
-        }
-    }
-    if (read_cleanup.status().observed) snapshot.cleanup->add(std::move(read_cleanup));
+    download_stream_ = snapshot.reader;
     if (!download_stream_) {
         send_file_failure("the local file cannot be opened", false, stats);
         return;
@@ -9472,7 +9805,7 @@ void HostServer::poll_files(HostServerStats& stats) {
                                          "file transfer was disabled");
         held_upload_.reset();
     }
-    if (clipboard_incoming_.active && !clipboard_transfer_allowed()) {
+    if (clipboard_incoming_.staging && !clipboard_transfer_allowed()) {
         reset_clipboard_incoming(true);
     }
     drain_file_cancel(stats);
@@ -10104,10 +10437,12 @@ std::chrono::milliseconds HostServer::clipboard_poll_interval() const {
         ? std::chrono::milliseconds(5000) : std::chrono::milliseconds(500);
 }
 
-void HostServer::cancel_clipboard_work() {
+ClipboardWorker::Cancellation HostServer::cancel_clipboard_work() {
     ++clipboard_epoch_;
+    ClipboardWorker::Cancellation cancellation;
     if (clipboard_worker_) {
-        const auto cancellation = clipboard_worker_->CancelAndObserve();
+        cancellation = clipboard_worker_->CancelAndObserve();
+        if (cleanup_coordinator_) session_clipboard_cancellations_.push_back(cancellation);
         if (cleanup_connection_id_) {
             std::lock_guard lock(cleanup_ledger_->mutex);
             cleanup_ledger_->prune_locked();
@@ -10128,11 +10463,13 @@ void HostServer::cancel_clipboard_work() {
     clipboard_write_inflight_ = false;
     pending_clipboard_content_ = {};
     pending_clipboard_paths_.clear();
+    return cancellation;
 }
 
 void HostServer::cancel_and_record_clipboard_files() {
     if (!clipboard_channel_) return;
     const auto cancellation = clipboard_channel_->CancelAndObserve();
+    if (cleanup_coordinator_) session_clipboard_file_cancellations_.push_back(cancellation);
     if (!cleanup_connection_id_ || cancellation.complete()) return;
     std::lock_guard lock(cleanup_ledger_->mutex);
     cleanup_ledger_->prune_locked();
@@ -10193,6 +10530,7 @@ void HostServer::apply_peer_clipboard(ClipboardContent content, HostServerStats&
         last_clipboard_hash_ = clipboard_content_hash(content);
         last_clipboard_ = ClipboardContent{};
         if (!config_.clipboard_write_files || config_.clipboard_write_virtual_files) {
+            reset_clipboard_incoming(true);
             if (!clipboard_channel_) clipboard_channel_ = std::make_unique<ClipboardFileChannel>();
             clipboard_channel_->ClearLocal();
             pending_virtual_files_ = clipboard_channel_->Receive(content.seq, std::move(entries));
@@ -10225,7 +10563,7 @@ void HostServer::apply_peer_clipboard(ClipboardContent content, HostServerStats&
     if (upload_ && upload_->offer.clipboard) {
         end_upload(FileCode::Cancelled, "the viewer replaced its clipboard list", true, true, stats);
     }
-    if (clipboard_incoming_.active) reset_clipboard_incoming(true);
+    if (clipboard_incoming_.staging) reset_clipboard_incoming(true);
     pending_clipboard_content_ = std::move(content);
     clipboard_write_pending_ = true;
     clipboard_write_is_files_ = false;
@@ -10936,8 +11274,14 @@ void HostServer::drain_voice_call(HostServerStats& stats) {
 
 bool HostServer::handle_host_actions(HostServerStats& stats, std::string* error,
                                      bool* peer_left) {
+    // A background retry may finish while the viewer remains connected.
+    // Publish the actual release before processing another toggle; otherwise
+    // an "on" request would mistake the stale local flag for an active block.
+    if (block_input_active_.load() && block_input_owner_ && block_input_owner_->released() &&
+        !release_block_input(stats, error, peer_left, true)) return false;
     HostControlRequest request;
     while (session_->take_host_action_request(request)) {
+        bool close_after_block_failure = false;
         touch_viewer_activity();
         ++stats.host_actions;
         HostActionCode code = HostActionCode::Ok;
@@ -10995,13 +11339,15 @@ bool HostServer::handle_host_actions(HostServerStats& stats, std::string* error,
                        "the host does not allow blocking local input");
             } else if (request.block_input != block_input_active_.load()) {
                 std::string platform_error;
-                const bool done = config_.host_control
-                                      ? config_.host_control(HostAction::BlockInput,
-                                                             request.block_input,
-                                                             &platform_error)
-                                      : block_host_input(request.block_input,
-                                                         &platform_error);
+                const bool done = change_block_input(request.block_input, &platform_error);
+                if (!request.block_input) record_block_input_cleanup(!done);
                 if (!done) {
+                    if (block_input_owner_ && block_input_owner_->observed()) {
+                        const auto original = block_input_owner_->durable_status();
+                        block_input_active_.store(original.active); stats.block_input_active = original.active;
+                        record_block_input_cleanup(!block_input_owner_->released());
+                        close_after_block_failure = original.ordinary_closed;
+                    }
                     refuse(HostActionCode::Failed,
                            platform_error.empty() ? "block input failed" : platform_error);
                 } else {
@@ -11038,6 +11384,7 @@ bool HostServer::handle_host_actions(HostServerStats& stats, std::string* error,
             // The tray shows the block state and the counters; the periodic
             // publisher alone would leave them stale until the next ABR step.
             publish_stats(stats);
+            if (close_after_block_failure) { *error = reason; return false; }
             continue;
         }
         if (sent.status() == Status::Unavailable ||
@@ -11527,16 +11874,31 @@ bool HostServer::handle_session_requests(HostServerStats& stats, std::string* er
     return true;
 }
 
+bool HostServer::change_block_input(bool block, std::string* error) {
+    if (!block_input_owner_) {
+        const auto control = config_.host_control;
+        if (const auto durable = session_ ? std::dynamic_pointer_cast<ControlCleanupAdmission>(session_->client_admission()) : nullptr) {
+            BlockInputObserver observer;
+            if (!durable->prepare_block_input(observer, error)) return false;
+            if (control && !config_.observed_block_input_api) {
+                if (error) *error = "custom input-block backend does not provide a durable observer"; return false;
+            }
+            block_input_owner_ = BlockInputOwner::create_observed(std::move(observer), error, config_.observed_block_input_api);
+        } else block_input_owner_ = std::make_shared<BlockInputOwner>([control](bool enabled, std::string* detail) {
+            return control ? control(HostAction::BlockInput, enabled, detail)
+                           : block_host_input(enabled, detail);
+        });
+    }
+    return block_input_owner_ && block_input_owner_->change(block, error);
+}
+
 bool HostServer::release_block_input(HostServerStats& stats, std::string* error,
                                      bool* peer_left, bool notify) {
     if (!block_input_active_.load()) {
         return true;
     }
     std::string release_error;
-    const bool released =
-        config_.host_control
-            ? config_.host_control(HostAction::BlockInput, false, &release_error)
-            : block_host_input(false, &release_error);
+    const bool released = change_block_input(false, &release_error);
     if (released) block_input_active_ = false;
     else ++stats.block_input_release_failures;
     stats.block_input_active = block_input_active_.load();
@@ -11574,10 +11936,7 @@ bool HostServer::release_block_input_local() {
         return true;
     }
     std::string release_error;
-    const bool released =
-        config_.host_control
-            ? config_.host_control(HostAction::BlockInput, false, &release_error)
-            : block_host_input(false, &release_error);
+    const bool released = change_block_input(false, &release_error);
     if (released) block_input_active_ = false;
     record_block_input_cleanup(!released);
     log(released ? "local input is released"

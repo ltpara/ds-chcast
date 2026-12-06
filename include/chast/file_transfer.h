@@ -1,4 +1,5 @@
 #pragma once
+#include "chast/file_receive_resume.h"
 
 // Host-side file reception: name sanitizing, unique naming, resumable .part
 // files and digest verification. The viewer uses sha256_file() before it sends
@@ -14,6 +15,8 @@
 
 #include "chast/protocol.h"
 #include "chast/file_cleanup.h"
+#include "chast/file_receive_observer.h"
+#include "chast/file_source_observer.h"
 
 namespace chast {
 
@@ -96,6 +99,13 @@ public:
     static std::unique_ptr<FileReceiver> create(const FileReceiveOptions& options,
                                                 uint64_t* resume_offset, std::string* error,
                                                 FileCleanupObservation* cleanup = nullptr);
+    // Original journaled staging file and required immutable sidecar factories.
+    // Calls are retained before factories run. Checkpoint/resume and overwrite
+    // still need their own original-resource plan; legacy paths are not adopted.
+    static std::unique_ptr<FileReceiver> create_observed(const FileReceiveOptions&, FileReceiveObserver,
+        std::function<std::shared_ptr<IObservedFileObject>(std::string*)> factory, std::string*, FileCleanupObservation* = nullptr);
+    static std::unique_ptr<FileReceiver> create_resumed(const FileReceiveOptions&, const std::shared_ptr<IResumedFileReceive>&,
+        uint64_t* resume_offset, std::string*, FileCleanupObservation* = nullptr);
     ~FileReceiver();
     FileReceiver(const FileReceiver&) = delete;
     FileReceiver& operator=(const FileReceiver&) = delete;
@@ -104,6 +114,13 @@ public:
     // offered total; on a short write the receiver is unusable and abort()
     // must follow.
     bool write(const uint8_t* data, size_t size, std::string* error);
+
+    // Snapshot the original prefix hash without finalizing it, Flush the
+    // original staging file and confirm both observations durably. Only the
+    // required-sidecar observed path supports this. Failure returns no proof
+    // and closes receive admission; this does not authorize reconnect/resume.
+    bool checkpoint(FileReceiveCheckpoint&, std::string* error);
+    bool checkpoint(FileReceiveResumeCheckpoint&, std::string* error);
 
     // Checks the length and SHA-256, flushes, then renames the .part to its
     // final name. A digest mismatch removes the .part and sidecar. A rename
@@ -116,6 +133,7 @@ public:
     // Published files are never removed. Failed cleanup remains observable.
     bool abort(bool keep_partial, std::string* error = nullptr);
     FileCleanupObservation observe_cleanup() const;
+    FileReceiveCallObservation observe_receive_calls() const;
     // A late explicit cancel may discard a preserved partial. Completed
     // retirement evidence stays frozen; a new operation owns that deletion.
     FileCleanupObservation discard_preserved();
@@ -124,9 +142,10 @@ public:
     uint64_t size() const;
     // Sanitized name the file is written as.
     const std::string& name() const;
+    bool resumed() const;
 
 private:
-    FileReceiver();
+    explicit FileReceiver(bool observed = false, bool resumed = false);
     struct Impl;
     std::shared_ptr<Impl> impl_;
 };
@@ -149,6 +168,11 @@ public:
     static std::unique_ptr<FileReader> open(const std::string& path, std::string* error,
         FileCleanupObservation* cleanup = nullptr, uint32_t transfer_id = 0, bool hashing = false,
         const std::function<bool()>& cancelled = {});
+    // Uses the separately owned original source throughout hash/read/seek.
+    // close() retires this reader's call/hash/reference; native Close waits
+    // for its independent source journal and outer lifetime barrier.
+    static std::unique_ptr<FileReader> open_observed(std::shared_ptr<IObservedFileObject>, FileSourceObserver,
+        std::string* error, FileCleanupObservation* cleanup = nullptr);
     ~FileReader();
     bool read(uint8_t* bytes, size_t capacity, size_t& received, std::string* error,
         const std::function<bool()>& cancelled = {});
@@ -157,6 +181,7 @@ public:
         const std::function<bool()>& cancelled = {});
     bool close(std::string* error = nullptr);
     FileCleanupObservation observe_cleanup() const;
+    FileSourceCallObservation observe_source() const;
 private:
     FileReader();
     struct Impl;

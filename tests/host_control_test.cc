@@ -12,6 +12,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -29,7 +30,9 @@
 #include "chast/host_server.h"
 #include "host_media_stub.h"
 #include "chast/security.h"
+#include "chast/machine_state_security.h"
 #include "clipboard_stub.h"
+#include "../src/win/file_access_query.h"
 
 namespace {
 
@@ -101,11 +104,13 @@ struct ControlState {
     std::vector<std::pair<chast::HostAction, bool>> calls;
     std::atomic<bool> fail_next{false};
     std::atomic<bool> fail_unblock{false};
+    std::vector<std::thread::id> block_threads;
 
     std::function<bool(chast::HostAction, bool, std::string*)> hook() {
         return [this](chast::HostAction action, bool block_input, std::string* error) {
             std::lock_guard<std::mutex> lock(mutex);
             calls.emplace_back(action, block_input);
+            if (action == chast::HostAction::BlockInput) block_threads.push_back(std::this_thread::get_id());
             if (fail_next.exchange(false) ||
                 (fail_unblock.load() && action == chast::HostAction::BlockInput && !block_input)) {
                 *error = "synthetic platform failure";
@@ -124,6 +129,11 @@ struct ControlState {
             }
         }
         return total;
+    }
+    bool same_block_thread() {
+        std::lock_guard lock(mutex);
+        return !block_threads.empty() && std::all_of(block_threads.begin(), block_threads.end(),
+            [&](const auto& id) { return id == block_threads.front(); });
     }
 };
 
@@ -288,14 +298,575 @@ bool take_result(chast::QuicSession& session, chast::HostAction action,
         timeout);
 }
 
+void durable_admission_flow(const std::filesystem::path& dir) {
+    for (const unsigned max_viewers : {1u, 2u}) {
+        const auto root = dir / ("durable-" + chast::random_token(16));
+        std::string error;
+        check(chast::harden_machine_state_directory(root.wstring(), &error), "durable host test root is isolated and protected");
+        auto released = std::make_shared<std::atomic<bool>>(false);
+        auto calls = std::make_shared<std::atomic<unsigned>>(0);
+        auto prepared_calls = std::make_shared<std::atomic<unsigned>>(0);
+        auto power_calls = std::make_shared<std::atomic<unsigned>>(0), power_prepared = std::make_shared<std::atomic<unsigned>>(0);
+        std::shared_ptr<chast::ControlCleanupJournal> journal;
+        std::shared_ptr<chast::ControlCleanupCoordinator> coordinator;
+        auto control = std::make_shared<ControlState>(); auto clipboard = std::make_shared<ClipboardState>(); clipboard->close();
+        const auto port = free_udp_port();
+        auto host = start_host(port, dir, control, clipboard, &error, max_viewers, {}, {}, [&](auto& config) {
+            host_test::use_media(config);
+            config.settings.tunnel_id = "durable-host-fixture";
+            config.settings.keep_awake = true;
+            config.settings.remove_wallpaper = false;
+            config.observed_power_request_factory = [&, released, power_calls, power_prepared](bool display, std::string* error, chast::PowerRequestObserver observer) {
+                return chast::create_observed_session_power_request(display, error, std::move(observer), [&, released, power_calls, power_prepared](const auto& intent) {
+                    ++*power_calls;
+                    std::vector<uint8_t> bytes; std::string local;
+                    const auto states = journal->sessions();
+                    if (chast::encode_control_cleanup_power_intent(intent, bytes, &local) && states.size() == 1 &&
+                        std::any_of(states[0].resources.begin(), states[0].resources.end(), [&](const auto& r) {
+                            return r.kind == chast::ControlCleanupResourceKind::Power && r.id >= 64 && r.effect_pending &&
+                                r.effect_sequence == intent.sequence && r.effect_intent == bytes;
+                        })) ++*power_prepared;
+                    if (intent.api == chast::PowerRequestApi::Create) return chast::PowerRequestApiReturn{0xabcd, ERROR_SUCCESS};
+                    if (intent.api == chast::PowerRequestApi::Clear && !released->load()) return chast::PowerRequestApiReturn{0, ERROR_ACCESS_DENIED};
+                    return chast::PowerRequestApiReturn{1, ERROR_SUCCESS};
+                });
+            };
+            config.cleanup_coordinator_factory = [&](const chast::ControlCleanupStoreIdentity& identity, std::string* failure) {
+                journal = chast::ControlCleanupJournal::open(root.wstring(), identity, failure);
+                if (journal) coordinator = std::make_shared<chast::ControlCleanupCoordinator>(journal);
+                return coordinator;
+            };
+            config.dry_run_input_observer = [&, calls, prepared_calls](const INPUT&) {
+                ++*calls;
+                const auto sessions = journal->sessions();
+                if (sessions.size() == 1 && std::any_of(sessions[0].resources.begin(), sessions[0].resources.end(), [](const auto& resource) {
+                    return resource.kind == chast::ControlCleanupResourceKind::Input && resource.effect_pending;
+                })) ++*prepared_calls;
+            };
+        });
+        check(host && journal && coordinator, "actual HostServer opens the supplied trusted producer before its first admission");
+        if (!host || !journal) { std::printf("     durable host: %s\n", error.c_str()); continue; }
+        chast::ServerInfo info; auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error);
+        check(viewer != nullptr, "desktop durable admission traverses the actual QUIC handshake in both listener modes");
+        if (viewer) {
+            check(wait_for([&] { const auto states = journal->sessions(); return states.size() == 1 && states[0].resources.size() == 14; },
+                std::chrono::seconds(5)), "actual power object has an independent durable preparation before its APIs");
+            const auto contexts = journal->sessions(); const auto viewers = host->viewers();
+            check(contexts.size() == 1 && contexts[0].resources.size() == 14 && !viewers.empty() &&
+                contexts[0].context.runtime_id == host->runtime_id() && contexts[0].context.connection_id == viewers[0].id &&
+                contexts[0].context.session_id == viewers[0].session_id,
+                "durable context uses the actual host runtime and preallocated native connection/session IDs");
+            chast::InputEvent key; key.kind = chast::InputKind::Key; key.key = {chast::KeyAction::Down, 0x04};
+            check(viewer->send_input(key).ok() && wait_for([&] { return calls->load() != 0; }, std::chrono::seconds(5)) &&
+                calls->load() == prepared_calls->load(), "actual injection callback executes only after its exact input intent is on disk");
+            viewer->finish_client({}, std::chrono::seconds(1)); viewer.reset();
+            check(wait_for([&] { return host->viewers().empty(); }, std::chrono::seconds(5)), "durable viewer leaves its native worker");
+            check(!journal->sessions()[0].verified(), "failed original power cleanup keeps the durable session pending");
+        }
+        host->stop(); host.reset();
+        // No HostServer/resource_cleanup/UI access from this point onward.
+        released->store(true);
+        check(wait_for([&] { return coordinator->retained() == 0; }, std::chrono::seconds(6)) &&
+            !journal->sessions().empty() && journal->sessions()[0].verified(),
+            "background original-owner proof is durable after the viewer and listener are destroyed");
+        check(power_calls->load() == power_prepared->load(), "every actual host power API callback has its exact object intent on disk first");
+        coordinator.reset(); journal.reset();
+    }
+}
+void durable_denied_handshake(const std::filesystem::path& dir) {
+    for (const unsigned max_viewers : {1u, 2u}) for (const unsigned fail_record : {3u, 15u}) {
+        const auto root = dir / ("durable-veto-" + chast::random_token(16)); std::string error;
+        if (!chast::harden_machine_state_directory(root.wstring(), &error)) { check(false, "veto root protected"); continue; }
+        std::shared_ptr<chast::ControlCleanupJournal> journal;
+        std::shared_ptr<chast::ControlCleanupCoordinator> coordinator;
+        auto effects = std::make_shared<std::atomic<unsigned>>(0), writes = std::make_shared<std::atomic<unsigned>>(0);
+        auto control = std::make_shared<ControlState>(); auto clipboard = std::make_shared<ClipboardState>(); clipboard->close();
+        const auto port = free_udp_port();
+        auto host = start_host(port, dir, control, clipboard, &error, max_viewers, {}, {}, [&](auto& config) {
+            host_test::use_media(config); config.settings.tunnel_id = "durable-veto-fixture";
+            config.settings.keep_awake = true; config.settings.remove_wallpaper = false;
+            config.observed_power_request_factory = [effects](bool display, std::string* error, chast::PowerRequestObserver observer) {
+                return chast::create_observed_session_power_request(display, error, std::move(observer), [effects](const auto& intent) {
+                    ++*effects;
+                    return chast::PowerRequestApiReturn{intent.api == chast::PowerRequestApi::Create ? 0x1234u : 1u, ERROR_SUCCESS};
+                });
+            };
+            config.dry_run_input_observer = [effects](const INPUT&) { ++*effects; };
+            config.cleanup_coordinator_factory = [&](const chast::ControlCleanupStoreIdentity& identity, std::string* failure) {
+                chast::ControlCleanupJournalOptions options;
+                options.write_checkpoint = [writes, fail_record](auto point) {
+                    return point != chast::ControlCleanupWritePoint::Published || ++*writes != fail_record;
+                };
+                journal = chast::ControlCleanupJournal::open(root.wstring(), identity, failure, std::move(options));
+                if (journal) coordinator = std::make_shared<chast::ControlCleanupCoordinator>(journal);
+                return coordinator;
+            };
+        });
+        check(host && journal, "actual veto host starts with isolated injected publication failure");
+        if (!host || !journal) continue;
+        chast::ServerInfo info; auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error);
+        check(!viewer && effects->load() == 0, "preparation/application publication failure invokes no input or power backend");
+        if (viewer) viewer->finish_client({}, std::chrono::seconds(1));
+        check(wait_for([&] { const auto sessions = journal->sessions(); return sessions.size() == 1 && sessions[0].verified(); },
+            std::chrono::seconds(5)), "actual refused or unannounced handshake preserves and retires its original durable owner");
+        auto replacement = connect_viewer(port, host->status().fingerprint, &info, &error, chast::SessionMode::FileTransfer);
+        check(replacement != nullptr, "a recovered unsubmitted handshake does not permanently block the next actual admission");
+        if (replacement) replacement->finish_client({}, std::chrono::seconds(1));
+        host->stop(); host.reset();
+        check(wait_for([&] { const auto sessions = journal->sessions(); return sessions.size() == 2 &&
+            std::all_of(sessions.begin(), sessions.end(), [](const auto& s) { return s.verified(); }); }, std::chrono::seconds(5)),
+            "both original contexts settle independently after the replacement connection closes");
+        coordinator.reset(); journal.reset();
+    }
+}
+
+void durable_input_result_retry(const std::filesystem::path& dir) {
+    for (const unsigned max_viewers : {1u, 2u})
+    for (const auto point : {chast::ControlCleanupWritePoint::Written, chast::ControlCleanupWritePoint::Published}) {
+        const auto root = dir / ("durable-input-retry-" + chast::random_token(16)); std::string error;
+        if (!chast::harden_machine_state_directory(root.wstring(), &error)) { check(false, "input retry root protected"); continue; }
+        auto fault = std::make_shared<std::atomic<bool>>(false);
+        auto downs = std::make_shared<std::atomic<unsigned>>(0), ups = std::make_shared<std::atomic<unsigned>>(0);
+        std::shared_ptr<chast::ControlCleanupJournal> journal;
+        std::shared_ptr<chast::ControlCleanupCoordinator> coordinator;
+        auto control = std::make_shared<ControlState>(); auto clipboard = std::make_shared<ClipboardState>(); clipboard->close();
+        const auto port = free_udp_port();
+        auto host = start_host(port, dir, control, clipboard, &error, max_viewers,
+            [fault, downs, ups](const chast::InputSideEffectIntent& intent) {
+                if (!intent.cleanup) { ++*downs; fault->store(true); } else ++*ups;
+                return chast::DryRunInputApiResult{1, ERROR_SUCCESS};
+            }, {}, [&](auto& config) {
+                host_test::use_media(config); config.settings.tunnel_id = "durable-input-retry-fixture";
+                config.settings.keep_awake = false; config.settings.remove_wallpaper = false;
+                config.cleanup_coordinator_factory = [&](const chast::ControlCleanupStoreIdentity& identity, std::string* failure) {
+                    chast::ControlCleanupJournalOptions options;
+                    options.write_checkpoint = [fault, point](auto at) { return !fault->load() || at != point; };
+                    journal = chast::ControlCleanupJournal::open(root.wstring(), identity, failure, std::move(options));
+                    if (journal) coordinator = std::make_shared<chast::ControlCleanupCoordinator>(journal);
+                    return coordinator;
+                };
+            });
+        if (!host || !journal || !coordinator) { check(false, "actual input retry host starts"); continue; }
+        chast::ServerInfo info; auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error);
+        check(viewer != nullptr, "actual durable input fault viewer handshakes in both listener modes");
+        if (viewer) {
+            chast::InputEvent key; key.kind = chast::InputKind::Key; key.key = {chast::KeyAction::Down, 0x04};
+            check(viewer->send_input(key).ok() && wait_for([&] { return downs->load() == 1; }, std::chrono::seconds(5)),
+                "actual original input API returns before its injected result-write failure");
+            viewer->finish_client({}, std::chrono::seconds(1)); viewer.reset();
+        }
+        host->stop(); host.reset();
+        check(downs->load() == 1 && ups->load() == 0 && coordinator->retained() == 1 && !journal->sessions()[0].verified(),
+            "joined viewer/listener retains unknown input cleanup while storage is unavailable");
+        fault->store(false);
+        check(wait_for([&] { return coordinator->retained() == 0; }, std::chrono::seconds(7)) &&
+            downs->load() == 1 && ups->load() == 1 && journal->sessions()[0].verified(),
+            "coordinator reconciles the original return and releases the retained key after listener destruction");
+        coordinator.reset(); journal.reset();
+    }
+}
+
+void durable_wallpaper_result_retry(const std::filesystem::path& dir) {
+    for (const unsigned max_viewers : {1u, 2u})
+    for (const auto api : {chast::WallpaperApi::Remove, chast::WallpaperApi::Restore})
+    for (const auto point : {chast::ControlCleanupWritePoint::Written, chast::ControlCleanupWritePoint::Published}) {
+        const auto root = dir / ("durable-wallpaper-retry-" + chast::random_token(16)); std::string error;
+        if (!chast::harden_machine_state_directory(root.wstring(), &error)) { check(false, "wallpaper host root protected"); continue; }
+        auto fault = std::make_shared<std::atomic<bool>>(false), exact = std::make_shared<std::atomic<bool>>(true);
+        auto fault_reached = std::make_shared<std::atomic<bool>>(false);
+        auto removes = std::make_shared<std::atomic<unsigned>>(0), restores = std::make_shared<std::atomic<unsigned>>(0);
+        auto current = std::make_shared<std::wstring>(L"original-host-wallpaper.jpg"); auto mutex = std::make_shared<std::mutex>();
+        std::shared_ptr<chast::ControlCleanupJournal> journal; std::shared_ptr<chast::ControlCleanupCoordinator> coordinator;
+        auto control = std::make_shared<ControlState>(); auto clipboard = std::make_shared<ClipboardState>(); clipboard->close();
+        const auto port = free_udp_port();
+        auto host = start_host(port, dir, control, clipboard, &error, max_viewers, {}, {}, [&](auto& config) {
+            host_test::use_media(config); config.settings.tunnel_id = "durable-wallpaper-fixture";
+            config.settings.keep_awake = false; config.settings.remove_wallpaper = true; config.settings.wallpaper_state.clear();
+            config.cleanup_coordinator_factory = [&](const chast::ControlCleanupStoreIdentity& identity, std::string* failure) {
+                chast::ControlCleanupJournalOptions options;
+                options.write_checkpoint = [fault, fault_reached, point](auto at) {
+                    if (!fault->load()) return true;
+                    if (!fault_reached->load() && at == point) { fault_reached->store(true); return false; }
+                    return !(fault_reached->load() && at == chast::ControlCleanupWritePoint::Written);
+                };
+                journal = chast::ControlCleanupJournal::open(root.wstring(), identity, failure, std::move(options));
+                if (journal) coordinator = std::make_shared<chast::ControlCleanupCoordinator>(journal); return coordinator;
+            };
+            config.observed_wallpaper_api = [&, fault, exact, current, mutex, removes, restores, api](const auto& i) {
+                std::vector<uint8_t> bytes; std::string local; bool prepared = false;
+                if (chast::encode_control_cleanup_wallpaper_intent(i, bytes, &local)) for (const auto& s : journal->sessions())
+                    for (const auto& r : s.resources) if (r.kind == chast::ControlCleanupResourceKind::Wallpaper && r.id >= 64 &&
+                        r.effect_pending && r.effect_sequence == i.sequence && r.effect_intent == bytes) prepared = true;
+                if (!prepared) exact->store(false);
+                std::lock_guard lock(*mutex);
+                if (i.api == chast::WallpaperApi::Capture || i.api == chast::WallpaperApi::QueryCurrent) return chast::WallpaperApiReturn{2, 0, *current};
+                if (i.api == chast::WallpaperApi::Remove) { ++*removes; current->clear(); }
+                else { ++*restores; *current = i.target; }
+                if (i.api == api) fault->store(true);
+                return chast::WallpaperApiReturn{2, 0, {}};
+            };
+        });
+        check(host && journal, "actual wallpaper host starts with isolated durable producer and synthetic SPI"); if (!host || !journal) continue;
+        chast::ServerInfo info; auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error);
+        check(viewer != nullptr, "actual wallpaper viewer handshakes in both listener modes");
+        if (viewer) {
+            check(wait_for([&] { return removes->load() == 1; }, std::chrono::seconds(5)), "actual original wallpaper removal executes after its exact durable intent");
+            viewer->finish_client({}, std::chrono::seconds(1)); viewer.reset();
+        }
+        if (api == chast::WallpaperApi::Restore) check(wait_for([&] { return restores->load() == 1; }, std::chrono::seconds(5)),
+            "last actual viewer releases its original lease before the restore result failure");
+        host->stop(); host.reset();
+        check(exact->load() && removes->load() == 1 && fault->load() && fault_reached->load() && coordinator->retained() == 1 && !journal->sessions()[0].verified(),
+            "destroyed viewer/listener retains original wallpaper and membership evidence while storage is unavailable");
+        fault->store(false);
+        check(wait_for([&] { return coordinator->retained() == 0; }, std::chrono::seconds(7)) && removes->load() == 1 && restores->load() == 1 &&
+            exact->load() && journal->sessions()[0].verified(),
+            "background coordinator saves the original wallpaper return and restores exactly once after listener destruction");
+        coordinator.reset(); journal.reset();
+    }
+}
+void durable_wallpaper_shared_viewers(const std::filesystem::path& dir) {
+    const auto root = dir / ("durable-wallpaper-shared-" + chast::random_token(16)); std::string error;
+    if (!chast::harden_machine_state_directory(root.wstring(), &error)) { check(false, "shared wallpaper host root protected"); return; }
+    std::shared_ptr<chast::ControlCleanupJournal> journal; std::shared_ptr<chast::ControlCleanupCoordinator> coordinator;
+    auto current = std::make_shared<std::wstring>(L"shared-original.jpg"); auto mutex = std::make_shared<std::mutex>();
+    auto removes = std::make_shared<std::atomic<unsigned>>(0), restores = std::make_shared<std::atomic<unsigned>>(0);
+    auto fail = std::make_shared<std::atomic<bool>>(false);
+    auto control = std::make_shared<ControlState>(); auto clipboard = std::make_shared<ClipboardState>(); clipboard->close(); const auto port = free_udp_port();
+    auto host = start_host(port, dir, control, clipboard, &error, 2, {}, {}, [&](auto& config) {
+        host_test::use_media(config); config.settings.tunnel_id = "durable-wallpaper-shared";
+        config.settings.keep_awake = false; config.settings.remove_wallpaper = true; config.settings.wallpaper_state.clear();
+        config.cleanup_coordinator_factory = [&](const auto& identity, auto* failure) {
+            journal = chast::ControlCleanupJournal::open(root.wstring(), identity, failure);
+            if (journal) coordinator = std::make_shared<chast::ControlCleanupCoordinator>(journal); return coordinator;
+        };
+        config.observed_wallpaper_api = [current, mutex, removes, restores, fail](const auto& i) {
+            std::lock_guard lock(*mutex);
+            if (i.api == chast::WallpaperApi::Capture || i.api == chast::WallpaperApi::QueryCurrent) return chast::WallpaperApiReturn{2, 0, *current};
+            if (i.api == chast::WallpaperApi::Remove) { ++*removes; current->clear(); return chast::WallpaperApiReturn{2, 0, {}}; }
+            if (fail->load()) return chast::WallpaperApiReturn{0, ERROR_ACCESS_DENIED, {}};
+            ++*restores; *current = i.target; return chast::WallpaperApiReturn{2, 0, {}};
+        };
+    });
+    check(host && journal, "actual shared wallpaper listener starts"); if (!host || !journal) return;
+    chast::ServerInfo info; auto first = connect_viewer(port, host->status().fingerprint, &info, &error);
+    check(first && wait_for([&] { return removes->load() == 1; }, std::chrono::seconds(5)), "first actual viewer owns the one original baseline");
+    const auto original_sessions = journal->sessions();
+    const std::string original_session = original_sessions.size() == 1 ? original_sessions[0].context.session_id : std::string{};
+    const uint64_t original_connection = original_sessions.size() == 1 ? original_sessions[0].context.connection_id : 0;
+    check(!original_session.empty() && original_connection != 0, "first actual wallpaper viewer has its original durable context before the second joins");
+    const auto membership = [&](const chast::ControlCleanupResource& r) {
+        return r.kind == chast::ControlCleanupResourceKind::Wallpaper && r.id >= 64 && r.prepared.size() >= 4 &&
+            r.prepared[0] == 'C' && r.prepared[1] == 'W' && r.prepared[2] == 'S' && r.prepared[3] == '1';
+    };
+    const auto baseline_record = [](const chast::ControlCleanupResource& r) {
+        return r.kind == chast::ControlCleanupResourceKind::Wallpaper && r.id >= 64 && r.prepared.size() >= 44 &&
+            r.prepared[0] == 'C' && r.prepared[1] == 'W' && r.prepared[2] == 'L' && r.prepared[3] == '1';
+    };
+    std::string baseline_nonce;
+    if (original_sessions.size() == 1) for (const auto& r : original_sessions[0].resources)
+        if (baseline_record(r)) baseline_nonce.assign(r.prepared.begin() + 12, r.prepared.begin() + 44);
+    auto second = connect_viewer(port, host->status().fingerprint, &info, &error);
+    const auto has_second_membership = [&] {
+        const auto sessions = journal->sessions();
+        if (sessions.size() != 2 || baseline_nonce.empty()) return false;
+        const auto target = std::find_if(sessions.begin(), sessions.end(), [&](const auto& s) { return s.context.session_id != original_session; });
+        if (target == sessions.end() || target->context.connection_id == original_connection ||
+            std::count_if(target->resources.begin(), target->resources.end(), membership) != 1 ||
+            std::any_of(target->resources.begin(), target->resources.end(), baseline_record)) return false;
+        const auto r = std::find_if(target->resources.begin(), target->resources.end(), membership);
+        return std::search(r->prepared.begin(), r->prepared.end(), original_session.begin(), original_session.end()) != r->prepared.end() &&
+            std::search(r->prepared.begin(), r->prepared.end(), baseline_nonce.begin(), baseline_nonce.end()) != r->prepared.end();
+    };
+    const bool second_prepared = second && wait_for(has_second_membership, std::chrono::seconds(5));
+    if (!second_prepared) for (const auto& s : journal->sessions()) {
+        std::printf("     wallpaper session %s (%zu resources)\n", s.context.session_id.c_str(), s.resources.size());
+        for (const auto& r : s.resources) std::printf("     resource %llu kind %u prepared %.4s\n",
+            static_cast<unsigned long long>(r.id), static_cast<unsigned>(r.kind), r.prepared.empty() ? "" : reinterpret_cast<const char*>(r.prepared.data()));
+    }
+    check(second_prepared,
+        "second actual viewer has its own durable membership on the first original baseline");
+    if (first) { first->finish_client({}, std::chrono::seconds(1)); first.reset(); }
+    const auto original_pending = [&] { const auto sessions = journal->sessions();
+        const auto original = std::find_if(sessions.begin(), sessions.end(), [&](const auto& s) { return s.context.session_id == original_session; });
+        return original != sessions.end() && !original->verified(); };
+    check(wait_for([&] { return host->viewers().size() == 1; }, std::chrono::seconds(5)) && restores->load() == 0 && original_pending(),
+        "first actual viewer departure cannot restore the second viewer's wallpaper or settle the original baseline");
+    fail->store(true); if (second) { second->finish_client({}, std::chrono::seconds(1)); second.reset(); }
+    host->stop(); host.reset();
+    const auto pending_sessions = journal->sessions();
+    check(pending_sessions.size() == 2 && std::none_of(pending_sessions.begin(), pending_sessions.end(), [](const auto& s) { return s.verified(); }),
+        "last viewer restoration failure preserves both original contexts after listener destruction");
+    fail->store(false);
+    const bool completed = wait_for([&] { return coordinator->retained() == 0; }, std::chrono::seconds(7));
+    const auto final_sessions = journal->sessions();
+    check(completed && removes->load() == 1 && restores->load() == 1 && final_sessions.size() == 2 &&
+        std::all_of(final_sessions.begin(), final_sessions.end(), [](const auto& s) { return s.verified(); }),
+        "one original restoration completes both independent actual viewer obligations");
+    coordinator.reset(); journal.reset();
+}
+void durable_wallpaper_legacy_boundaries(const std::filesystem::path& dir) {
+    for (const bool legacy_evidence : {false, true}) for (const unsigned max_viewers : {1u, 2u}) {
+        const auto root = dir / ("durable-wallpaper-legacy-" + chast::random_token(16)); std::string error;
+        if (!chast::harden_machine_state_directory(root.wstring(), &error)) { check(false, "legacy wallpaper fixture root protected"); continue; }
+        const auto backup = dir / (root.filename().string() + ".legacy-wallpaper.backup");
+        const std::string saved = "unmigrated original wallpaper recovery evidence\n";
+        if (legacy_evidence) {
+            std::ofstream file(backup, std::ios::binary); file << saved; file.close();
+            if (!file) { check(false, "legacy wallpaper fixture evidence saved"); continue; }
+        }
+        std::shared_ptr<chast::ControlCleanupJournal> journal; std::shared_ptr<chast::ControlCleanupCoordinator> coordinator;
+        auto legacy_calls = std::make_shared<std::atomic<unsigned>>(0), observed_calls = std::make_shared<std::atomic<unsigned>>(0);
+        auto diagnosed = std::make_shared<std::atomic<bool>>(false);
+        auto control = std::make_shared<ControlState>(); auto clipboard = std::make_shared<ClipboardState>(); clipboard->close();
+        const auto port = free_udp_port();
+        auto host = start_host(port, dir, control, clipboard, &error, max_viewers, {}, {}, [&](auto& config) {
+            host_test::use_media(config); config.settings.tunnel_id = "durable-wallpaper-legacy";
+            config.settings.keep_awake = false; config.settings.remove_wallpaper = true; config.settings.wallpaper_state = backup.string();
+            config.cleanup_coordinator_factory = [&](const auto& identity, auto* failure) {
+                journal = chast::ControlCleanupJournal::open(root.wstring(), identity, failure);
+                if (journal) coordinator = std::make_shared<chast::ControlCleanupCoordinator>(journal); return coordinator;
+            };
+            config.wallpaper_remover = [legacy_calls](auto*) { ++*legacy_calls; return std::unique_ptr<chast::WallpaperRemoval>{}; };
+            if (legacy_evidence) config.observed_wallpaper_api = [observed_calls](const auto&) {
+                ++*observed_calls; return chast::WallpaperApiReturn{2, 0, {}};
+            };
+            config.log = [diagnosed, legacy_evidence](const std::string& line) {
+                std::printf("     host: %s\n", line.c_str());
+                if (line.find(legacy_evidence ? "legacy wallpaper recovery evidence remains" :
+                    "custom wallpaper backend does not provide a durable observer") != std::string::npos) diagnosed->store(true);
+            };
+        });
+        if (!host || !journal) std::printf("     legacy wallpaper startup: %s\n", error.c_str());
+        check(host && journal, "durable wallpaper listener starts while preserving legacy evidence and observer requirements");
+        if (!host || !journal) continue;
+        chast::ServerInfo info; auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error);
+        check(viewer && wait_for([&] { return diagnosed->load() && !journal->sessions().empty(); }, std::chrono::seconds(5)),
+            "actual viewer gets an explicit diagnosis when legacy recovery or a missing observer vetoes wallpaper startup");
+        if (viewer) { viewer->finish_client({}, std::chrono::seconds(1)); viewer.reset(); }
+        host->stop(); host.reset();
+        check(wait_for([&] { return coordinator->retained() == 0; }, std::chrono::seconds(5)) && legacy_calls->load() == 0 &&
+            observed_calls->load() == 0 && journal->sessions().size() == 1 && journal->sessions()[0].verified(),
+            "unused new wallpaper scope retires without any legacy factory or observed SPI call");
+        std::ifstream evidence(backup, std::ios::binary);
+        check(legacy_evidence ? (evidence && std::string(std::istreambuf_iterator<char>(evidence), {}) == saved) : !evidence,
+            "old wallpaper evidence is preserved byte for byte and unused startup creates no backup");
+        coordinator.reset(); journal.reset();
+    }
+}
+void durable_power_result_retry(const std::filesystem::path& dir) {
+    for (const unsigned max_viewers : {1u, 2u})
+    for (const auto api : {chast::PowerRequestApi::Create, chast::PowerRequestApi::Close})
+    for (const auto point : {chast::ControlCleanupWritePoint::Written, chast::ControlCleanupWritePoint::Published}) {
+        const auto root = dir / ("durable-power-retry-" + chast::random_token(16)); std::string error;
+        if (!chast::harden_machine_state_directory(root.wstring(), &error)) { check(false, "power retry root protected"); continue; }
+        auto fault = std::make_shared<std::atomic<bool>>(false), first = std::make_shared<std::atomic<bool>>(false);
+        auto creates = std::make_shared<std::atomic<unsigned>>(0), closes = std::make_shared<std::atomic<unsigned>>(0);
+        auto exact = std::make_shared<std::atomic<bool>>(true);
+        std::shared_ptr<chast::ControlCleanupJournal> journal;
+        std::shared_ptr<chast::ControlCleanupCoordinator> coordinator;
+        auto control = std::make_shared<ControlState>(); auto clipboard = std::make_shared<ClipboardState>(); clipboard->close();
+        const auto port = free_udp_port();
+        auto host = start_host(port, dir, control, clipboard, &error, max_viewers, {}, {}, [&](auto& config) {
+            host_test::use_media(config); config.settings.tunnel_id = "durable-power-retry-fixture";
+            config.settings.keep_awake = true; config.settings.remove_wallpaper = false;
+            config.cleanup_coordinator_factory = [&](const chast::ControlCleanupStoreIdentity& identity, std::string* failure) {
+                chast::ControlCleanupJournalOptions options;
+                options.write_checkpoint = [fault, first, point](auto at) {
+                    if (!fault->load()) return true;
+                    if (!first->load() && at == point) { first->store(true); return false; }
+                    return !(first->load() && at == chast::ControlCleanupWritePoint::Written);
+                };
+                journal = chast::ControlCleanupJournal::open(root.wstring(), identity, failure, std::move(options));
+                if (journal) coordinator = std::make_shared<chast::ControlCleanupCoordinator>(journal);
+                return coordinator;
+            };
+            config.observed_power_request_factory = [&, fault, creates, closes, exact, api](bool display, std::string* failure, chast::PowerRequestObserver observer) {
+                return chast::create_observed_session_power_request(display, failure, std::move(observer), [&, fault, creates, closes, exact, api](const auto& i) {
+                    std::vector<uint8_t> bytes; std::string local; const auto states = journal->sessions();
+                    if (!chast::encode_control_cleanup_power_intent(i, bytes, &local) || states.size() != 1 ||
+                        std::none_of(states[0].resources.begin(), states[0].resources.end(), [&](const auto& r) {
+                            return r.kind == chast::ControlCleanupResourceKind::Power && r.id >= 64 && r.effect_pending &&
+                                r.effect_sequence == i.sequence && r.effect_intent == bytes;
+                        })) exact->store(false);
+                    if (i.api == chast::PowerRequestApi::Create) ++*creates;
+                    if (i.api == chast::PowerRequestApi::Close) ++*closes;
+                    if (i.api == api) fault->store(true);
+                    return chast::PowerRequestApiReturn{i.api == chast::PowerRequestApi::Create ? 0x707u : 1u, ERROR_SUCCESS};
+                });
+            };
+        });
+        if (!host || !journal || !coordinator) { check(false, "actual power retry host starts"); continue; }
+        chast::ServerInfo info; auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error);
+        check(viewer && wait_for([&] { return creates->load() == 1; }, std::chrono::seconds(5)),
+            "actual QUIC power object is durably prepared before the original Create API callback");
+        if (viewer) { viewer->finish_client({}, std::chrono::seconds(1)); viewer.reset(); }
+        host->stop(); host.reset();
+        check(first->load() && creates->load() == 1 && closes->load() == (api == chast::PowerRequestApi::Close ? 1u : 0u) &&
+            coordinator->retained() == 1 && !journal->sessions()[0].verified(),
+            "power result write failure retains its original object after viewer and listener destruction");
+        fault->store(false);
+        // The provider must not re-arm a Close fault for the Create-failure
+        // case, and a lost Close result must never invoke Close again.
+        check(wait_for([&] { return coordinator->retained() == 0; }, std::chrono::seconds(7)) &&
+            creates->load() == 1 && closes->load() == 1 && exact->load() && journal->sessions()[0].verified(),
+            "original power return reconciles and exactly one Close settles its object and scope in the background");
+        coordinator.reset(); journal.reset();
+    }
+}
+
+void durable_custom_power_requires_observer(const std::filesystem::path& dir) {
+    for (const unsigned max_viewers : {1u, 2u}) {
+        const auto root = dir / ("durable-power-custom-" + chast::random_token(16)); std::string error;
+        if (!chast::harden_machine_state_directory(root.wstring(), &error)) { check(false, "custom power root protected"); continue; }
+        auto legacy_calls = std::make_shared<std::atomic<unsigned>>(0);
+        std::shared_ptr<chast::ControlCleanupJournal> journal;
+        std::shared_ptr<chast::ControlCleanupCoordinator> coordinator;
+        auto control = std::make_shared<ControlState>(); auto clipboard = std::make_shared<ClipboardState>(); clipboard->close();
+        const auto port = free_udp_port();
+        auto host = start_host(port, dir, control, clipboard, &error, max_viewers, {}, {}, [&](auto& config) {
+            host_test::use_media(config); config.settings.tunnel_id = "durable-power-custom-fixture";
+            config.settings.keep_awake = true; config.settings.remove_wallpaper = false;
+            config.power_request_factory = [legacy_calls](bool, std::string*) -> std::unique_ptr<chast::ISessionPowerRequest> {
+                ++*legacy_calls; return {};
+            };
+            config.cleanup_coordinator_factory = [&](const chast::ControlCleanupStoreIdentity& identity, std::string* failure) {
+                journal = chast::ControlCleanupJournal::open(root.wstring(), identity, failure);
+                if (journal) coordinator = std::make_shared<chast::ControlCleanupCoordinator>(journal);
+                return coordinator;
+            };
+        });
+        if (!host || !journal || !coordinator) { check(false, "custom power durable host starts"); continue; }
+        chast::ServerInfo info; auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error);
+        check(viewer != nullptr, "custom legacy power backend does not prevent unrelated durable desktop admission");
+        if (viewer) { viewer->finish_client({}, std::chrono::seconds(1)); viewer.reset(); }
+        host->stop(); host.reset();
+        check(wait_for([&] { const auto states = journal->sessions(); return states.size() == 1 && states[0].verified(); },
+            std::chrono::seconds(5)) && legacy_calls->load() == 0, "durable host refuses custom legacy power factory and retires its unused original object");
+        const auto states = journal->sessions();
+        check(states.size() == 1 && std::any_of(states[0].resources.begin(), states[0].resources.end(), [](const auto& r) {
+            return r.kind == chast::ControlCleanupResourceKind::Power && r.id >= 64 && r.effect_sequence == 0 &&
+                !r.effect_pending && r.disposition == chast::ControlCleanupDisposition::Verified;
+        }), "no legacy or native power API executes without the configured observer capability");
+        coordinator.reset(); journal.reset();
+    }
+}
+
+void durable_block_result_retry(const std::filesystem::path& dir) {
+    for (const unsigned max_viewers : {1u, 2u}) for (const bool fail_block : {true, false})
+    for (const auto point : {chast::ControlCleanupWritePoint::Written, chast::ControlCleanupWritePoint::Published}) {
+        const auto root = dir / ("durable-block-retry-" + chast::random_token(16)); std::string error;
+        if (!chast::harden_machine_state_directory(root.wstring(), &error)) { check(false, "block retry root protected"); continue; }
+        auto fault = std::make_shared<std::atomic<bool>>(false), fired = std::make_shared<std::atomic<bool>>(false);
+        auto exact = std::make_shared<std::atomic<bool>>(true);
+        auto downs = std::make_shared<std::atomic<unsigned>>(0), ups = std::make_shared<std::atomic<unsigned>>(0);
+        auto original_thread = std::make_shared<std::atomic<DWORD>>(0);
+        std::shared_ptr<chast::ControlCleanupJournal> journal;
+        std::shared_ptr<chast::ControlCleanupCoordinator> coordinator;
+        auto control = std::make_shared<ControlState>(); auto clipboard = std::make_shared<ClipboardState>(); clipboard->close();
+        const auto port = free_udp_port();
+        auto host = start_host(port, dir, control, clipboard, &error, max_viewers, {}, {}, [&](auto& config) {
+            host_test::use_media(config); config.settings.tunnel_id = "durable-block-retry-fixture";
+            config.settings.keep_awake = false; config.settings.remove_wallpaper = false;
+            config.cleanup_coordinator_factory = [&](const chast::ControlCleanupStoreIdentity& identity, std::string* failure) {
+                chast::ControlCleanupJournalOptions options; options.write_checkpoint = [fault, fired, point](auto at) {
+                    if (!fault->load()) return true;
+                    if (!fired->load() && at == point) { fired->store(true); return false; }
+                    return !(fired->load() && at == chast::ControlCleanupWritePoint::Written);
+                };
+                journal = chast::ControlCleanupJournal::open(root.wstring(), identity, failure, std::move(options));
+                if (journal) coordinator = std::make_shared<chast::ControlCleanupCoordinator>(journal);
+                return coordinator;
+            };
+            config.observed_block_input_api = [&, fault, exact, downs, ups, original_thread, fail_block](const auto& i) {
+                std::vector<uint8_t> bytes; std::string local; const auto states = journal->sessions();
+                if (!original_thread->load()) original_thread->store(GetCurrentThreadId());
+                if (original_thread->load() != GetCurrentThreadId() || i.thread.thread_id != GetCurrentThreadId() ||
+                    !chast::encode_control_cleanup_block_input_intent(i, bytes, &local) || states.size() != 1 ||
+                    std::none_of(states[0].resources.begin(), states[0].resources.end(), [&](const auto& r) {
+                        return r.kind == chast::ControlCleanupResourceKind::BlockInput && r.id >= 64 && r.effect_pending &&
+                            r.effect_sequence == i.sequence && r.effect_intent == bytes;
+                    })) exact->store(false);
+                if (i.block) ++*downs; else ++*ups;
+                if (i.block == fail_block) fault->store(true);
+                return chast::BlockInputApiReturn{2, 0, {}};
+            };
+        });
+        if (!host || !journal || !coordinator) { check(false, "actual durable block host starts"); continue; }
+        chast::ServerInfo info; auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error);
+        check(viewer != nullptr, "actual durable block viewer handshakes in both listener modes");
+        if (viewer) {
+            chast::HostControlResult result;
+            check(viewer->request_host_action(chast::HostAction::BlockInput, true).ok() &&
+                take_result(*viewer, chast::HostAction::BlockInput, result, std::chrono::seconds(5)) &&
+                result.code == (fail_block ? chast::HostActionCode::Failed : chast::HostActionCode::Ok),
+                "original block API is acknowledged only after its own durable result");
+            if (fail_block) {
+                check(wait_for([&] { return !viewer->peer_alive(); }, std::chrono::seconds(5)),
+                    "lost block result closes ordinary desktop work while preserving the original thread");
+                auto denied = connect_viewer(port, host->status().fingerprint, &info, &error);
+                check(!denied && error.find("previous input cleanup is unresolved") != std::string::npos,
+                    "actual pending block result refuses another desktop instead of losing its unknown obligation");
+                if (denied) denied->finish_client({}, std::chrono::seconds(1));
+            }
+            viewer->finish_client({}, std::chrono::seconds(1)); viewer.reset();
+        }
+        host->stop(); host.reset();
+        const auto pending = journal->sessions();
+        check(fired->load() && downs->load() == 1 && ups->load() == (fail_block ? 0u : 1u) && coordinator->retained() == 1 &&
+            pending.size() == 1 && !pending[0].verified(), "result write failure retains its original BlockInput owner after viewer/listener destruction");
+        fault->store(false);
+        check(wait_for([&] { return coordinator->retained() == 0; }, std::chrono::seconds(7)) && downs->load() == 1 && ups->load() == 1 &&
+            exact->load() && journal->sessions()[0].verified(),
+            "original thread recovers exact result, releases only once, joins and verifies its object/scope in the background");
+        coordinator.reset(); journal.reset();
+    }
+}
+
+void durable_custom_block_requires_observer(const std::filesystem::path& dir) {
+    for (const unsigned max_viewers : {1u, 2u}) {
+        const auto root = dir / ("durable-block-custom-" + chast::random_token(16)); std::string error;
+        if (!chast::harden_machine_state_directory(root.wstring(), &error)) { check(false, "custom block root protected"); continue; }
+        std::shared_ptr<chast::ControlCleanupJournal> journal;
+        std::shared_ptr<chast::ControlCleanupCoordinator> coordinator;
+        auto control = std::make_shared<ControlState>(); auto clipboard = std::make_shared<ClipboardState>(); clipboard->close();
+        const auto port = free_udp_port();
+        auto host = start_host(port, dir, control, clipboard, &error, max_viewers, {}, {}, [&](auto& config) {
+            host_test::use_media(config); config.settings.tunnel_id = "durable-block-custom-fixture";
+            config.settings.keep_awake = false; config.settings.remove_wallpaper = false;
+            config.cleanup_coordinator_factory = [&](const chast::ControlCleanupStoreIdentity& identity, std::string* failure) {
+                journal = chast::ControlCleanupJournal::open(root.wstring(), identity, failure);
+                if (journal) coordinator = std::make_shared<chast::ControlCleanupCoordinator>(journal);
+                return coordinator;
+            };
+        });
+        if (!host || !journal || !coordinator) { check(false, "custom block durable host starts"); continue; }
+        chast::ServerInfo info; auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error);
+        if (viewer) {
+            chast::HostControlResult result;
+            check(viewer->request_host_action(chast::HostAction::BlockInput, true).ok() &&
+                take_result(*viewer, chast::HostAction::BlockInput, result, std::chrono::seconds(5)) &&
+                result.code == chast::HostActionCode::Failed && result.reason.find("durable observer") != std::string::npos,
+                "durable host refuses a custom legacy BlockInput backend without invoking it");
+            viewer->finish_client({}, std::chrono::seconds(1)); viewer.reset();
+        } else check(false, "custom block refusal viewer connects");
+        host->stop(); host.reset();
+        check(control->count(chast::HostAction::BlockInput, true) == 0 && control->count(chast::HostAction::BlockInput, false) == 0 &&
+            wait_for([&] { const auto states = journal->sessions(); return states.size() == 1 && states[0].verified(); }, std::chrono::seconds(5)),
+            "unused original block factory retires without any legacy/native BlockInput API");
+        coordinator.reset(); journal.reset();
+    }
+}
+
 void failed_block_restoration(const std::filesystem::path& dir) {
+    for (const uint32_t max_viewers : {1u, 2u})
     for (const bool persistent : {false, true}) {
         auto control = std::make_shared<ControlState>();
         auto clipboard = std::make_shared<ClipboardState>();
-        clipboard->close();
+        if (!persistent || max_viewers == 1) clipboard->close();
         std::string error;
         const auto port = free_udp_port();
-        auto host = start_host(port, dir, control, clipboard, &error, persistent ? 2 : 1);
+        auto host = start_host(port, dir, control, clipboard, &error, max_viewers);
         check(host != nullptr, "input cleanup failure host starts without real platform effects");
         if (!host) continue;
         chast::ServerInfo info;
@@ -336,11 +907,252 @@ void failed_block_restoration(const std::filesystem::path& dir) {
                 check(host->resource_cleanup().empty(), "successful retry clears its input cleanup obligation");
             }
             viewer->finish_client({}, std::chrono::seconds(1));
+            if (persistent) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                auto denied = connect_viewer(port, host->status().fingerprint, &info, &error);
+                check(!denied && error.find("previous input cleanup is unresolved") != std::string::npos,
+                      "pending BlockInput refuses a new desktop in both listener modes");
+                if (denied) denied->finish_client({}, std::chrono::seconds(1));
+                check(!host->resource_cleanup().empty(), "rejected admission preserves the old block obligation");
+                auto file_viewer = connect_viewer(port, host->status().fingerprint, &info, &error,
+                                                  chast::SessionMode::FileTransfer);
+                check(file_viewer != nullptr, "pending BlockInput still permits a file-only connection");
+                if (file_viewer) file_viewer->finish_client({}, std::chrono::seconds(1));
+                control->fail_unblock = false;
+                check(wait_for([&] {
+                    const auto pending = host->resource_cleanup();
+                    return std::none_of(pending.begin(), pending.end(),
+                        [](const auto& entry) { return entry.block_input_pending; });
+                }, std::chrono::seconds(8)),
+                      "departed viewer's original block thread retries and confirms release");
+                if (max_viewers == 2) check(!host->resource_cleanup().empty(),
+                    "completed block recovery does not erase an unrelated blocked clipboard call");
+                check(control->same_block_thread(), "block and all release attempts use the same owning thread");
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                auto recovered = connect_viewer(port, host->status().fingerprint, &info, &error);
+                check(recovered != nullptr, "confirmed input release restores desktop admission");
+                if (recovered) recovered->finish_client({}, std::chrono::seconds(1));
+            }
         }
+        clipboard->close();
+        check(wait_for([&] { return host->resource_cleanup().empty(); }, std::chrono::seconds(8)),
+              "released block and returned clipboard calls settle independently");
         host->stop();
-        if (persistent) check(!host->resource_cleanup().empty(),
-                              "stopping the listener does not erase unresolved input cleanup evidence");
+        if (persistent) check(host->resource_cleanup().empty(),
+                              "confirmed recovery leaves no pending block after listener stop");
     }
+}
+
+void live_block_release_retry(const std::filesystem::path& dir) {
+    auto control = std::make_shared<ControlState>();
+    auto clipboard = std::make_shared<ClipboardState>();
+    clipboard->close();
+    std::string error;
+    const auto port = free_udp_port();
+    auto host = start_host(port, dir, control, clipboard, &error);
+    check(host != nullptr, "live block retry host starts with a synthetic backend");
+    if (!host) return;
+    chast::ServerInfo info;
+    auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error);
+    check(viewer != nullptr, "live block retry viewer connects");
+    if (viewer) {
+        chast::HostControlResult result;
+        check(viewer->request_host_action(chast::HostAction::BlockInput, true).ok() &&
+            take_result(*viewer, chast::HostAction::BlockInput, result, std::chrono::seconds(5)) &&
+            result.code == chast::HostActionCode::Ok && result.block_input,
+            "live block starts before an explicit release failure");
+        control->fail_next = true;
+        check(viewer->request_host_action(chast::HostAction::BlockInput, false).ok() &&
+            take_result(*viewer, chast::HostAction::BlockInput, result, std::chrono::seconds(5)) &&
+            result.code == chast::HostActionCode::Failed && result.block_input,
+            "failed explicit release keeps the active state");
+        check(!host->resource_cleanup().empty(), "failed live release enters the connection cleanup ledger");
+        check(take_result(*viewer, chast::HostAction::BlockInput, result, std::chrono::seconds(8)) &&
+            !result.block_input && viewer->peer_alive(),
+            "original-thread retry publishes the actual release to the live viewer");
+        check(wait_for([&] { return !host->status().stats.block_input_active; }, std::chrono::seconds(3)),
+            "live host statistics follow confirmed background release");
+        check(viewer->request_host_action(chast::HostAction::BlockInput, true).ok() &&
+            take_result(*viewer, chast::HostAction::BlockInput, result, std::chrono::seconds(5)) &&
+            result.code == chast::HostActionCode::Ok && result.block_input &&
+            control->count(chast::HostAction::BlockInput, true) == 2,
+            "reblocking after automatic release calls the backend again");
+        viewer->finish_client({}, std::chrono::seconds(1));
+    }
+    host->stop();
+    check(host->resource_cleanup().empty(), "live retry and teardown leave no block obligation");
+    check(control->same_block_thread(), "live toggle and retries retain the same thread owner");
+}
+
+void stopped_block_owner(const std::filesystem::path& dir) {
+    auto control = std::make_shared<ControlState>();
+    auto clipboard = std::make_shared<ClipboardState>(); clipboard->close();
+    std::string error;
+    const auto port = free_udp_port();
+    auto host = start_host(port, dir, control, clipboard, &error, 2);
+    check(host != nullptr, "stopped listener block owner starts with a synthetic backend");
+    if (!host) return;
+    chast::ServerInfo info;
+    auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error);
+    if (viewer) {
+        chast::HostControlResult result;
+        check(viewer->request_host_action(chast::HostAction::BlockInput, true).ok() &&
+            take_result(*viewer, chast::HostAction::BlockInput, result, std::chrono::seconds(5)) && result.block_input,
+            "block active before stopping the listener");
+        control->fail_unblock = true;
+        viewer->finish_client({}, std::chrono::seconds(1));
+    } else check(false, "stopped listener viewer connects");
+    host->stop();
+    check(!host->resource_cleanup().empty(), "listener stop preserves an unresolved block obligation");
+    control->fail_unblock = false;
+    check(wait_for([&] { return host->resource_cleanup().empty(); }, std::chrono::seconds(8)),
+        "the original owner can finish release after the listener stopped");
+    check(control->same_block_thread(), "stopped listener recovery still uses the original block thread");
+}
+
+void staged_clipboard_departure(const std::filesystem::path& dir) {
+    for (const uint32_t max_viewers : {1u, 2u}) {
+        struct Publication {
+            std::mutex mutex;
+            std::condition_variable wake;
+            bool released = false, entered = false, existed_at_return = false;
+            std::filesystem::path root, file;
+        };
+        auto publication = std::make_shared<Publication>();
+        auto control = std::make_shared<ControlState>();
+        auto clipboard = std::make_shared<ClipboardState>(); clipboard->close();
+        std::string error;
+        const auto port = free_udp_port();
+        auto host = start_host(port, dir, control, clipboard, &error, max_viewers, {}, {}, [publication](auto& config) {
+            config.clipboard_write_virtual_files = {};
+            config.clipboard_write_files = [publication](const std::vector<std::string>& paths) {
+                std::unique_lock lock(publication->mutex);
+                if (paths.empty()) return false;
+                const auto top = std::filesystem::path(std::u8string(paths.front().begin(), paths.front().end()));
+                publication->root = top.parent_path().parent_path();
+                publication->file = top / "published.bin";
+                { std::ofstream output(publication->file); output << "staged data"; }
+                publication->entered = true; publication->wake.notify_all();
+                publication->wake.wait(lock, [&] { return publication->released; });
+                publication->existed_at_return = std::filesystem::exists(publication->file);
+                return true;
+            };
+        });
+        check(host != nullptr, "staged clipboard host starts without changing the OS clipboard");
+        if (!host) continue;
+        chast::ServerInfo info;
+        auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error);
+        check(viewer != nullptr, "staging owner viewer connects");
+        if (viewer) {
+            chast::ClipboardContent list;
+            list.seq = 1;
+            list.formats.push_back({chast::ClipboardFormat::FileList,
+                chast::encode_clipboard_file_list({{"empty", 0, {}, true}})});
+            check(wait_for([&] { return host->status().stats.clipboard_sent > 0; }, std::chrono::seconds(5)),
+                "host clipboard baseline is ready before the staged list");
+            check(viewer->send_clipboard_content(std::move(list)).ok() && wait_for([&] {
+                std::lock_guard lock(publication->mutex); return publication->entered;
+            }, std::chrono::seconds(5)), "the real QUIC list reaches a blocked publication callback");
+            const uint64_t old_id = host->viewers().empty() ? 0 : host->viewers().front().id;
+            viewer->finish_client({}, std::chrono::seconds(1));
+            check(wait_for([&] {
+                const auto pending = host->resource_cleanup();
+                return std::any_of(pending.begin(), pending.end(), [old_id](const auto& entry) {
+                    return entry.connection_id == old_id && entry.clipboard_staging_pending;
+                });
+            }, std::chrono::seconds(5)), "departed connection retains its exact staging cleanup obligation");
+            {
+                std::lock_guard lock(publication->mutex);
+                check(!publication->root.empty() && std::filesystem::exists(publication->file),
+                    "staged bytes survive while the cancelled backend call is held");
+            }
+            auto next = connect_viewer(port, host->status().fingerprint, &info, &error);
+            check(next != nullptr, "unrelated clipboard cleanup still permits the next desktop");
+            {
+                const auto pending = host->resource_cleanup();
+                check(std::any_of(pending.begin(), pending.end(), [old_id](const auto& entry) {
+                    return entry.connection_id == old_id && entry.clipboard_staging_pending;
+                }), "replacement viewer cannot claim the previous staging directory's result");
+            }
+            host->stop();
+            if (next) next->finish_client({}, std::chrono::seconds(1));
+            check(!host->resource_cleanup().empty(), "listener stop preserves the held staging obligation");
+        } else host->stop();
+        {
+            std::lock_guard lock(publication->mutex);
+            publication->released = true; publication->wake.notify_all();
+        }
+        check(wait_for([&] { return host->resource_cleanup().empty(); }, std::chrono::seconds(8)),
+            "staging and backend cleanup settle independently after listener stop");
+        {
+            std::lock_guard lock(publication->mutex);
+            check(publication->existed_at_return && !std::filesystem::exists(publication->root),
+                "publication finishes before the original staging directory actually disappears");
+        }
+    }
+}
+
+void published_staging_replacement(const std::filesystem::path& dir) {
+    auto control = std::make_shared<ControlState>();
+    auto clipboard = std::make_shared<ClipboardState>(); clipboard->close();
+    struct Published { std::mutex mutex; std::filesystem::path root; };
+    auto published = std::make_shared<Published>();
+    std::string error;
+    const auto port = free_udp_port();
+    auto host = start_host(port, dir, control, clipboard, &error, 1, {}, {}, [published](auto& config) {
+        config.clipboard_write_virtual_files = {};
+        config.clipboard_write_files = [published](const std::vector<std::string>& paths) {
+            if (paths.empty()) return false;
+            const auto top = std::filesystem::path(std::u8string(paths.front().begin(), paths.front().end()));
+            { std::ofstream output(top / "published.bin"); output << "clipboard data"; }
+            std::lock_guard lock(published->mutex);
+            published->root = top.parent_path().parent_path();
+            return true;
+        };
+    });
+    check(host != nullptr, "published staging host starts with a synthetic clipboard");
+    if (!host) return;
+    chast::ServerInfo info;
+    auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error);
+    check(viewer != nullptr, "published staging viewer connects");
+    if (viewer) {
+        auto publish = [&](uint64_t sequence) {
+            chast::ClipboardContent list; list.seq = sequence;
+            list.formats.push_back({chast::ClipboardFormat::FileList,
+                chast::encode_clipboard_file_list({{"empty", 0, {}, true}})});
+            return viewer->send_clipboard_content(std::move(list)).ok() && wait_for([&] {
+                return host->status().stats.clipboard_received >= sequence;
+            }, std::chrono::seconds(5));
+        };
+        check(publish(1), "successful publication is settled before clipboard revocation");
+        std::filesystem::path original;
+        { std::lock_guard lock(published->mutex); original = published->root; }
+        host->set_permissions(chast::kPermissionAll & ~chast::kPermissionClipboard);
+        check(!original.empty() && wait_for([&] { return !std::filesystem::exists(original); },
+            std::chrono::seconds(8)) && viewer->peer_alive(),
+            "revocation retires an already-published staging tree while the viewer stays online");
+        host->set_permissions(chast::kPermissionAll);
+        check(wait_for([&] { return (viewer->permissions() & chast::kPermissionClipboard) != 0; },
+            std::chrono::seconds(5)), "clipboard permission can be restored after directory cleanup");
+        check(publish(2), "a new list owns and publishes a new staging tree");
+        std::filesystem::path second;
+        { std::lock_guard lock(published->mutex); second = published->root; }
+        chast::ClipboardContent text; text.seq = 3;
+        text.formats.push_back({chast::ClipboardFormat::Text, {'n', 'e', 'w'}});
+        check(viewer->send_clipboard_content(std::move(text)).ok() && !second.empty() && second != original &&
+            wait_for([&] { return !std::filesystem::exists(second) &&
+                host->status().stats.clipboard_received >= 3; }, std::chrono::seconds(8)),
+            "a text replacement retires the previously published list's directory");
+        viewer->finish_client({}, std::chrono::seconds(1));
+    }
+    host->stop();
+    check(wait_for([&] { return host->resource_cleanup().empty(); }, std::chrono::seconds(5)),
+        "published-list revocation and replacement settle their own cleanup obligations");
+    const auto terminal = host->status().stats;
+    check(terminal.clipboard_staging_cleanup_observed && terminal.clipboard_staging_cleanup.size() == 2 &&
+        std::all_of(terminal.clipboard_staging_cleanup.begin(), terminal.clipboard_staging_cleanup.end(),
+            [](const auto& result) { return result.complete(); }),
+        "terminal session statistics retain both completed staging results");
 }
 
 void input_teardown_results(const std::filesystem::path& dir) {
@@ -926,9 +1738,125 @@ void file_source_cleanup_flow(const std::filesystem::path& dir) {
     viewer.reset(); host->stop();
 }
 
+void durable_source_flow(const std::filesystem::path& dir) {
+    using namespace chast;
+    for (unsigned max_viewers : {1u, 2u}) for (unsigned scenario : {0u, 1u, 2u}) {
+        const bool supplied = scenario == 1, loss = scenario == 2;
+        const auto root = dir / ("durable-source-" + random_token(16));
+        const auto receive = root / "receive"; std::filesystem::create_directories(receive);
+        const std::string content(8193, 'd'); const auto path = receive / "source.bin";
+        { std::ofstream file(path, std::ios::binary); file << content; }
+        const auto store = root / "journal"; std::string error;
+        check(harden_machine_state_directory(store.wstring(), &error), "durable source test creates its own protected journal");
+        std::shared_ptr<ControlCleanupJournal> journal; std::shared_ptr<ControlCleanupCoordinator> coordinator;
+        auto control = std::make_shared<ControlState>(); auto clipboard = std::make_shared<ClipboardState>(); clipboard->close();
+        auto opens = std::make_shared<std::atomic<unsigned>>(0), restores = std::make_shared<std::atomic<unsigned>>(0);
+        auto reads = std::make_shared<std::atomic<unsigned>>(0), closes = std::make_shared<std::atomic<unsigned>>(0);
+        auto failed = std::make_shared<std::atomic<bool>>(false), armed = std::make_shared<std::atomic<bool>>(loss);
+        const auto port = free_udp_port();
+        auto host = start_host(port, root, control, clipboard, &error, max_viewers, {}, {}, [&](auto& config) {
+            host_test::use_media(config); config.settings.tunnel_id = "durable-source-host"; config.settings.allow_file_transfer = true;
+            config.settings.keep_awake = false; config.settings.remove_wallpaper = false;
+            config.cleanup_coordinator_factory = [&](const auto& identity, auto* e) {
+                ControlCleanupJournalOptions options;
+                options.write_checkpoint = [failed](auto point) { return !(failed->load() && point == ControlCleanupWritePoint::Written); };
+                journal = ControlCleanupJournal::open(store.wstring(), identity, e, std::move(options));
+                if (journal) coordinator = std::make_shared<ControlCleanupCoordinator>(journal); return coordinator;
+            };
+            config.observed_file_access_api = [supplied](const auto& i) -> std::optional<FileAccessResult> {
+                if (!supplied || (i.api != FileAccessApi::Statistics && i.api != FileAccessApi::Revalidate)) return {};
+                auto r = detail::query_original_access(i); r.identity.type = TokenImpersonation; r.identity.impersonation = SecurityImpersonation; return r;
+            };
+            config.observed_file_access_scope_api = [supplied, restores](const auto& i) -> std::optional<FileAccessScopeResult> {
+                using A = FileAccessScopeApi; FileAccessScopeResult r; r.api = i.api; r.sequence = i.sequence; r.handle = i.handle; r.executed = 1;
+                if (i.api == A::OpenPrevious) { r.errors[0] = ERROR_NO_TOKEN; return r; }
+                if (i.api == A::TargetStatistics && supplied) {
+                    r.executed = 0; r.query = detail::query_original_access({"", i.sequence, i.handle, FileAccessApi::Statistics, false});
+                    r.query.identity.type = TokenImpersonation; r.query.identity.impersonation = SecurityImpersonation; return r;
+                }
+                if (i.api == A::SetTarget) { if (supplied) r.values[0] = 1; else { r.executed = 0; r.no_change = true; } return r; }
+                if (i.api == A::Restore) { ++*restores; r.values[0] = 1; r.executed = 3; r.errors[1] = ERROR_NO_TOKEN; return r; }
+                return {};
+            };
+            config.observed_file_source_api = [opens, reads, closes, failed, armed](const auto& i) -> std::optional<FileObjectResult> {
+                if (i.api == FileObjectApi::Open) ++*opens;
+                if (i.api == FileObjectApi::Close) ++*closes;
+                if (i.api == FileObjectApi::Read) { ++*reads; if (armed->exchange(false)) failed->store(true); }
+                return {};
+            };
+        });
+        if (!host || !journal) { std::printf("     source host: %s\n", error.c_str()); check(false, "durable source host starts"); continue; }
+        ServerInfo info; auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error, SessionMode::FileTransfer);
+        if (!viewer || !wait_for([&] { return host->status().connection_id != 0; }, std::chrono::seconds(5))) { check(false, "durable file viewer admits"); host->stop(); continue; }
+        const auto id = host->status().connection_id;
+        uint32_t transfer = 0;
+        if (supplied) {
+            HANDLE raw = nullptr; const bool queried = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw) != FALSE;
+            std::shared_ptr<void> token; if (queried) token = {raw, [](void* h) { CloseHandle(h); }};
+            check(queried && host->start_file_download(id, path.string(), &error, token), "operator preflight opens its durable source under the synthetic supplied-token scope");
+        } else {
+            FileDownloadResult result;
+            check(viewer->request_file_download(101, "source.bin").ok() && wait_for([&] { return viewer->take_file_download_result(result); }, std::chrono::seconds(5)) && result.code == FileCode::Ok,
+                "viewer request uses the original process-source path through the actual host"); transfer = result.transfer_id;
+        }
+        if (loss) {
+            check(wait_for([&] { return host->status().stats.file_send_failures == 1; }, std::chrono::seconds(8)) && failed->load() && reads->load() == 1,
+                "lost original native Read result makes the actual host fail hashing without publishing a source offer");
+            FileOffer unexpected; check(!viewer->take_file_offer(unexpected), "a lost source acknowledgement never publishes a hash offer to the peer");
+            check(!journal->sessions()[0].verified() && closes->load() == 0, "unconfirmed original source effect stays durable and its native Close is blocked");
+            failed->store(false);
+            check(wait_for([&] {
+                const auto sessions = journal->sessions(); if (sessions.empty()) return false;
+                return std::all_of(sessions[0].resources.begin(), sessions[0].resources.end(), [](const auto& r) {
+                    return r.kind != ControlCleanupResourceKind::FileSource || r.id < 64 || r.disposition == ControlCleanupDisposition::Verified;
+                });
+            }, std::chrono::seconds(8)) && reads->load() == 1 && closes->load() == 1,
+                "the actual host reconciles its cached native Read and retires original source resources without replay while still connected");
+            host->disconnect_viewer(id); viewer.reset(); host->stop(); host.reset();
+            check(wait_for([&] { coordinator->retry(); return coordinator->retained() == 0; }, std::chrono::seconds(8)), "failed original transfer survives host destruction with complete durable cleanup");
+            continue;
+        }
+        FileOffer offer;
+        const bool offered = wait_for([&] { while (viewer->take_file_offer(offer)) if (!transfer || offer.transfer_id == transfer) return true; return false; }, std::chrono::seconds(8));
+        if (offered) transfer = offer.transfer_id;
+        std::array<uint8_t, 32> digest{}; sha256(reinterpret_cast<const uint8_t*>(content.data()), content.size(), digest);
+        check(offered && offer.sha256 == digest && opens->load() == 1 && restores->load() == 1,
+            "preflight/hash/offer retain one exact original source handle and one restored original access scope");
+        if (!offered) { std::printf("     source offer: %s\n", host->status().download_error.c_str()); host->stop(); continue; }
+        const uint64_t offset = 17;
+        check(viewer->send_file_answer(transfer, FileCode::Ok, offset).ok(), "viewer resumes from its confirmed offset");
+        std::string received; FileUploadState state;
+        check(wait_for([&] {
+            FileChunk chunk; while (viewer->receive_file_chunk(chunk, std::chrono::milliseconds(0)).ok())
+                if (chunk.transfer_id == transfer) received.append(reinterpret_cast<const char*>(chunk.data.data()), chunk.data.size());
+            return viewer->file_upload_state(transfer, state) && state.finished;
+        }, std::chrono::seconds(8)) && state.error.empty() && received == content.substr(offset) && opens->load() == 1,
+            "actual resumed QUIC bytes and FIN use the hashed original handle without reopening its path");
+        check(viewer->send_file_result(transfer, FileCode::Ok, content.size()).ok() && wait_for([&] { return host->status().stats.files_sent == 1; }, std::chrono::seconds(5)),
+            "the original transfer records the peer's successful result");
+        check(wait_for([&] {
+            const auto sessions = journal->sessions(); if (sessions.empty() || sessions[0].context.connection_id != id) return false;
+            return std::all_of(sessions[0].resources.begin(), sessions[0].resources.end(), [](const auto& r) {
+                return r.kind != ControlCleanupResourceKind::FileSource || r.id < 64 || r.disposition == ControlCleanupDisposition::Verified;
+            });
+        }, std::chrono::seconds(8)), "durable original worker/source/native/token proofs complete while the viewer connection remains active");
+        check(host->disconnect_viewer(id) && wait_for([&] { return host->viewers().empty(); }, std::chrono::seconds(8)), "durable source viewer exits its actual native worker");
+        viewer.reset(); host->stop(); host.reset();
+        check(wait_for([&] { coordinator->retry(); return coordinator->retained() == 0; }, std::chrono::seconds(8)), "durable source cleanup remains verifiable after host destruction");
+        bool source = false, file = false, quiescence = false;
+        for (const auto& s : journal->sessions()) for (const auto& r : s.resources) {
+            source |= r.retirement_evidence.size() >= 4 && std::equal(r.retirement_evidence.begin(), r.retirement_evidence.begin() + 4, "CSE1");
+            file |= r.retirement_evidence.size() >= 4 && std::equal(r.retirement_evidence.begin(), r.retirement_evidence.begin() + 4, "CFE6");
+            quiescence |= std::search(r.retirement_evidence.begin(), r.retirement_evidence.end(), "CSQ1", "CSQ1" + 4) != r.retirement_evidence.end();
+        }
+        check(source && file && quiescence && journal->sessions()[0].verified(), "actual host journal preserves source/native proofs and independent original-task quiescence");
+        std::ifstream preserved(path, std::ios::binary); check(std::string(std::istreambuf_iterator<char>(preserved), {}) == content, "durable source cleanup preserves the operator's original file");
+    }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
@@ -936,6 +1864,30 @@ int main() {
         return 1;
     }
     const std::filesystem::path dir = temp_dir();
+    if (argc == 2 && std::string(argv[1]) == "--file-source") {
+        file_source_cleanup_flow(dir); WSACleanup(); std::error_code ec; std::filesystem::remove_all(dir, ec); return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--durable-source") {
+        durable_source_flow(dir); WSACleanup(); std::error_code ec; std::filesystem::remove_all(dir, ec); return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--durable-wallpaper") {
+        durable_wallpaper_result_retry(dir); durable_wallpaper_shared_viewers(dir); durable_wallpaper_legacy_boundaries(dir);
+        WSACleanup();
+        std::error_code ignored; std::filesystem::remove_all(dir, ignored);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--durable-admission") {
+        durable_admission_flow(dir);
+        durable_denied_handshake(dir);
+        durable_input_result_retry(dir);
+        durable_power_result_retry(dir);
+        durable_custom_power_requires_observer(dir);
+        durable_block_result_retry(dir);
+        durable_custom_block_requires_observer(dir);
+        WSACleanup();
+        std::error_code ec; std::filesystem::remove_all(dir, ec);
+        return failures ? 1 : 0;
+    }
     const uint16_t port = free_udp_port();
     check(port != 0, "a loopback port is available");
     std::string error;
@@ -1240,6 +2192,10 @@ int main() {
         host.reset();
     }
     failed_block_restoration(dir);
+    live_block_release_retry(dir);
+    stopped_block_owner(dir);
+    staged_clipboard_departure(dir);
+    published_staging_replacement(dir);
     input_teardown_results(dir);
     input_desktop_switch_recovery(dir);
     audio_member_teardown(dir);

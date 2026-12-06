@@ -199,6 +199,7 @@ void HostSecurity::set_config(Config config) {
         control_policies_=ControlPolicyGuard{};
     }
     config_ = std::move(config);
+    recovery_owner_ = std::make_shared<const uint8_t>(0);
     tickets_.reset();
     const bool primary_complete =
         !config_.access_kid.empty() && !config_.access_public_key.empty();
@@ -505,6 +506,7 @@ HostSecurity::Result HostSecurity::evaluate(const ClientHello& hello,
             result.ticket_expires_at = ticket.expires_at;
             result.ticket_policy_version = ticket.policy_version;
             result.ticket_control_role_revision=ticket.control_role_revision;
+            result.ticket_control_policy_serial=control_policies_.serial();
             result.ticket_client_key = ticket.client_public_key;
         }
     }
@@ -917,8 +919,9 @@ bool HostSecurity::apply_control_policy(const std::vector<uint8_t>& signed_polic
 }
 
 bool HostSecurity::control_role_allows(const std::string& subject,const std::array<uint8_t,32>& revision,
-                                      uint32_t* ceiling,std::string* error) {
+                                      uint32_t* ceiling,std::string* error,uint64_t* verified_serial) {
     std::lock_guard lock(mutex_);
+    if (verified_serial) *verified_serial=0;
     const auto marker=read_managed_policy_state(config_.policy_state);
     if (!marker.readable || !marker.managed || !refresh_control_policy_locked(marker.control_policy,error)) {
         if(error && error->empty()) *error="the managed control role state is unavailable";
@@ -926,7 +929,9 @@ bool HostSecurity::control_role_allows(const std::string& subject,const std::arr
     }
     AccessTicket ticket;
     ticket.host_id=config_.device_id;ticket.subject=subject;ticket.control_role_revision=revision;
-    return control_policies_.allows(ticket,ceiling,error);
+    if (!control_policies_.allows(ticket,ceiling,error)) return false;
+    if (verified_serial) *verified_serial=control_policies_.serial();
+    return true;
 }
 
 void HostSecurity::note_connected(const Result& result, int64_t now_unix) {
