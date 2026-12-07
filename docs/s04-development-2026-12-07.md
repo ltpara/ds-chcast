@@ -42,4 +42,4 @@
 
 ## Windows 机器 producer 接线（2026-12-07）
 
-新增 [Windows 机器 producer 接线记录](control-role-machine-producer-2026-12-07.md)。服务安装和启动会 provision `%ProgramData%\\chast\\control-cleanup`，worker 由 SYSTEM token 启动并使用实际 host identity 打开该根；托盘不直接写机器 journal。Release 构建及三个既有持久 HostServer 回归通过。受限 broker、跨 SID/崩溃恢复、真实 SCM/SYSTEM 验收、完整资源树、签名回执/确认、绑定/UI 和 H02 继续是后续工作。
+新增 [Windows 机器 producer 接线记录](control-role-machine-producer-2026-12-07.md)。服务安装和启动会 provision `%ProgramData%\\chast\\control-cleanup`，worker 由 SYSTEM token 启动并使用实际 host identity 打开该根；托盘不直接写机器 journal。随后加入受保护 broker 基础入口，绑定调用方 logon SID、host/runtime/session、worker PID/创建时间、worker epoch、一次性 token 和连续请求序号，只允许 worker 自己执行 `CleanupRetry`。Release `host_parity` **1/1（220.03 秒）**及三个持久 HostServer 回归 **3/3（71.50 秒）**通过。恢复 claim、跨 SID/崩溃恢复、真实 SCM/SYSTEM 验收、完整资源树、签名回执/确认、绑定/UI 和 H02 继续是后续工作。
