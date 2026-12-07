@@ -713,6 +713,8 @@ public:
     // journal handle, path or native resource capability; the worker applies
     // the retry against its own retained owners and durable coordinator.
     bool request_cleanup_retry();
+    bool request_cleanup_adjudication(const std::string& original_session,
+        const ClientHello&, const HostSecurity::TicketRequest&, std::string* error);
     size_t durable_cleanup_retained() const;
     ControlCleanupRecoveryStatus durable_cleanup_recovery_status() const;
     // All ID-based actions fail for a departed connection. They never choose

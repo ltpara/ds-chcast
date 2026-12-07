@@ -100,6 +100,39 @@ void adjudication_authority() {
     check(!f.security->cleanup_adjudication_current(*grant, now, &f.error) && journal.head() == head,
         "actual signed role revision changes invalidate adjudication without changing unknown original effects");
 }
+void adjudication_worker_coordinator_entry() {
+    AdjudicationFixture f; if (!f.ready(2)) { check(false, "worker coordinator adjudication source opens"); return; }
+    ControlCleanupCoordinator coordinator(f.request.journal);
+    auto h = f.ticket(f.request, "worker-coordinator-adjudication");
+    const auto original = f.request.producers->lineage()->original().context.session_id;
+    const auto before = f.request.journal->sequence();
+    const auto claim = coordinator.adjudicate(original, h.value, "127.0.0.1:49320",
+        h.ticket, *f.security, now, &f.error);
+    check(claim && claim->current(*f.security, now, &f.error) &&
+        f.request.journal->sequence() == before + 1 &&
+        claim->owner().process_id == GetCurrentProcessId() &&
+        claim->lineage().sessions().size() == 2 &&
+        claim->lineage().pending_effects() == f.request.producers->lineage()->pending_effects(),
+        "worker coordinator reopens the complete source, observes every departed producer, authorizes the current ticket and publishes one retained atomic claim");
+    if (!claim) { std::printf("worker coordinator adjudication: %s\n", f.error.c_str()); return; }
+    const auto sequence = f.request.journal->sequence();
+    auto replay = f.ticket(f.request, "worker-coordinator-adjudication-replay");
+    check(!coordinator.adjudicate(original, replay.value, "127.0.0.1:49321",
+        replay.ticket, *f.security, now, &f.error) && f.request.journal->sequence() == sequence,
+        "the live adjudicator is observed as a participant and prevents a second overlapping claim");
+}
+void adjudication_worker_coordinator_refusals() {
+    AdjudicationFixture f; if (!f.ready()) { check(false, "worker coordinator refusal source opens"); return; }
+    ControlCleanupCoordinator coordinator(f.request.journal);
+    auto h = f.ticket(f.request, "worker-coordinator-no-ticket-proof");
+    h.ticket.proof[0] ^= 1;
+    const auto before = f.request.journal->head();
+    check(!coordinator.adjudicate(f.request.producers->lineage()->original().context.session_id,
+        h.value, "127.0.0.1:49322", h.ticket, *f.security, now, &f.error) &&
+        !f.error.empty() && f.request.journal->head() == before &&
+        f.request.journal->sessions().size() == 1,
+        "invalid client possession proof is refused before any whole-source fence or partial claim is written");
+}
 void adjudication_claims() {
     AdjudicationFixture f; if (!f.ready(2)) { check(false, "adjudication lost receive claim source opens"); return; }
     auto second = f.request; second.owner.session_id = generate_control_cleanup_id(); second.owner.runtime_id = generate_control_cleanup_id();

@@ -12,7 +12,10 @@
 #include "chast/control_cleanup_receive.h"
 #include "chast/control_cleanup_source.h"
 #include "chast/control_cleanup_recovery_lineage.h"
+#include "chast/control_cleanup_adjudication.h"
+#include "chast/host_security.h"
 #include "chast/quic.h"
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -99,6 +102,13 @@ public:
     // backend. A producer observation may report "not ready" when the exact
     // original process is still alive or its exit cannot be proved.
     ControlCleanupRecoveryStatus recovery_status() const;
+    // Reconstruct and atomically adjudicate one complete departed lineage.
+    // The worker creates the owner context and retains all journal/security
+    // capabilities; callers supply only the signed ticket proof and target.
+    std::shared_ptr<ControlCleanupAdjudicationClaim> adjudicate(
+        const std::string& original_session, const ClientHello& hello,
+        const std::string& peer_address, const HostSecurity::TicketRequest& ticket,
+        HostSecurity&, int64_t now, std::string* error);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

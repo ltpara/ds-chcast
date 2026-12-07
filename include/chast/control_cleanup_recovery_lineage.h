@@ -13,6 +13,7 @@ struct ControlCleanupRecoveryStatus {
     size_t pending_resources = 0;
     size_t pending_effects = 0;
     size_t abandoned_resources = 0;
+    std::vector<std::string> pending_original_sessions;
     bool journal_available = false;
     bool scan_complete = false;
     bool producer_observation_complete = true;

@@ -2106,6 +2106,24 @@ bool HostServer::request_cleanup_retry() {
     return true;
 }
 
+bool HostServer::request_cleanup_adjudication(const std::string& original_session,
+                                              const ClientHello& hello,
+                                              const HostSecurity::TicketRequest& ticket,
+                                              std::string* error) {
+    if (error) error->clear();
+    if (!running_.load()) {
+        if (error) *error = "the trusted host worker is not running";
+        return false;
+    }
+    if (!cleanup_coordinator_ || !security_) {
+        if (error) *error = "trusted recovery authorization is unavailable";
+        return false;
+    }
+    const auto claim = cleanup_coordinator_->adjudicate(
+        original_session, hello, "127.0.0.1:0", ticket, *security_, unix_now(), error);
+    return static_cast<bool>(claim);
+}
+
 size_t HostServer::durable_cleanup_retained() const {
     return cleanup_coordinator_ ? cleanup_coordinator_->retained() : 0;
 }

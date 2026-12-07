@@ -9,6 +9,7 @@
 #include <set>
 #include <thread>
 #include <atomic>
+#include "chast/access_ticket.h"
 
 namespace chast {
 namespace {
@@ -912,10 +913,12 @@ struct ControlCleanupCoordinator::Impl {
     std::condition_variable wake;
     bool stopping = false;
     std::vector<std::shared_ptr<ControlCleanupAdmission>> owners;
+    std::vector<std::shared_ptr<ControlCleanupAdjudicationClaim>> adjudication_claims;
     std::thread worker;
     mutable bool recovery_status_cached = false;
     mutable std::chrono::steady_clock::time_point recovery_status_at{};
     mutable ControlCleanupRecoveryStatus recovery_status_value;
+    std::atomic<uint64_t> next_recovery_connection{UINT64_C(0x8000000000000000)};
 };
 ControlCleanupCoordinator::ControlCleanupCoordinator(std::shared_ptr<ControlCleanupJournal> journal)
     : impl_(std::make_unique<Impl>()) {
@@ -1012,6 +1015,7 @@ ControlCleanupRecoveryStatus ControlCleanupCoordinator::recovery_status() const 
             retained_sessions.contains(session.context.session_id)) continue;
         observed_lineage = true;
         ++result.pending_lineages;
+        result.pending_original_sessions.push_back(session.context.session_id);
         std::string lineage_error;
         const auto lineage = ControlCleanupRecoveryLineage::read(
             history, session.context.session_id, &lineage_error);
@@ -1063,5 +1067,72 @@ ControlCleanupRecoveryStatus ControlCleanupCoordinator::recovery_status() const 
         impl_->recovery_status_cached = true;
     }
     return result;
+}
+std::shared_ptr<ControlCleanupAdjudicationClaim> ControlCleanupCoordinator::adjudicate(
+    const std::string& original_session, const ClientHello& hello,
+    const std::string& peer_address, const HostSecurity::TicketRequest& ticket,
+    HostSecurity& security, int64_t now, std::string* error) {
+    if (error) error->clear();
+    std::lock_guard admission_lock(impl_->admission_mutex);
+    if (!impl_->journal) {
+        if (error) *error = "trusted cleanup journal is unavailable";
+        return {};
+    }
+    std::string detail;
+    const auto snapshot = impl_->journal->store_history(&detail);
+    const auto lineage = snapshot ? ControlCleanupRecoveryLineage::read(snapshot, original_session, &detail) : nullptr;
+    if (!lineage || !lineage->original().outstanding()) {
+        if (error) *error = detail.empty() ? "the requested recovery lineage is unavailable or already settled" : detail;
+        return {};
+    }
+    const auto producers = ControlCleanupRecoveryProducerSet::observe(lineage, &detail);
+    if (!producers) {
+        if (error) *error = detail.empty() ? "every recovery producer must have confirmed exit evidence" : detail;
+        return {};
+    }
+    AccessTicket decoded;
+    if (decode_access_ticket(ticket.signed_ticket, &decoded) != TicketError::None ||
+        decoded.subject.empty() || std::none_of(decoded.control_role_revision.begin(), decoded.control_role_revision.end(), [](auto v) { return v != 0; })) {
+        if (error) *error = "recovery adjudication requires a signed v2 control-role ticket";
+        return {};
+    }
+    ControlCleanupContext owner;
+    if (!capture_control_cleanup_process(owner, &detail)) {
+        if (error) *error = detail.empty() ? "recovery worker identity is unavailable" : detail;
+        return {};
+    }
+    owner.store = lineage->original().context.store;
+    owner.runtime_id = generate_control_cleanup_id();
+    owner.session_id = generate_control_cleanup_id();
+    owner.connection_id = impl_->next_recovery_connection.fetch_add(1);
+    owner.subject = decoded.subject;
+    owner.revision = decoded.control_role_revision;
+    uint32_t ceiling = 0; uint64_t serial = 0;
+    if (!security.control_role_allows(owner.subject, owner.revision, &ceiling, &detail, &serial) || !serial) {
+        if (error) *error = detail.empty() ? "the current managed control role does not authorize recovery" : detail;
+        return {};
+    }
+    owner.policy_serial = serial;
+    ControlCleanupAdjudicationRequest request;
+    request.journal = impl_->journal;
+    request.producers = producers;
+    request.owner = owner;
+    const auto grant = security.authorize_cleanup_adjudication(
+        request, hello, peer_address, now, &ticket, &detail);
+    if (!grant) {
+        if (error) *error = detail.empty() ? "the current ticket or recovery authorization was refused" : detail;
+        return {};
+    }
+    auto claim = impl_->journal->claim_adjudication(security, grant, now, &detail);
+    if (!claim) {
+        if (error) *error = detail.empty() ? "recovery adjudication claim was not published" : detail;
+        return {};
+    }
+    {
+        std::lock_guard lock(impl_->mutex);
+        impl_->adjudication_claims.push_back(claim);
+        impl_->recovery_status_cached = false;
+    }
+    return claim;
 }
 } // namespace chast

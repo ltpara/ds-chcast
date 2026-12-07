@@ -9652,6 +9652,17 @@ void service_connection_management() {
             "broker binds the tray to the current host runtime, session, worker PID and creation time");
     require(client.request_cleanup_retry() && until([&] { return client.connected(); }),
             "broker accepts a cleanup retry request without exposing a journal handle");
+    const auto recovery_action = client.request_cleanup_adjudication(
+        "0123456789abcdef0123456789abcdef", "unused", std::vector<uint8_t>(kHelloNonceBytes, 1),
+        std::vector<uint8_t>{1, 2, 3}, std::vector<uint8_t>(kTicketProofHostNonceSize, 2),
+        std::vector<uint8_t>(kTicketProofSize, 3));
+    require(recovery_action != 0 && until([&] {
+        const auto notices = client.take_notices();
+        return std::any_of(notices.begin(), notices.end(), [&](const auto& notice) {
+            return notice.id == recovery_action && !notice.incoming &&
+                notice.text == "trusted recovery authorization is unavailable";
+        });
+    }), "broker decodes a recovery adjudication request and reports the worker's safe refusal when no durable coordinator is configured");
     auto actions = client.actions();
     auto declined = std::async(std::launch::async, [&] {
         try { auto viewer = f.connect(SessionMode::FileTransfer, kPermissionFileTransfer); return false; }

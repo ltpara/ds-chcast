@@ -21,9 +21,10 @@ namespace {
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 constexpr DWORD kMaximumMessage = 512 * 1024;
+constexpr size_t kMaximumRecoverySessions = 1024;
 constexpr uint32_t kMagic = 0x314d4343;
 constexpr uint32_t kControlVersion = 3;
-enum class Command : uint32_t { Poll, Permissions, Chat, File, Disconnect, Approval, CleanupRetry };
+enum class Command : uint32_t { Poll, Permissions, Chat, File, Disconnect, Approval, CleanupRetry, CleanupAdjudicate };
 struct Handle {
     HANDLE value = nullptr;
     explicit Handle(HANDLE h = nullptr) : value(h) {}
@@ -185,6 +186,8 @@ struct Request {
     uint32_t broker_session = 0, broker_pid = 0;
     PermissionMask permissions = 0;
     bool allow = false;
+    std::string recovery_session, recovery_password, recovery_nonce;
+    std::string recovery_ticket, recovery_host_nonce, recovery_proof;
 };
 Writer encode(const Request& request) {
     Writer out;
@@ -194,13 +197,18 @@ Writer encode(const Request& request) {
     out.number(request.broker_session); out.number(request.broker_pid); out.number(request.broker_created);
     out.text(request.epoch); out.number(request.id); out.number(request.cursor);
     out.number(request.permissions); out.number(request.allow); out.text(request.text);
+    if (request.command == Command::CleanupAdjudicate) {
+        out.text(request.recovery_session); out.text(request.recovery_password);
+        out.text(request.recovery_nonce); out.text(request.recovery_ticket);
+        out.text(request.recovery_host_nonce); out.text(request.recovery_proof);
+    }
     return out;
 }
 bool decode(const std::vector<uint8_t>& bytes, Request& request) {
     Reader in{bytes};
     if (in.number() != kMagic || in.number() != kControlVersion) return false;
     const auto command = in.number();
-    if (command > static_cast<uint32_t>(Command::CleanupRetry)) return false;
+    if (command > static_cast<uint32_t>(Command::CleanupAdjudicate)) return false;
     request.command = static_cast<Command>(command);
     request.client_nonce = in.text(32); request.broker_token = in.text(32); request.sequence = in.number();
     request.broker_host_id = in.text(128); request.broker_fingerprint = in.text(128); request.broker_runtime = in.text(32);
@@ -211,7 +219,23 @@ bool decode(const std::vector<uint8_t>& bytes, Request& request) {
     if (mask & ~uint64_t(kPermissionAll) || allow > 1) return false;
     request.permissions = static_cast<PermissionMask>(mask); request.allow = allow != 0;
     request.text = in.text(32768);
+    if (request.command == Command::CleanupAdjudicate) {
+        request.recovery_session = in.text(32);
+        request.recovery_password = in.text(256);
+        request.recovery_nonce = in.text(64);
+        request.recovery_ticket = in.text(static_cast<size_t>(kTicketMaxSigned * 4 / 3 + 8));
+        request.recovery_host_nonce = in.text(64);
+        request.recovery_proof = in.text(128);
+    }
     return in.done();
+}
+bool decode_recovery_blob(const std::string& text, size_t expected, std::vector<uint8_t>* output,
+                          std::string* error) {
+    if (!decode_ticket_base64url(text, output) || output->size() != expected) {
+        if (error) *error = "recovery authorization contains an invalid binary field";
+        return false;
+    }
+    return true;
 }
 }
 
@@ -376,6 +400,35 @@ struct ServiceControlServer::Impl {
             case Command::CleanupRetry:
                 success = host->request_cleanup_retry();
                 break;
+            case Command::CleanupAdjudicate: {
+                ClientHello hello;
+                hello.mode = SessionMode::Desktop;
+                hello.password = request.recovery_password;
+                hello.requested_permissions = request.permissions & kPermissionAll;
+                std::vector<uint8_t> nonce;
+                if (!decode_recovery_blob(request.recovery_nonce, kHelloNonceBytes, &nonce, &error) ||
+                    !decode_ticket_base64url(request.recovery_ticket, &hello.access_ticket) ||
+                    hello.access_ticket.empty()) {
+                    success = false;
+                    if (error.empty()) error = "recovery authorization contains an invalid signed ticket";
+                    break;
+                }
+                std::copy(nonce.begin(), nonce.end(), hello.nonce.begin());
+                HostSecurity::TicketRequest ticket;
+                ticket.signed_ticket = hello.access_ticket;
+                std::vector<uint8_t> host_nonce;
+                if (!decode_recovery_blob(request.recovery_host_nonce, kTicketProofHostNonceSize,
+                                           &host_nonce, &error) ||
+                    !decode_recovery_blob(request.recovery_proof, kTicketProofSize,
+                                           &ticket.proof, &error)) {
+                    success = false;
+                    break;
+                }
+                std::copy(host_nonce.begin(), host_nonce.end(), ticket.host_nonce.begin());
+                success = host->request_cleanup_adjudication(
+                    request.recovery_session, hello, ticket, &error);
+                break;
+            }
         }
         if (!success && error.empty()) error = "The selected connection or request has ended, or the operation was refused.";
         Writer out;
@@ -393,6 +446,8 @@ struct ServiceControlServer::Impl {
         out.number(recovery.all_producers_exited);
         out.number(recovery.recovery_ready); out.number(recovery.has_unknown_effect);
         out.number(recovery.has_pid_reuse); out.text(recovery.error);
+        out.number(recovery.pending_original_sessions.size());
+        for (const auto& session : recovery.pending_original_sessions) out.text(session);
         const auto viewers = host->viewers();
         out.number(viewers.size());
         for (const auto& viewer : viewers) {
@@ -502,7 +557,7 @@ struct ServiceControlClient::Impl {
     uint32_t broker_session = 0, broker_pid = 0;
     uint64_t broker_created = 0, next_sequence = 0;
     ServiceHostInfo information;
-    uint64_t cursor = 0, next_id = 0;
+    uint64_t cursor = 0, next_id = 0, next_action = 0;
     struct Target { std::string epoch; uint64_t remote; bool approval; };
     std::map<uint64_t, Target> targets;
     std::vector<HostViewer> viewers;
@@ -535,8 +590,13 @@ struct ServiceControlClient::Impl {
         return true;
     }
     bool exchange(const Request& request, std::vector<uint8_t>& reply) {
-        Handle channel(CreateFileW(pipe.c_str(), FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
-            0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION, nullptr));
+        Handle channel;
+        for (;;) {
+            channel.value = CreateFileW(pipe.c_str(), FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES |
+                FILE_WRITE_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE, 0, nullptr, OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION, nullptr);
+            if (channel || GetLastError() != ERROR_PIPE_BUSY || !WaitNamedPipeW(pipe.c_str(), 2000)) break;
+        }
         if (!channel || !verified_server(channel.value, expected_test_pid)) return false;
         DWORD mode = PIPE_READMODE_MESSAGE;
         if (!SetNamedPipeHandleState(channel.value, &mode, nullptr, nullptr)) return false;
@@ -547,7 +607,7 @@ struct ServiceControlClient::Impl {
         Writer acknowledgement; acknowledgement.number(kMagic);
         return message_io(channel.value, stop.value, acknowledgement.bytes, true);
     }
-    bool consume(const std::vector<uint8_t>& bytes, uint64_t action_id) {
+    bool consume(const std::vector<uint8_t>& bytes, uint64_t action_id, Command action) {
         Reader in{bytes};
         if (in.number() != kMagic || in.number() != kControlVersion) return false;
         const bool success = in.number() != 0;
@@ -583,6 +643,13 @@ struct ServiceControlClient::Impl {
         info.durable_cleanup_unknown_effect = in.number() != 0;
         info.durable_cleanup_pid_reuse = in.number() != 0;
         info.durable_cleanup_recovery_error = in.text();
+        const auto recovery_session_count = in.number();
+        if (recovery_session_count > kMaximumRecoverySessions) return false;
+        for (uint64_t i = 0; i < recovery_session_count; ++i) {
+            const auto original_session = in.text(32);
+            if (!valid_id(original_session)) return false;
+            info.durable_cleanup_pending_original_sessions.push_back(original_session);
+        }
         std::vector<HostViewer> active;
         auto count = in.number();
         if (count > 8) return false;
@@ -610,7 +677,11 @@ struct ServiceControlClient::Impl {
         for (auto& viewer : active) viewer.id = map_id(viewer.id, false, instance);
         for (auto& item : requests) item.id = map_id(item.id, true, instance);
         for (auto& chat : chats) { chat.id = map_id(chat.id, false, instance); notices.push_back(std::move(chat)); }
-        if (action_id && !success) notices.push_back({action_id, failure, false});
+        if (action_id && (!success || action == Command::CleanupAdjudicate)) {
+            notices.push_back({action_id,
+                success ? "Recovery adjudication claim published by the service worker." : failure,
+                false});
+        }
         viewers = std::move(active); approvals = std::move(requests);
         epoch = instance; cursor = newest; online = true; error.clear();
         information = std::move(info);
@@ -636,12 +707,14 @@ struct ServiceControlClient::Impl {
         for (;;) {
             Request request;
             uint64_t action_id = 0;
+            Command action = Command::Poll;
             {
                 std::lock_guard lock(mutex);
                 if (!running) break;
                 if (!commands.empty()) {
                     action_id = commands.front().first; request = std::move(commands.front().second); commands.pop_front();
                 } else request.epoch = epoch;
+                action = request.command;
                 request.cursor = cursor;
                 request.client_nonce = client_nonce;
                 if (broker_token.empty()) {
@@ -659,7 +732,7 @@ struct ServiceControlClient::Impl {
                 }
             }
             std::vector<uint8_t> response;
-            if (!exchange(request, response) || !consume(response, action_id)) {
+            if (!exchange(request, response) || !consume(response, action_id, action)) {
                 std::lock_guard lock(mutex);
                 reset_broker_locked();
                 online = false; viewers.clear(); approvals.clear();
@@ -707,6 +780,30 @@ bool ServiceControlClient::request_cleanup_retry() {
     Request request; request.command = Command::CleanupRetry; request.epoch = impl_->epoch;
     impl_->commands.emplace_back(0, std::move(request)); impl_->wake.notify_all();
     return true;
+}
+uint64_t ServiceControlClient::request_cleanup_adjudication(
+    const std::string& original_session, const std::string& password,
+    const std::vector<uint8_t>& client_nonce, const std::vector<uint8_t>& signed_ticket,
+    const std::vector<uint8_t>& host_nonce, const std::vector<uint8_t>& ticket_proof,
+    PermissionMask permissions) {
+    if (!valid_id(original_session) || client_nonce.size() != kHelloNonceBytes ||
+        signed_ticket.empty() || signed_ticket.size() > kTicketMaxSigned ||
+        host_nonce.size() != kTicketProofHostNonceSize || ticket_proof.size() != kTicketProofSize ||
+        password.size() > 256 || (permissions & ~(kPermissionFileTransfer | kPermissionClipboard)))
+        return 0;
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->running || !impl_->online || impl_->broker_token.empty() || impl_->commands.size() >= 32)
+        return 0;
+    Request request; request.command = Command::CleanupAdjudicate; request.epoch = impl_->epoch;
+    request.permissions = permissions; request.recovery_session = original_session;
+    request.recovery_password = password;
+    request.recovery_nonce = encode_ticket_base64url(client_nonce);
+    request.recovery_ticket = encode_ticket_base64url(signed_ticket);
+    request.recovery_host_nonce = encode_ticket_base64url(host_nonce);
+    request.recovery_proof = encode_ticket_base64url(ticket_proof);
+    const auto action_id = ++impl_->next_action;
+    impl_->commands.emplace_back(action_id, std::move(request)); impl_->wake.notify_all();
+    return action_id;
 }
 ConnectionActions ServiceControlClient::actions() {
     return {

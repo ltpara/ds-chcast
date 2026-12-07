@@ -1,6 +1,9 @@
 #pragma once
 #include "connection_control.h"
+#include "chast/host_security.h"
+#include "chast/protocol.h"
 #include <memory>
+#include <vector>
 
 namespace chast::host {
 struct ServiceApproval {
@@ -41,6 +44,7 @@ struct ServiceHostInfo {
     bool durable_cleanup_unknown_effect = false;
     bool durable_cleanup_pid_reuse = false;
     std::string durable_cleanup_recovery_error;
+    std::vector<std::string> durable_cleanup_pending_original_sessions;
     HostAuthMode auth_mode = HostAuthMode::Password;
     bool password_configured = false, two_factor_enabled = false;
     bool registration_enabled = false;
@@ -84,6 +88,16 @@ public:
     // Sends a broker-authenticated retry request. The service worker performs
     // the operation against its retained durable owners.
     bool request_cleanup_retry();
+    // Returns a nonzero local action ID when queued. The eventual worker
+    // result is delivered through take_notices() with the same ID, so callers
+    // can distinguish queue acceptance from a published recovery claim.
+    uint64_t request_cleanup_adjudication(
+        const std::string& original_session, const std::string& password,
+        const std::vector<uint8_t>& client_nonce,
+        const std::vector<uint8_t>& signed_ticket,
+        const std::vector<uint8_t>& host_nonce,
+        const std::vector<uint8_t>& ticket_proof,
+        PermissionMask permissions = kPermissionFileTransfer | kPermissionClipboard);
     std::vector<ServiceNotice> take_notices();
 private:
     struct Impl;
