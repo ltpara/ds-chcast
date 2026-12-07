@@ -1,6 +1,6 @@
 # S04：原文件来源与实际文件裁决
 
-日期：2026-12-07；基线 `61760d8` 加累计未提交工作区。承接 [完整事务裁决申领](control-role-adjudication-claim-2026-12-07.md)。本阶段完成原文件来源读取、新实际 owner 身份/namespace 核查及独立收尾；原事务终态和 S04/H02 整体未完成。
+日期：2026-12-07；承接 [完整事务裁决申领](control-role-adjudication-claim-2026-12-07.md)。本阶段完成原文件来源读取、新实际 owner 身份/namespace 核查及独立收尾；随后 service worker 又接入了机器 producer 基础能力。原事务终态、受限 broker、跨 SID 恢复和 S04/H02 整体仍未完成。
 
 ## 原文件来源
 
@@ -32,4 +32,4 @@ CFX1 为同一原文件分配唯一 retained owner，和当前 CAG1/CJA1 及同�
 
 继续 CFO6 原 reader/source/hash/access、实际目录父子次序、barrier/逐列表和其他原生对象义务，之后形成原事务最终裁决/退役。设备签名回执与服务端持久确认均成立后，才可归档/压缩；新 owner cleanup 或文件消失不能替代这些条件。
 
-完整 ClipboardStaging、机器 producer/受限 broker、跨 SID/容量、其他资源、绑定/UI 与 H02 精确重建及全部源事务归档继续保留，C03 最后。默认生产持久入口关闭，S04/H02 整体未完成。H01 缺真实发布证书/签名构建，不以测试签名代替；前阶段一次清理后释放组合断言差异仍未复现/定位，历史证据保留。累计修改未提交、未推送。
+完整 ClipboardStaging、受限 broker、跨 SID/容量、其他资源、绑定/UI 与 H02 精确重建及全部源事务归档继续保留，C03 最后。Windows service worker 已提供固定机器根和 producer factory 接线，但尚未完成真实 SCM/SYSTEM 验收。默认生产持久入口仍受可信启动角色限制，S04/H02 整体未完成。H01 缺真实发布证书/签名构建，不以测试签名代替；前阶段一次清理后释放组合断言差异仍未复现/定位，历史证据保留。当前提交状态见[源码提交记录](code-submission-2026-12-07.md)。

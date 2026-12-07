@@ -2,7 +2,7 @@
 
 本轮由用户于 2026-12-07 明确要求完成 S04 开发及验证，恢复该项开发。基线为 `73161e3`，保留本会话已完成的文件哈希取消修复及其六项原生回归。旧文档中的暂停、未提交和早期组件待办均按历史记录理解。
 
-本轮交付已整理为分支 `codex/s04-recovery-receipts-2026-12-07` 上的三个提交：`fix(transfer): make source close cancel in-flight reads`、`feat(control): reconstruct CFO6 source and directory cleanup`、`feat(server): persist signed native control-role receipts`。
+本轮交付位于分支 `codex/s04-recovery-receipts-2026-12-07`。此前三个提交完成文件源取消恢复、CFO6 来源重建和服务端签名回执；本轮继续补 Windows 机器 producer 的受保护目录 provisioning 与 service worker factory 接线。
 
 ## 交付范围
 
@@ -12,7 +12,7 @@
 - [ ] 目录完整来源、子到父清理、原借用/barrier 和逐列表终态。
 - [ ] 其他原生资源的独立恢复证据及整事务最终处置。
 - [ ] ClipboardStaging/HostServer 的完整生产持久树。
-- [ ] 机器 producer/broker 接线，跨进程/SID、容量和再次崩溃覆盖。
+- [ ] 机器 producer/broker 接线，跨进程/SID、容量和再次崩溃覆盖。Windows service worker 已接入固定机器根和 producer factory；受限 broker、跨 SID 恢复及真实 SCM/SYSTEM 验收仍待。
 - [ ] 无检查点、旧版本、未知效果及确认丢失的明确处置。
 - [ ] 全部来源事务及恢复参加者终态、退役和归档约束。
 - [ ] 设备签名回执、服务端验签/持久确认/幂等与离线重试。
@@ -39,3 +39,7 @@
 最终 Release 重建恢复、source、host-control 和 file-transfer 四个测试目标后，`control_cleanup_file_adjudication`、`control_cleanup_source`、`control_cleanup_source_host`、`control_cleanup_source_legacy_host`、`file_transfer` **5/5 通过（148.80 秒，无失败或跳过）**。新增专项已包含在前两项中，不重复累加为更多独立测试。最终构建和测试日志分别为 `final-build.log`、`final-ctest.log`；本轮未修改 Go/Flutter，也未重跑其测试或执行实机验收。
 
 本次只关闭已确认的取消日志重建缺陷。S04 九项整体仍未完成：生产目录恢复接线、完整来源事务终态、主机签名上报/离线重试、服务端确认后的归档及绑定/UI 仍按前述计划推进。
+
+## Windows 机器 producer 接线（2026-12-07）
+
+新增 [Windows 机器 producer 接线记录](control-role-machine-producer-2026-12-07.md)。服务安装和启动会 provision `%ProgramData%\\chast\\control-cleanup`，worker 由 SYSTEM token 启动并使用实际 host identity 打开该根；托盘不直接写机器 journal。Release 构建及三个既有持久 HostServer 回归通过。受限 broker、跨 SID/崩溃恢复、真实 SCM/SYSTEM 验收、完整资源树、签名回执/确认、绑定/UI 和 H02 继续是后续工作。

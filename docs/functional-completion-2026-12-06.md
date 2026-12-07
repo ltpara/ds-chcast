@@ -1,10 +1,12 @@
 # 功能完成推进台账
 
-当前未完成项及继续推进顺序见 [2026-12-07 未完成工作清单](unfinished-work-2026-12-07.md)。代码修复仍暂停，本次补充文档及已有测试证据。
+截至 2026-12-07，代码修复已恢复并继续推进。当前未完成项及继续推进顺序见 [2026-12-07 未完成工作清单](unfinished-work-2026-12-07.md)。Windows service worker 已接入固定机器清理根和实际 host identity factory；受限 broker、跨 SID 恢复、真实 SCM/SYSTEM 验收及 S04/H02 其余闭环仍待。
 
 本次累计源码提交范围见 [2026-12-07 源码提交记录](code-submission-2026-12-07.md)。下方阶段段落中的提交状态按各自记录时点理解。
 
-最新原生文件裁决阶段（2026-12-07）：CFH1 从同一密封完整来源派生原文件、全部父目录身份和相关恢复发布名称；无检查点、原未知效果及申领 ACK 丢失保持可读，Source/Resume 原多链接事实保留。CFX1 新实际 owner 逐级钉住父链，只用自己的新相对句柄核对文件身份/名称；暂存文件经新 Delete/Close 和实际 namespace 探测处置，已发布 Temporary/普通 Source 保留，替换/多链接/身份不明对象拒绝删除。每个实际 API 的 Intent/返回值单独持久记录，丢失确认由同一 retained owner 协调；Delete Intent 确认后再次核对当前权限，撤权仍可独立 Close/NotSubmitted。AFE1 只证明新 owner 清理，全部原资源/上下文/End 与未知效果保留。Release 主机和相关测试最终构建通过；首次辅助函数名称遮蔽导致的编译失败独立保留，修正后四项 **4/4（86.66 秒）**、强化完整来源不变断言后的十一项联动 **11/11（334.25 秒）**通过，无失败/跳过，批次不合并，allowlist **132 项**。CFO6 原 reader/source/access 重建、目录父子顺序/barrier/逐列表和其他原生义务、原事务终态/退役/签名回执/服务端确认/归档、完整 ClipboardStaging、producer/broker、绑定/UI 与 H02 仍待，S04/H02 整体未完成，默认生产持久入口关闭，累计修改未提交、未推送。详见 [原生文件裁决阶段](control-role-native-file-adjudication-2026-12-07.md)。此前一次释放组合断言失败仍未定位，历史证据保持。
+下方较早阶段中的“未提交”“未推送”属于对应阶段快照；当前提交和远端状态以[未完成工作清单](unfinished-work-2026-12-07.md)、[源码提交记录](code-submission-2026-12-07.md)及当前分支 Git 历史为准。
+
+最新 Windows 机器 producer 阶段（2026-12-07）：CFH1 从同一密封完整来源派生原文件、全部父目录身份和相关恢复发布名称；无检查点、原未知效果及申领 ACK 丢失保持可读，Source/Resume 原多链接事实保留。CFX1 新实际 owner 逐级钉住父链，只用自己的新相对句柄核对文件身份/名称；暂存文件经新 Delete/Close 和实际 namespace 探测处置，已发布 Temporary/普通 Source 保留，替换/多链接/身份不明对象拒绝删除。每个实际 API 的 Intent/返回值单独持久记录，丢失确认由同一 retained owner 协调；Delete Intent 确认后再次核对当前权限，撤权仍可独立 Close/NotSubmitted。AFE1 只证明新 owner 清理，全部原资源/上下文/End 与未知效果保留。随后 service worker 已接入固定机器根 provisioning 和实际 host identity factory；Release `chast-host`/`chast-service`/HostServer 构建成功，三个持久主机回归 **3/3**通过。CFO6 原 reader/source/access 重建、目录父子顺序/barrier/逐列表和其他原生义务、受限 broker、跨 SID/SCM/SYSTEM 验收、原事务终态/退役/签名回执/服务端确认/归档、完整 ClipboardStaging、绑定/UI 与 H02 仍待，S04/H02 整体未完成，默认生产持久入口仍按可信启动角色限制。详见 [Windows 机器 producer 接线阶段](control-role-machine-producer-2026-12-07.md) 和 [原生文件裁决阶段](control-role-native-file-adjudication-2026-12-07.md)。此前一次释放组合断言失败仍未定位，历史证据保持。
 
 此前完整事务裁决申领阶段（2026-12-07）：CAG1 由实际新进程/全 producer 退出、当前 v2 签票/持有证明、角色及本地认证建立，保留实际持有证明消息和客户端签名；CJA1/新增 AdjudicationClaim 单帧核对完整来源链点及所有恢复参加者，原子锁定原事务全部 session。旧资源准备/Intent/Result/未知效果/接收 fence/End 原样保留，原 owner 不能新增资源、补造结果、退役或 End。此前裁决者再次崩溃及申领 ACK 丢失后，另一实际新进程须确认全参加者退出并取得独立新授权，才能接替整事务 fence。Release 主机和相关测试构建通过；初次 CMake allowlist count 未同步的配置失败独立保留，随后两项 **2/2（27.48 秒）**通过；补原持有证明/容量/语义重放后两项 **2/2（30.38 秒）**、十项联动 **10/10（284.60 秒）**通过，无失败/跳过，各批次不合并，allowlist **131 项**。逐原生对象实际重核/清理、原树终态/退役/归档、完整 ClipboardStaging、机器 producer/broker、其余资源、回执/绑定/UI 与 H02 仍待；S04/H02 整体未完成，默认生产持久入口关闭，累计修改未提交、未推送。详见 [恢复裁决申领阶段](control-role-adjudication-claim-2026-12-07.md)。此前一次清理后释放组合断言失败仍未复现/定位，历史证据保持。
 

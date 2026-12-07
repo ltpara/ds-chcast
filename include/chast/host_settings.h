@@ -372,6 +372,14 @@ std::string host_settings_path();
 std::string machine_settings_directory();
 std::string machine_settings_path();
 
+// The durable control-cleanup journal is a separate machine-owned store. Its
+// parent and ACL are provisioned by the elevated service installer; runtime
+// processes may validate and open it, but must not derive it from policy or
+// create it in a user-writable directory.
+std::wstring machine_control_cleanup_directory();
+bool provision_machine_control_cleanup_directory(std::string* error);
+bool machine_control_cleanup_directory_trusted(std::string* error);
+
 // Portable mode keeps settings beside the executable, so a copied folder
 // carries its own identity and never inherits the installed machine's.
 // `executable_path` is the module file name; empty when it cannot be resolved.

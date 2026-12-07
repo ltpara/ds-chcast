@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "chast/host_settings.h"
+#include "chast/control_cleanup_production.h"
 #include "chast/machine_state_security.h"
 #include "file_snapshot.h"
 #include "platform.h"
@@ -629,6 +630,14 @@ void service_main(DWORD argc, LPWSTR* argv) {
         report_status(SERVICE_STOPPED, ERROR_ACCESS_DENIED);
         return;
     }
+    // The service is the trusted machine producer. Provisioning here also
+    // migrates installations made before the durable cleanup store existed;
+    // the worker still only opens an already trusted root.
+    if (!provision_machine_control_cleanup_directory(&state_error)) {
+        OutputDebugStringA(("chast-service: machine cleanup store provisioning failed: " + state_error + "\n").c_str());
+        report_status(SERVICE_STOPPED, ERROR_ACCESS_DENIED);
+        return;
+    }
     g_log_path = service_log_path("service.log");
     log_event(g_log_path, "service.start");
 
@@ -1007,6 +1016,9 @@ int install_service(std::string* error) {
                                         &state_security_error) ||
         !harden_machine_state_file(widen(settings_file), &state_security_error)) {
         return fail("无法保护机器设置目录：" + state_security_error);
+    }
+    if (!provision_machine_control_cleanup_directory(&state_security_error)) {
+        return fail("无法保护控制清理日志目录：" + state_security_error);
     }
     const DWORD settings_snapshot_error = settings_snapshot.capture(widen(settings_file));
     if (settings_snapshot_error != ERROR_SUCCESS) {

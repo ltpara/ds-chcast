@@ -1,5 +1,7 @@
 # S04：原进程日志写入线程
 
+后续 [Windows 机器 producer 接线阶段](control-role-machine-producer-2026-12-07.md) 已将固定机器根 provisioning 和 service worker factory 接入；本页关于“尚未提供机器 producer”的结论属于本页阶段的历史边界。受限 broker、跨 SID 恢复和真实 SCM/SYSTEM 验收仍待。
+
 后续已完成原链资源历史读取及原检查点/sidecar/native/父借用与成员的证据重建，见 [2026-12-07 历史重建阶段](control-role-receive-history-2026-12-07.md)。本页验证和剩余项按日志线程阶段理解；新 owner 申领、实际前缀重核和可信接续仍待。
 
 日期：2026-12-07；承接 [原源读取器阶段](control-role-source-reader-2026-12-07.md)。基线仍为 `61760d8`，本阶段属于累计未提交工作区，S04/H02 整体目标继续推进。
@@ -30,6 +32,6 @@
 
 ## 后续范围
 
-本阶段消除了机器日志使用模拟文件调用线程的实现路径，仍未提供受限托盘所需的机器 producer/broker，也未验证真实跨 SID 的接收/发送。固定写入线程本身不认证任意调用方为资源 backend；需要受保护的预配置根和原进程 owner SID，不能用可写目录或合成身份替代该边界。默认生产持久路径继续未启用。
+本阶段消除了机器日志使用模拟文件调用线程的实现路径。后续阶段已提供 service worker 的机器 producer 和受保护预配置根，但仍未提供受限托盘所需 broker，也未验证真实跨 SID 的接收/发送。固定写入线程本身不认证任意调用方为资源 backend；需要受保护的预配置根和原进程 owner SID，不能用可写目录或合成身份替代该边界。便携模式及没有可信 service worker 的普通托盘仍不启用默认持久准入。
 
 下一步仍是可信检查点重建/接续、逐暂存列表独立退出与退役、实际 ClipboardStaging/HostServer 完整持久树及其余 S04 资源；随后机器 producer/受限 broker、跨进程可信恢复/裁决、长期容量、签名回执/服务端确认、绑定/UI，再推进 H02 精确重建与最终归档。C03 按既有顺序最后处理。H01 所需真实发布证书与签名构建仍未获得，不用测试签名替代。完整台账见 [剩余工作与计划](remaining-features-and-plan-2026-12-05.md)。

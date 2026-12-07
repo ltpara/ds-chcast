@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "chast/capture.h"
+#include "chast/control_cleanup_production.h"
 #include "chast/host_server.h"
 #include "chast/host_client_strategy.h"
 #include "chast/identity.h"
@@ -514,6 +515,14 @@ int run_worker(std::string* error) {
     config.settings = effective_settings;
     config.audio_silence_gate_ms = effective_settings.audio_silence_gate_ms;
     config.identity_scope = IdentityScope::LocalMachine;
+    // The session worker is launched by the SYSTEM service from the target
+    // session's winlogon token. It is therefore the trusted producer for the
+    // machine cleanup journal; the interactive tray remains a control client
+    // and never receives direct write access to this store.
+    config.cleanup_coordinator_factory = [](const chast::ControlCleanupStoreIdentity& identity,
+                                             std::string* failure) {
+        return chast::create_machine_cleanup_coordinator(identity, failure);
+    };
     // Click/Both waits for an authenticated operator in this Windows session.
     // The service never creates temporary passwords or bypasses missing approval.
     config.service_mode = true;

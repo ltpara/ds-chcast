@@ -416,6 +416,7 @@ add_library(chast.host STATIC
     src/host/host_client_strategy.cc
     src/host/live_connection.cc
     src/host/control_cleanup_journal.cc
+    src/host/control_cleanup_production.cc
     src/host/control_cleanup_input.cc
     src/host/control_cleanup_power.cc
     src/host/control_cleanup_block_input.cc
