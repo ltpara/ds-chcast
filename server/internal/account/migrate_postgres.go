@@ -50,6 +50,7 @@ var accountPostgresMigrations = func() []schemamig.Migration {
 	list[33].Apply = applyControlRoles
 	list[34].Apply = applyControlRolePolicies
 	list[35].Apply = applyControlRoleRecovery
+	list[36].Apply = applyControlRoleReceipts
 	return list
 }()
 

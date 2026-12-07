@@ -50,8 +50,8 @@ func testMigration36ControlRoleRecovery(t *testing.T, db *sql.DB, open func() (*
 	}
 	defer store.Close()
 	var version int
-	if err := store.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 36 {
-		t.Fatalf("v35 upgrade did not reach v36: %d %v", version, err)
+	if err := store.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != accountSchemaVersion {
+		t.Fatalf("v35 upgrade did not reach v%d: %d %v", accountSchemaVersion, version, err)
 	}
 	if err := store.ObserveControlRoleHostPolicySerial("lostbox", 7); !errors.Is(err, ErrControlRoleRecoveryRequired) {
 		t.Fatalf("v35 upgrade did not create a usable persistent guard: %v", err)

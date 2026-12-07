@@ -240,7 +240,7 @@ func (s *server) writeControlRoleError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, account.ErrControlRoleRevisionRequired), errors.Is(err, controlrole.ErrInvalid):
 		writeError(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, account.ErrControlRoleRevisionConflict), errors.Is(err, account.ErrControlRoleExists), errors.Is(err, account.ErrControlRoleBindingExists), errors.Is(err, account.ErrControlRoleInUse):
+	case errors.Is(err, account.ErrControlRoleRevisionConflict), errors.Is(err, account.ErrControlRoleExists), errors.Is(err, account.ErrControlRoleBindingExists), errors.Is(err, account.ErrControlRoleInUse), errors.Is(err, account.ErrControlRoleReceiptConflict):
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, account.ErrControlRoleQuota), errors.Is(err, account.ErrControlRoleDeviceUnmanaged):
 		writeError(w, http.StatusConflict, err.Error())

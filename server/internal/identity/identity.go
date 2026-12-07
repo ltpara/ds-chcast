@@ -236,6 +236,10 @@ func HostClientStrategyReceiptMessage(hostID string, canonicalReceipt []byte, ti
 	return fieldsMessage(DomainClientStrategy, "receipt", hostID, "host", string(canonicalReceipt), strconv.FormatInt(timestamp, 10))
 }
 
+func HostControlRoleReceiptMessage(hostID string, canonicalReceipt []byte, timestamp int64) []byte {
+	return fieldsMessage("chast-control-role-receipt-v1", "receipt", hostID, string(canonicalReceipt), strconv.FormatInt(timestamp, 10))
+}
+
 func HostLiveSnapshotMessage(hostID, runtimeID string, sequence uint64, terminal bool,
 	digest string, timestamp int64) []byte {
 	return fieldsMessage(DomainLiveConnections, "snapshot", hostID,

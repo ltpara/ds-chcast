@@ -421,6 +421,7 @@ func New(cfg Config) http.Handler {
 	mux.HandleFunc("GET /v1/control-roles/{id}", s.getControlRole)
 	mux.HandleFunc("PUT /v1/control-roles/{id}", s.updateControlRole)
 	mux.HandleFunc("DELETE /v1/control-roles/{id}", s.deleteControlRole)
+	mux.HandleFunc("POST /v1/hosts/{peer}/control-role/receipt", s.reportControlRoleReceipt)
 	mux.HandleFunc("POST /v1/admin-roles", s.createAdminRole)
 	mux.HandleFunc("GET /v1/admin-roles/{id}", s.getAdminRole)
 	mux.HandleFunc("PUT /v1/admin-roles/{id}", s.updateAdminRole)
