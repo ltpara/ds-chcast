@@ -13,13 +13,13 @@
 
 ## 本轮提交
 
-本轮提交标题为 `feat(control): wire machine cleanup producer`，包含固定 `%ProgramData%\\chast\\control-cleanup` 根、安装/启动阶段的 provision 与校验、service worker 的实际 producer factory 接线，以及当前状态文档修订。普通托盘不直接写机器 journal，受限 broker 和跨 SID 恢复仍未实现。
+本轮先后提交 `feat(control): wire machine cleanup producer`、`feat(control): add authenticated cleanup broker` 和 `docs: record cleanup broker progress`。本轮新增受保护 broker v3：worker 绑定调用方 logon SID、host/runtime/session、worker PID/创建时间、epoch、一次性 token 和连续请求序号；托盘只可请求 worker 自己执行的 `CleanupRetry`，不获得 journal 路径、句柄或 native resource capability。普通托盘不直接写机器 journal；恢复 claim、跨 SID 接管和真实 SCM/SYSTEM 验收仍未实现。
 
 ## 已有验证
 
 最终 Windows Release 主机及相关测试构建通过。原生文件阶段的四项定向测试 **4/4（86.66 秒）**，随后同一阶段最终输入的十一项联动 **11/11（334.25 秒）**通过，无失败/跳过；各批次独立保存。详见[原生文件裁决阶段](control-role-native-file-adjudication-2026-12-07.md)。
 
-本次提交前已核对原生文件阶段冻结的全部 160 个源码/文档输入、七个二进制和五个保留产物。产品源码与该快照一致；提交说明及当前台账的提交状态是之后补充的文档变化。安装器定向回归及 vet 沿用[2026-12-06 后续修复记录](review-followup-fixes-2026-12-06.md)的独立证据。本次未重跑全部 132 项安全 allowlist 或 Go/Flutter 全量。
+本次提交前已核对原生文件阶段冻结的全部 160 个源码/文档输入、七个二进制和五个保留产物。产品源码与该快照一致；提交说明及当前台账的提交状态是之后补充的文档变化。新增 broker 后重建 `chast-host-parity-test`、`chast-service`、`chast-host-control-test`；完整 `host_parity` **1/1（220.03 秒）**，持久主机回归 `control_cleanup_source_host`、`control_cleanup_source_legacy_host`、`control_cleanup_host` **3/3（71.50 秒）**，无失败或跳过。安装器定向回归及 vet 沿用[2026-12-06 后续修复记录](review-followup-fixes-2026-12-06.md)的独立证据。本次未重跑全部 132 项安全 allowlist 或 Go/Flutter 全量。
 
 构建日志、测试日志、输入/工作区快照保存在本地 `test-temp`；构建产物及五个既有探针/测试产物保留在本机。Git 源码提交不代表这些本地证据或二进制已上传。
 
@@ -29,4 +29,4 @@
 
 早期阶段文档中的“未提交、未推送”描述是对应阶段写入时的工作区状态，按历史快照理解；本记录及分支实际 Git 历史用于核对当前提交。未完成工作仍以[当前清单](unfinished-work-2026-12-07.md)为准：原目录/列表和其余资源的最终裁决、原事务终态/退役、签名回执/服务端确认/归档、完整生产树、受限 broker、跨 SID 恢复、绑定/UI 和 H02 仍待，C03 最后。
 
-本轮提交 ID：`cd16a1b`（`feat(control): wire machine cleanup producer`）。已通过 `http://127.0.0.1:10808` 推送至 GitHub：`origin/codex/s04-recovery-receipts-2026-12-07`，远端由 `3fb11b4` 前进至 `cd16a1b`。本页的本次补记随后作为独立文档提交推送。
+本轮提交 ID：`cd16a1b`（`feat(control): wire machine cleanup producer`）、`3c4b7b1`（`feat(control): add authenticated cleanup broker`）和 `e4ea81b`（`docs: record cleanup broker progress`）。已通过 `http://127.0.0.1:10808` 推送至 GitHub：`origin/codex/s04-recovery-receipts-2026-12-07`，远端由 `f5f6b76` 前进至 `e4ea81b`。本页补记需在本次文档提交后再次推送。
