@@ -24,6 +24,10 @@ Windows Release 构建通过：`chast-host`、`chast-service`、`chast-host-cont
 
 Release 构建目标 `chast-host-parity-test`、`chast-service` 和 `chast-host-control-test` 已通过。完整 `host_parity` 为 **1/1（220.03 秒）**，持久 HostServer 回归 `control_cleanup_source_host`、`control_cleanup_source_legacy_host`、`control_cleanup_host` 为 **3/3（71.50 秒）**。本轮还修复了服务端读取客户端令牌时先检查空句柄的连接缺陷，并放宽了合法 Session 0 的响应解析；定向和完整回归均已覆盖。
 
+## 后续 broker 验证状态
+
+2026-12-08 已补充原始 Windows 命名管道协议回归，覆盖 nonce 复用、序号跳跃/重放、拒绝后的正确推进、真实 `CleanupRetry` 请求在 ACK 丢失后的继续执行，以及 worker endpoint 重启后的旧 token/epoch 拒绝。完整 `host_parity` **1/1（219.75 秒）**通过。详细记录见[受保护 broker 异常路径验证](control-role-broker-2026-12-08.md)。
+
 ## 当前边界
 
 broker 基础身份绑定和清理重试入口已经接入，但它还没有实现恢复 claim、跨 SID 重启恢复、worker 崩溃后的全事务接管、服务重启后的恢复、异常 journal 的人工裁决、旧进程资源的可信重建、长期容量、签名回执及服务端确认。当前 grant 只在 worker 生命周期内由容量上限淘汰，尚未有面向产品的显式撤销/过期和跨进程恢复状态机。

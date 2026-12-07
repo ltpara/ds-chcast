@@ -1,8 +1,8 @@
 # 未完成工作与继续推进顺序
 
-更新日期：2026-12-07。范围限定 Windows；分支 `codex/s04-recovery-receipts-2026-12-07`，当前基于 `3fb11b4` 继续推进。
+更新日期：2026-12-08。范围限定 Windows；分支 `codex/s04-recovery-receipts-2026-12-07`，当前基于 `35fc80d` 继续推进。最新 broker 异常路径证据见[受保护 broker 验证记录](control-role-broker-2026-12-08.md)。
 
-代码修复继续推进。**S04 与 H02 整体尚未完成，默认生产持久恢复入口仍按启动角色和可信 producer 条件限制。**服务 worker 已完成机器 producer 的固定根 provisioning 与 factory 接线；受保护 broker 的基础身份绑定和 `CleanupRetry` 入口已接入，但恢复 claim、跨 SID 恢复和真实服务验收仍未完成。本清单随现有源码一并提交，提交范围及验证见[源码提交记录](code-submission-2026-12-07.md)，实际提交和同步状态以分支 Git 历史为准。本清单依据当前工作区、阶段测试日志及[总体功能台账](remaining-features-and-plan-2026-12-05.md)，不代表重新做过全仓或 RustDesk 对照审计。
+代码修复继续推进。**S04 与 H02 整体尚未完成，默认生产持久恢复入口仍按启动角色和可信 producer 条件限制。**服务 worker 已完成机器 producer 的固定根 provisioning 与 factory 接线；受保护 broker 已通过 nonce、序号、epoch、ACK 丢失和 `CleanupRetry` 异常路径回归，但恢复 claim、跨 SID 恢复和真实服务验收仍未完成。本清单随现有源码一并提交，提交范围及验证见[源码提交记录](code-submission-2026-12-07.md)，实际提交和同步状态以分支 Git 历史为准。本清单依据当前工作区、阶段测试日志及[总体功能台账](remaining-features-and-plan-2026-12-05.md)，不代表重新做过全仓或 RustDesk 对照审计。
 
 ## 最新已完成范围
 

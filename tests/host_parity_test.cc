@@ -9757,6 +9757,197 @@ void service_connection_management() {
     });
     require(missing.get(), "service Click refuses the viewer when no authenticated local operator is present");
     control.stop();
+
+    struct RawBrokerResponse {
+        bool success = false;
+        std::string epoch, grant, runtime, device_id, fingerprint, failure;
+        uint32_t session = 0, pid = 0;
+        uint64_t created = 0;
+    };
+    struct RawBrokerWriter {
+        std::vector<uint8_t> bytes;
+        void number(uint64_t value) {
+            for (unsigned i = 0; i < 8; ++i)
+                bytes.push_back(static_cast<uint8_t>(value >> (8 * i)));
+        }
+        void text(const std::string& value) {
+            number(value.size());
+            bytes.insert(bytes.end(), value.begin(), value.end());
+        }
+    };
+    struct RawBrokerReader {
+        const std::vector<uint8_t>& bytes;
+        size_t at = 0;
+        bool ok = true;
+        uint64_t number() {
+            if (bytes.size() - at < 8) {
+                ok = false;
+                return 0;
+            }
+            uint64_t value = 0;
+            for (unsigned i = 0; i < 8; ++i)
+                value |= uint64_t(bytes[at++]) << (8 * i);
+            return value;
+        }
+        std::string text(size_t limit = 4096) {
+            const auto size = number();
+            if (!ok || size > limit || size > bytes.size() - at) {
+                ok = false;
+                return {};
+            }
+            std::string value(reinterpret_cast<const char*>(bytes.data() + at),
+                              static_cast<size_t>(size));
+            at += static_cast<size_t>(size);
+            return value;
+        }
+    };
+    struct RawBrokerRequest {
+        uint32_t command = 0;
+        std::string client_nonce, broker_token;
+        uint64_t sequence = 0;
+        std::string host_id, fingerprint, runtime, epoch;
+        uint32_t session = 0, pid = 0;
+        uint64_t created = 0;
+    };
+    const auto encode_raw_request = [](const RawBrokerRequest& request) {
+        RawBrokerWriter out;
+        out.number(0x314d4343); out.number(3); out.number(request.command);
+        out.text(request.client_nonce); out.text(request.broker_token); out.number(request.sequence);
+        out.text(request.host_id); out.text(request.fingerprint); out.text(request.runtime);
+        out.number(request.session); out.number(request.pid); out.number(request.created);
+        out.text(request.epoch); out.number(0); out.number(0); out.number(0); out.number(0); out.text({});
+        return out.bytes;
+    };
+    const auto decode_raw_response = [](const std::vector<uint8_t>& bytes, RawBrokerResponse* response) {
+        RawBrokerReader in{bytes};
+        if (in.number() != 0x314d4343 || in.number() != 3) return false;
+        response->success = in.number() != 0;
+        response->epoch = in.text(32); response->grant = in.text(32); response->runtime = in.text(32);
+        response->session = static_cast<uint32_t>(in.number());
+        response->pid = static_cast<uint32_t>(in.number()); response->created = in.number();
+        response->failure = in.text(); response->device_id = in.text(128); response->fingerprint = in.text(128);
+        return in.ok;
+    };
+    const auto raw_exchange = [&](const RawBrokerRequest& request, RawBrokerResponse* response,
+                                  bool acknowledge = true) {
+        const auto raw_fail = [](const char* where) {
+            std::fprintf(stderr, "raw broker exchange failed at %s: %lu\n", where,
+                         static_cast<unsigned long>(GetLastError()));
+            return false;
+        };
+        HANDLE pipe_handle = INVALID_HANDLE_VALUE;
+        for (;;) {
+            pipe_handle = CreateFileW(pipe.c_str(),
+                                      FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES |
+                                          FILE_WRITE_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+                                      0, nullptr,
+                                      OPEN_EXISTING,
+                                      FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION,
+                                      nullptr);
+            if (pipe_handle != INVALID_HANDLE_VALUE) break;
+            if (GetLastError() != ERROR_PIPE_BUSY || !WaitNamedPipeW(pipe.c_str(), 2000)) return raw_fail("open");
+        }
+        DWORD mode = PIPE_READMODE_MESSAGE;
+        if (!SetNamedPipeHandleState(pipe_handle, &mode, nullptr, nullptr)) {
+            CloseHandle(pipe_handle); return raw_fail("mode");
+        }
+        const auto raw_io = [&](std::vector<uint8_t>& bytes, bool write) {
+            HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (!event) return false;
+            OVERLAPPED overlapped{}; overlapped.hEvent = event;
+            DWORD transferred = 0;
+            const BOOL complete = write
+                ? WriteFile(pipe_handle, bytes.data(), static_cast<DWORD>(bytes.size()), &transferred, &overlapped)
+                : ReadFile(pipe_handle, bytes.data(), static_cast<DWORD>(bytes.size()), &transferred, &overlapped);
+            bool ok = complete != FALSE;
+            if (!ok && GetLastError() == ERROR_IO_PENDING &&
+                WaitForSingleObject(event, 2000) == WAIT_OBJECT_0) {
+                ok = GetOverlappedResult(pipe_handle, &overlapped, &transferred, FALSE) != FALSE;
+            }
+            if (!ok) {
+                const auto failure = GetLastError();
+                CancelIoEx(pipe_handle, &overlapped);
+                GetOverlappedResult(pipe_handle, &overlapped, &transferred, TRUE);
+                SetLastError(failure);
+            }
+            CloseHandle(event);
+            bytes.resize(transferred);
+            return ok;
+        };
+        const auto bytes = encode_raw_request(request);
+        auto request_bytes = bytes;
+        if (!raw_io(request_bytes, true)) {
+            CloseHandle(pipe_handle); return raw_fail("write");
+        }
+        std::vector<uint8_t> reply(512 * 1024);
+        if (!raw_io(reply, false)) { CloseHandle(pipe_handle); return raw_fail("read-reply"); }
+        if (!acknowledge) {
+            CloseHandle(pipe_handle);
+            if (!decode_raw_response(reply, response)) return raw_fail("decode-dropped");
+            return true;
+        }
+        RawBrokerWriter acknowledgement;
+        acknowledgement.number(0x314d4343);
+        auto acknowledgement_bytes = acknowledgement.bytes;
+        const bool acknowledged = raw_io(acknowledgement_bytes, true);
+        if (!acknowledged) { CloseHandle(pipe_handle); return raw_fail("ack"); }
+        CloseHandle(pipe_handle);
+        if (!decode_raw_response(reply, response)) return raw_fail("decode");
+        return true;
+    };
+    const auto authenticated = [](const RawBrokerResponse& grant, const std::string& nonce,
+                                  uint64_t sequence, uint32_t command = 0) {
+        RawBrokerRequest request;
+        request.command = command; request.client_nonce = nonce; request.broker_token = grant.grant;
+        request.sequence = sequence; request.host_id = grant.device_id; request.fingerprint = grant.fingerprint;
+        request.runtime = grant.runtime; request.epoch = grant.epoch;
+        request.session = grant.session; request.pid = grant.pid; request.created = grant.created;
+        return request;
+    };
+    require(control.start_for_test(*f.host, pipe, &error, [] {
+        return host::ServiceRegistrationInfo{"broker-protocol-device", true};
+    }), "restart the endpoint for raw broker protocol coverage");
+    const std::string nonce = "0123456789abcdef0123456789abc001";
+    RawBrokerResponse grant;
+    require(raw_exchange(RawBrokerRequest{0, nonce}, &grant) && grant.success &&
+                grant.grant.size() == 32 && grant.epoch.size() == 32,
+            "raw broker poll receives a one-time authorization grant");
+    RawBrokerResponse reused_nonce;
+    require(raw_exchange(RawBrokerRequest{0, nonce}, &reused_nonce) && !reused_nonce.success &&
+                reused_nonce.grant.empty(),
+            "broker rejects reuse of an authorization nonce");
+    RawBrokerResponse skipped;
+    require(raw_exchange(authenticated(grant, nonce, 2), &skipped) && !skipped.success && skipped.grant.empty(),
+            "broker rejects a request sequence gap without consuming the grant");
+    RawBrokerResponse first_request;
+    require(raw_exchange(authenticated(grant, nonce, 1), &first_request) && first_request.success,
+            "broker accepts the next sequence after a rejected gap");
+    RawBrokerResponse replay;
+    require(raw_exchange(authenticated(grant, nonce, 1), &replay) && !replay.success,
+            "broker rejects replay of an already accepted request");
+    RawBrokerResponse second_request;
+    require(raw_exchange(authenticated(grant, nonce, 2), &second_request) && second_request.success,
+            "broker advances the sequence only once per accepted request");
+    RawBrokerResponse dropped_ack;
+    require(raw_exchange(authenticated(grant, nonce, 3, 6), &dropped_ack, false) && dropped_ack.success,
+            "broker executes a request before a client acknowledgement is lost");
+    RawBrokerResponse after_dropped_ack;
+    require(raw_exchange(authenticated(grant, nonce, 4, 6), &after_dropped_ack) && after_dropped_ack.success,
+            "broker continues after a lost client acknowledgement");
+
+    control.stop();
+    require(control.start_for_test(*f.host, pipe, &error, [] {
+        return host::ServiceRegistrationInfo{"broker-protocol-device", true};
+    }), "restart the broker worker instance for stale-grant coverage");
+    RawBrokerResponse stale;
+    require(raw_exchange(authenticated(grant, nonce, 5), &stale) && !stale.success,
+            "broker rejects a grant from the previous worker epoch");
+    RawBrokerResponse fresh_grant;
+    const std::string fresh_nonce = "fedcba9876543210fedcba9876543210";
+    require(raw_exchange(RawBrokerRequest{0, fresh_nonce}, &fresh_grant) && fresh_grant.success &&
+                fresh_grant.grant != grant.grant && fresh_grant.epoch != grant.epoch,
+            "broker issues fresh identity after worker restart");
+    control.stop();
 }
 
 void application_latency() {

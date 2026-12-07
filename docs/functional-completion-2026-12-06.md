@@ -1,6 +1,6 @@
 # 功能完成推进台账
 
-截至 2026-12-07，代码修复已恢复并继续推进。当前未完成项及继续推进顺序见 [2026-12-07 未完成工作清单](unfinished-work-2026-12-07.md)。Windows service worker 已接入固定机器清理根、实际 host identity factory 和受保护 broker 的基础身份绑定/清理重试入口；恢复 claim、跨 SID 恢复、真实 SCM/SYSTEM 验收及 S04/H02 其余闭环仍待。
+截至 2026-12-08，代码修复已恢复并继续推进。当前未完成项及继续推进顺序见 [2026-12-07 未完成工作清单](unfinished-work-2026-12-07.md)。Windows service worker 已接入固定机器清理根、实际 host identity factory 和受保护 broker 的基础身份绑定/清理重试入口；broker 异常路径已有回归证据，但恢复 claim、跨 SID 恢复、真实 SCM/SYSTEM 验收及 S04/H02 其余闭环仍待。
 
 本次累计源码提交范围见 [2026-12-07 源码提交记录](code-submission-2026-12-07.md)。下方阶段段落中的提交状态按各自记录时点理解。
 
