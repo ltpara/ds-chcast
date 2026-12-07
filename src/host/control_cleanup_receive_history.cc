@@ -1,5 +1,6 @@
 #include "chast/control_cleanup_receive_history.h"
 #include "chast/control_cleanup_receive_resume_history.h"
+#include "chast/control_cleanup_barrier.h"
 #include "chast/access_ticket.h"
 #include "chast/protocol.h"
 #include "chast/identity.h"
@@ -478,6 +479,14 @@ bool ControlCleanupReceiveHistory::original_data_open() const {
     };
     return !impl_->logical->session_ended() && impl_->logical->resource().disposition == ControlCleanupDisposition::Open &&
         !impl_->unresolved && !impl_->final_digest && untouched(*impl_->payload) && untouched(*impl_->sidecar) &&
+        std::all_of(impl_->lineage.begin(), impl_->lineage.end(), [](const auto& h) {
+            return !h->session_ended() && h->resource().disposition == ControlCleanupDisposition::Open && !h->resource().effect_pending;
+        });
+}
+bool ControlCleanupReceiveHistory::independently_terminalizable() const {
+    return !impl_->unresolved && impl_->final_digest && !impl_->logical->session_ended() &&
+        impl_->logical->resource().disposition == ControlCleanupDisposition::Open &&
+        !impl_->logical->resource().effect_pending &&
         std::all_of(impl_->lineage.begin(), impl_->lineage.end(), [](const auto& h) {
             return !h->session_ended() && h->resource().disposition == ControlCleanupDisposition::Open && !h->resource().effect_pending;
         });

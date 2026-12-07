@@ -110,8 +110,8 @@ struct ControlCleanupFileTreeRecovery::Impl {
     }
     bool settle_logical(Slot& slot, std::string* error) {
         if (!slot.receive) { slot.error = "receive journal has no acknowledged checkpoint history"; return false; }
-        if (slot.receive->unresolved_effects() || !slot.receive->original_data_open()) {
-            slot.error = "receive journal has an unknown effect or is outside the independently open checkpoint state";
+        if (slot.receive->unresolved_effects() || !slot.receive->independently_terminalizable()) {
+            slot.error = "receive journal has an unknown effect or no independently terminal logical confirmation";
             return false;
         }
         const auto& checkpoint = slot.receive->checkpoint().binding;
@@ -127,10 +127,11 @@ struct ControlCleanupFileTreeRecovery::Impl {
         }
         if (saved->disposition == ControlCleanupDisposition::Open &&
             !claim->journal()->retire(claim->owner().session_id, slot.participant_resource, error)) return false;
-        Bytes proof{'C','T','R','E','2'}; number(proof, slot.source_resource);
+        Bytes proof{'C','T','R','E','3'}; number(proof, slot.source_resource);
         hash(proof, slot.receive->evidence());
         for (const auto& child : slots) if (child.source_resource == checkpoint.file_resource || child.source_resource == slot.receive->sidecar_resource())
             if (child.native) hash(proof, child.native->evidence());
+        number(proof, slot.receive->acknowledged_checkpoints()); number(proof, slot.receive->final_digest_observed(), 1);
         if (!claim->journal()->verify(claim->owner().session_id, slot.participant_resource, proof, error)) {
             const auto after = current_resource(slot.participant_resource);
             if (!after || after->disposition != ControlCleanupDisposition::Verified || after->retirement_evidence != proof) return false;
@@ -167,8 +168,63 @@ struct ControlCleanupFileTreeRecovery::Impl {
     bool settle_aux(Slot& slot, std::string* error) {
         if (!slot.logical_history) return fail(error, "parent borrow/barrier has no immutable source history");
         if (slot.type == Slot::Type::Barrier) {
-            slot.error = "lifetime barrier recovery requires an independent original exit proof";
-            return false;
+            const auto source = claim->lineage().source();
+            std::string history_error;
+            const auto barrier = ControlCleanupBarrierHistory::read(source, claim->lineage().original().context.session_id,
+                slot.source_resource, &history_error);
+            if (!barrier || !barrier->registrations_complete()) {
+                slot.error = history_error.empty() ? "lifetime barrier registrations are incomplete" : history_error;
+                return false;
+            }
+            const auto& exits = claim->producer_observation().exits();
+            if (exits.size() != claim->lineage().sessions().size() ||
+                std::any_of(exits.begin(), exits.end(), [](const auto& exit) {
+                    return !exit || exit->outcome() != ControlCleanupProducerExit::Outcome::Exited;
+                })) {
+                slot.error = "lifetime barrier recovery lacks an independent exact producer exit proof";
+                return false;
+            }
+            const bool children_done = std::all_of(slots.begin(), slots.end(), [&](const auto& child) {
+                if (&child == &slot) return true;
+                if (child.type != Slot::Type::File && child.type != Slot::Type::Directory && child.type != Slot::Type::Receive && child.type != Slot::Type::Borrow)
+                    return true;
+                return child.terminal && child.resolved;
+            });
+            if (!children_done) {
+                slot.error = "lifetime barrier waits for every ClipboardStaging participant";
+                return false;
+            }
+            if (barrier->terminal().empty()) {
+                slot.error = "lifetime barrier has no original terminal observation proof";
+                return false;
+            }
+            const auto preparation = participant_preparation(*slot.logical_history, slot.participant_resource, 4, "CBT2");
+            auto saved = current_resource(slot.participant_resource);
+            if (saved && saved->prepared != preparation) return fail(error, "barrier participant preparation changed");
+            if (!saved) {
+                if (!claim->current(*security, clock(), error) || !claim->journal()->prepare_with_cleanup(
+                    claim->owner().session_id, slot.participant_resource, ControlCleanupResourceKind::ClipboardStaging,
+                    preparation, 16, error)) return false;
+                saved = current_resource(slot.participant_resource);
+            }
+            if (!saved) return fail(error, "barrier participant preparation disappeared");
+            if (saved->disposition == ControlCleanupDisposition::Verified) {
+                slot.terminal = true; slot.resolved = true; return true;
+            }
+            if (saved->disposition == ControlCleanupDisposition::Open &&
+                !claim->journal()->retire(claim->owner().session_id, slot.participant_resource, error)) return false;
+            Bytes proof{'C','T','E','3'}; number(proof, slot.source_resource); hash(proof, barrier->evidence()); hash(proof, barrier->terminal());
+            for (const auto& exit : exits) hash(proof, exit->evidence());
+            for (const auto& child : slots) if (&child != &slot && child.terminal) {
+                if (child.native) hash(proof, child.native->evidence());
+                else if (child.receive) hash(proof, child.receive->evidence());
+                else if (child.logical_history) hash(proof, child.logical_history->resource().retirement_evidence);
+            }
+            if (!claim->journal()->verify(claim->owner().session_id, slot.participant_resource, proof, error)) {
+                const auto done = current_resource(slot.participant_resource);
+                if (!done || done->disposition != ControlCleanupDisposition::Verified || done->retirement_evidence != proof) return false;
+            }
+            slot.terminal = true; slot.resolved = true; return true;
         }
         const bool children_done = std::all_of(slots.begin(), slots.end(), [&](const auto& child) {
             if (&child == &slot) return true;

@@ -58,6 +58,7 @@ public:
     const ControlCleanupContext& owner() const { return grant_->owner(); }
     const ControlCleanupRecoveryLineage& lineage() const { return grant_->lineage(); }
     const std::shared_ptr<const ControlCleanupRecoveryLineage>& lineage_handle() const { return grant_->request_.producers->lineage(); }
+    const ControlCleanupRecoveryProducerSet& producer_observation() const { return *grant_->request_.producers; }
     const std::shared_ptr<ControlCleanupJournal>& journal() const { return journal_; }
     const std::vector<uint8_t>& evidence() const { return proof_; }
     // Stable IDs for participant records created by a recovered worker. The

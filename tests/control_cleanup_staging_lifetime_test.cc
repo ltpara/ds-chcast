@@ -164,6 +164,13 @@ void original_publication_call() {
     const auto scope = std::find_if(sessions[0].resources.begin(), sessions[0].resources.end(), [](const auto& r) { return r.id == 16 + static_cast<uint8_t>(Kind::ClipboardStaging); });
     check(scope != sessions[0].resources.end() && scope->retirement_evidence.size() > 4 && std::equal(scope->retirement_evidence.begin(), scope->retirement_evidence.begin() + 4, "CTT2") &&
         sessions[0].verified(), "CTT2 independently binds original directory/file/borrow/barrier and aggregate evidence");
+    const auto snapshot = f.journal->store_history(&error);
+    const auto barrier_history = snapshot ? ControlCleanupBarrierHistory::read(snapshot, sessions[0].context.session_id,
+        barrier->reference().resource, &error) : nullptr;
+    check(barrier_history && barrier_history->registrations_complete() && barrier_history->members().size() >= 2 &&
+        barrier_history->terminal().size() > 4 && std::equal(barrier_history->terminal().begin(), barrier_history->terminal().begin() + 4, "CBT1") &&
+        !barrier_history->evidence().empty(),
+        "a sealed source snapshot reconstructs canonical barrier members and its independent CBT1 terminal proof");
 }
 void independent_generations() {
     Fixture f; auto first = std::make_shared<std::atomic<bool>>(false), second = std::make_shared<std::atomic<bool>>(true);

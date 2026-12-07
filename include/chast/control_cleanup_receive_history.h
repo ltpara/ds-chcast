@@ -42,6 +42,9 @@ public:
     bool unresolved_effects() const;
     bool final_digest_observed() const;
     bool original_data_open() const;
+    // True when the receiver's logical confirmations are settled and its
+    // namespace may be terminalized from separately adjudicated native files.
+    bool independently_terminalizable() const;
     bool current(const ControlCleanupJournal&) const;
     const std::vector<uint8_t>& evidence() const;
 private:

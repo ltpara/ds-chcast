@@ -4,6 +4,7 @@
 #include <atomic>
 #include <mutex>
 #include <openssl/sha.h>
+#include <map>
 
 namespace chast {
 namespace {
@@ -11,9 +12,30 @@ using Bytes = std::vector<uint8_t>;
 bool fail(std::string* error, const char* text) { if (error) *error = text; return false; }
 void number(Bytes& b, uint64_t v, unsigned width = 8) { for (unsigned n = 0; n != width; ++n) b.push_back(static_cast<uint8_t>(v >> (8 * n))); }
 void text(Bytes& b, const std::string& s) { number(b, s.size(), 2); b.insert(b.end(), s.begin(), s.end()); }
+void hash(Bytes& b, const Bytes& value) { std::array<uint8_t, 32> digest{}; SHA256(value.data(), value.size(), digest.data()); b.insert(b.end(), digest.begin(), digest.end()); }
 bool nonce(const std::string& s) { return s.size() == 32 && std::all_of(s.begin(), s.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }); }
 bool kind_ok(ControlCleanupResourceKind k) { return k == ControlCleanupResourceKind::ClipboardStaging || k == ControlCleanupResourceKind::FileReceive || k == ControlCleanupResourceKind::FileSource; }
 void member(Bytes& b, const CleanupBarrierMember& m) { number(b, m.resource); text(b, m.object); number(b, static_cast<uint8_t>(m.kind), 1); }
+struct Reader {
+    const Bytes& bytes; size_t at = 0; bool good = true;
+    uint64_t number(unsigned width = 8) {
+        if (!good || width > bytes.size() - at) { good = false; return 0; }
+        uint64_t value = 0; for (unsigned n = 0; n != width; ++n) value |= uint64_t(bytes[at++]) << (8 * n); return value;
+    }
+    Bytes blob(unsigned width = 2) { const auto size = number(width); if (!good || size > bytes.size() - at) { good = false; return {}; } Bytes out(bytes.begin() + at, bytes.begin() + at + size); at += static_cast<size_t>(size); return out; }
+    std::string string() { const auto b = blob(); return {b.begin(), b.end()}; }
+    bool done() const { return good && at == bytes.size(); }
+};
+bool barrier_member(const Bytes& bytes, CleanupBarrierMember& out) {
+    if (bytes.size() < 4 || !std::equal(bytes.begin(), bytes.begin() + 4, "CBI1")) return false;
+    Reader r{bytes, 4}; out.resource = r.number(); out.object = r.string(); out.kind = static_cast<CleanupBarrierMemberKind>(r.number(1));
+    return r.done() && out.resource >= 64 && nonce(out.object) &&
+        out.kind >= CleanupBarrierMemberKind::Directory && out.kind <= CleanupBarrierMemberKind::SourceReader;
+}
+bool barrier_result(const Bytes& bytes, const CleanupBarrierMember& member_value) {
+    Bytes expected{'C','B','R','1'}; member(expected, member_value);
+    return bytes == expected;
+}
 }
 bool valid_cleanup_barrier_ref(const CleanupBarrierRef& r) { return r.resource >= 64 && nonce(r.object); }
 struct ControlCleanupBarrierJournal::Impl {
@@ -142,4 +164,72 @@ bool ControlCleanupBarrierJournal::poll(std::string* error) {
 bool ControlCleanupBarrierJournal::verified() const { return impl_->done.load(); }
 CleanupBarrierRef ControlCleanupBarrierJournal::reference() const { return impl_->ref; }
 std::vector<uint8_t> ControlCleanupBarrierJournal::evidence() const { std::lock_guard lock(impl_->mutex); return impl_->done ? impl_->terminal : Bytes{}; }
+
+struct ControlCleanupBarrierHistory::Impl {
+    std::shared_ptr<const ControlCleanupResourceHistory> original;
+    CleanupBarrierRef reference;
+    uint64_t generation = 0;
+    ControlCleanupResourceKind kind = ControlCleanupResourceKind::ClipboardStaging;
+    std::vector<CleanupBarrierMember> members;
+    Bytes terminal, evidence;
+    bool complete = false;
+};
+ControlCleanupBarrierHistory::ControlCleanupBarrierHistory(std::shared_ptr<const Impl> p) : impl_(std::move(p)) {}
+std::shared_ptr<const ControlCleanupBarrierHistory> ControlCleanupBarrierHistory::read(
+    const std::shared_ptr<const ControlCleanupJournalHistory>& source, const std::string& session,
+    uint64_t resource, std::string* error) {
+    if (error) error->clear();
+    auto reject = [&](const char* message) -> std::shared_ptr<const ControlCleanupBarrierHistory> { return fail(error, message), nullptr; };
+    if (!source || !resource) return reject("barrier history needs an exact immutable source");
+    const auto history = source->resource_history(session, resource, error);
+    if (!history || history->resource().kind != ControlCleanupResourceKind::ClipboardStaging) return {};
+    if (history->resource().prepared.size() < 4 || !std::equal(history->resource().prepared.begin(), history->resource().prepared.begin() + 4, "CBP1"))
+        return reject("original resource is not a canonical lifetime barrier");
+    Reader preparation{history->resource().prepared, 4};
+    auto p = std::make_shared<Impl>(); p->original = history; p->reference.resource = preparation.number(); p->reference.object = preparation.string();
+    p->generation = preparation.number(); p->kind = static_cast<ControlCleanupResourceKind>(preparation.number(1));
+    if (!preparation.done() || p->reference.resource != resource || !valid_cleanup_barrier_ref(p->reference) || !p->generation || !kind_ok(p->kind))
+        return reject("original lifetime barrier preparation is not canonical");
+
+    std::map<uint64_t, CleanupBarrierMember> pending;
+    for (const auto& record : history->records()) {
+        if (record.kind == ControlCleanupRecordKind::Intent) {
+            CleanupBarrierMember m;
+            if (!barrier_member(record.data, m) || !pending.emplace(record.effect_sequence, m).second) return reject("lifetime barrier has a duplicate or malformed registration");
+            p->members.push_back(m);
+        } else if (record.kind == ControlCleanupRecordKind::Result) {
+            const auto found = pending.find(record.effect_sequence);
+            if (found == pending.end() || !barrier_result(record.data, found->second)) return reject("lifetime barrier registration result is missing or changed");
+            pending.erase(found);
+        }
+    }
+    p->complete = pending.empty() && !history->resource().effect_pending && !history->resource().effect_not_submitted;
+    if (!p->complete) return reject("lifetime barrier has an unresolved registration effect");
+
+    const auto& terminal = history->resource().retirement_evidence;
+    if (history->resource().disposition == ControlCleanupDisposition::Verified) {
+        if (terminal.size() < 4 || !std::equal(terminal.begin(), terminal.begin() + 4, "CBT1")) return reject("verified lifetime barrier has an unknown terminal proof");
+        Reader t{terminal, 4}; const auto id = t.number(); const auto object = t.string(); const auto generation = t.number();
+        const auto scope = static_cast<ControlCleanupResourceKind>(t.number(1)); const auto count = t.number(4);
+        Bytes membership;
+        if (!t.good || 32 > terminal.size() - t.at) t.good = false;
+        else { membership.assign(terminal.begin() + t.at, terminal.begin() + t.at + 32); t.at += 32; }
+        const auto actual = t.blob(2);
+        Bytes members; for (const auto& m : p->members) member(members, m); std::array<uint8_t, 32> digest{}; SHA256(members.data(), members.size(), digest.data());
+        if (!t.done() || id != resource || object != p->reference.object || generation != p->generation || scope != p->kind || count != p->members.size() || membership.size() != digest.size() || !std::equal(membership.begin(), membership.end(), digest.begin()) || actual.empty() || actual.size() > 8192)
+            return reject("verified lifetime barrier terminal proof conflicts with its canonical registrations");
+        p->terminal = terminal;
+    }
+    p->evidence = {'C','B','H','1'}; text(p->evidence, session); number(p->evidence, resource); hash(p->evidence, history->resource().prepared);
+    number(p->evidence, p->members.size()); for (const auto& m : p->members) member(p->evidence, m); hash(p->evidence, p->terminal);
+    return std::shared_ptr<const ControlCleanupBarrierHistory>(new ControlCleanupBarrierHistory(std::move(p)));
+}
+const ControlCleanupResourceHistory& ControlCleanupBarrierHistory::original() const { return *impl_->original; }
+const CleanupBarrierRef& ControlCleanupBarrierHistory::reference() const { return impl_->reference; }
+uint64_t ControlCleanupBarrierHistory::generation() const { return impl_->generation; }
+ControlCleanupResourceKind ControlCleanupBarrierHistory::kind() const { return impl_->kind; }
+const std::vector<CleanupBarrierMember>& ControlCleanupBarrierHistory::members() const { return impl_->members; }
+bool ControlCleanupBarrierHistory::registrations_complete() const { return impl_->complete; }
+const std::vector<uint8_t>& ControlCleanupBarrierHistory::terminal() const { return impl_->terminal; }
+const std::vector<uint8_t>& ControlCleanupBarrierHistory::evidence() const { return impl_->evidence; }
 } // namespace chast

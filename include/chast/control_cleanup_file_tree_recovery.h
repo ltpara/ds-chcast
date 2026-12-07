@@ -1,6 +1,7 @@
 #pragma once
 
 #include "chast/control_cleanup_file_adjudication.h"
+#include "chast/control_cleanup_barrier.h"
 
 namespace chast {
 
