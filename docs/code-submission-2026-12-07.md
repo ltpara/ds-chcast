@@ -29,4 +29,4 @@
 
 早期阶段文档中的“未提交、未推送”描述是对应阶段写入时的工作区状态，按历史快照理解；本记录及分支实际 Git 历史用于核对当前提交。未完成工作仍以[当前清单](unfinished-work-2026-12-07.md)为准：原目录/列表和其余资源的最终裁决、原事务终态/退役、签名回执/服务端确认/归档、完整生产树、受限 broker、跨 SID 恢复、绑定/UI 和 H02 仍待，C03 最后。
 
-本轮提交 ID：`cd16a1b`（`feat(control): wire machine cleanup producer`）、`3c4b7b1`（`feat(control): add authenticated cleanup broker`）和 `e4ea81b`（`docs: record cleanup broker progress`）。已通过 `http://127.0.0.1:10808` 推送至 GitHub：`origin/codex/s04-recovery-receipts-2026-12-07`，远端由 `f5f6b76` 前进至 `e4ea81b`。本页补记需在本次文档提交后再次推送。
+本轮提交 ID：`cd16a1b`（`feat(control): wire machine cleanup producer`）、`3c4b7b1`（`feat(control): add authenticated cleanup broker`）、`e4ea81b`（`docs: record cleanup broker progress`）和 `3527d3c`（`test(control): cover broker failure paths`）。新增提交补充了 10 项原始 Windows broker 异常路径断言及 `control-role-broker-2026-12-08.md`。前述提交已通过 `http://127.0.0.1:10808` 推送；本页补记需在本次文档提交后再次推送。
