@@ -9264,7 +9264,12 @@ void HostServer::drive_file_download(HostServerStats& stats) {
             const bool idle = send_.stage == FileSend::Stage::kNone ||
                               send_.stage == FileSend::Stage::kDone ||
                               (send_.stage == FileSend::Stage::kFailed && send_.counted);
-            if (idle && !pending_download_path_.empty()) {
+            // A cancelled synchronous hash may still own its worker. Leave
+            // the next request queued until that worker can be joined without
+            // waiting, while the session keeps processing control traffic.
+            const bool hasher_drained = !send_hasher_.joinable() ||
+                (send_.cleanup && send_.cleanup->worker_has_finished());
+            if (idle && hasher_drained && !pending_download_path_.empty()) {
                 requested = std::move(pending_download_path_);
                 clipboard = pending_download_clipboard_;
                 pending_download_clipboard_ = false;

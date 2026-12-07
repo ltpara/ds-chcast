@@ -570,7 +570,7 @@ struct FileReader::Impl {
     HANDLE file = INVALID_HANDLE_VALUE;
     std::unique_ptr<Sha256> hash;
     std::mutex operation;
-    bool retired = false;
+    std::atomic<bool> retired{false};
     bool source_mode = false;
     bool source_retained = false;
     FileSourceObserver source_observer;
@@ -597,6 +597,11 @@ struct FileReader::Impl {
         }
     };
     ~Impl() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); EVP_MD_CTX_free(source_hash); }
+    bool legacy_cancelled(const std::function<bool()>& cancelled, std::string* error) const {
+        if (!retired && !read_cancelled(cancelled, error) && !retired) return false;
+        if (retired && error) *error = "the source file is closed";
+        return true;
+    }
     bool source_prefix(EVP_MD_CTX* context, std::array<uint8_t,32>& digest) {
         std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> copy(EVP_MD_CTX_new(), EVP_MD_CTX_free); unsigned length = 0;
         return copy && context && EVP_MD_CTX_copy_ex(copy.get(), context) == 1 && EVP_DigestFinal_ex(copy.get(), digest.data(), &length) == 1 && length == digest.size();
@@ -661,10 +666,23 @@ struct FileReader::Impl {
     }
     bool close(std::string* error = nullptr, bool only_if_needed = false) {
         if (source_mode) return close_source(error);
-        std::lock_guard lock(operation);
         if (only_if_needed && retired) return false;
+        // Cancel ordinary calls before trying their lock. A synchronous read
+        // may be stalled; its original cleanup observation keeps this state
+        // alive and retries Close after that call returns.
+        retired = true;
+        std::unique_lock lock(operation, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            std::lock_guard result_lock(result->mutex);
+            auto& status = result->status;
+            status.cleanup_requested = true;
+            ++status.cleanup_attempts;
+            status.error = "source read/hash call is still in flight";
+            if (error) *error = status.error;
+            return false;
+        }
         { std::lock_guard result_lock(result->mutex); if (result->status.complete()) { if (error) error->clear(); return true; } }
-        Call call(*this); retired = true;
+        Call call(*this);
         std::string detail;
         if (file != INVALID_HANDLE_VALUE) {
             if (CloseHandle(file)) file = INVALID_HANDLE_VALUE;
@@ -765,14 +783,14 @@ bool FileReader::read(uint8_t* bytes, size_t capacity, size_t& received, std::st
     }
     if (impl_->retired || impl_->file == INVALID_HANDLE_VALUE) { if (error) *error = "the source file is closed"; return false; }
     Impl::Call call(*impl_);
-    if (read_cancelled(cancelled, error)) return false;
+    if (impl_->legacy_cancelled(cancelled, error)) return false;
     DWORD got = 0;
     const auto bounded = static_cast<DWORD>(std::min<size_t>(capacity, kIoChunk));
     if ((bounded && !bytes) || !ReadFile(impl_->file, bytes, bounded, &got, nullptr)) {
         if (error) *error = "cannot read the source file (error " + std::to_string(GetLastError()) + ")";
         return false;
     }
-    if (read_cancelled(cancelled, error)) return false;
+    if (impl_->legacy_cancelled(cancelled, error)) return false;
     received = got;
     return true;
 }
@@ -796,7 +814,7 @@ bool FileReader::seek(uint64_t offset, std::string* error) {
     if (!SetFilePointerEx(impl_->file, position, nullptr, FILE_BEGIN)) {
         if (error) *error = "cannot seek in the source file"; return false;
     }
-    return true;
+    return !impl_->legacy_cancelled({}, error);
 }
 bool FileReader::hash(uint64_t& size, std::array<uint8_t, 32>& digest, std::string* error,
     const std::function<bool()>& cancelled) {
@@ -850,7 +868,7 @@ bool FileReader::hash(uint64_t& size, std::array<uint8_t, 32>& digest, std::stri
     }
     if (impl_->retired || impl_->file == INVALID_HANDLE_VALUE) { if (error) *error = "the source file is closed"; return false; }
     Impl::Call call(*impl_);
-    if (read_cancelled(cancelled, error)) return false;
+    if (impl_->legacy_cancelled(cancelled, error)) return false;
     LARGE_INTEGER total{};
     if (!GetFileSizeEx(impl_->file, &total) || total.QuadPart < 0 || static_cast<uint64_t>(total.QuadPart) > kMaxFileTransferBytes) {
         if (error) *error = "the source size is unavailable or past the protocol limit"; return false;
@@ -869,7 +887,7 @@ bool FileReader::hash(uint64_t& size, std::array<uint8_t, 32>& digest, std::stri
     std::vector<uint8_t> bytes(kIoChunk);
     uint64_t count = 0;
     for (;;) {
-        if (read_cancelled(cancelled, error)) return false;
+        if (impl_->legacy_cancelled(cancelled, error)) return false;
         DWORD got = 0;
         if (!ReadFile(impl_->file, bytes.data(), static_cast<DWORD>(bytes.size()), &got, nullptr)) {
             if (error) *error = "cannot read the source file"; return false;
@@ -879,9 +897,10 @@ bool FileReader::hash(uint64_t& size, std::array<uint8_t, 32>& digest, std::stri
         count += got;
         if (count > kMaxFileTransferBytes) { if (error) *error = "the source grew past the protocol limit"; return false; }
     }
-    if (read_cancelled(cancelled, error)) return false;
+    if (impl_->legacy_cancelled(cancelled, error)) return false;
     std::array<uint8_t, 32> completed{};
     if (!impl_->hash->finish(completed)) { if (error) *error = "SHA-256 failed"; return false; }
+    if (impl_->legacy_cancelled(cancelled, error)) return false;
     digest = completed; size = count;
     return true;
 }

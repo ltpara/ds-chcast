@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -431,6 +432,65 @@ void test_source_worker_cleanup(const std::filesystem::path& directory) {
           "a retired preflight cannot restart work or reopen a previous generation's completed evidence");
     next->deadline(FileSendCleanup::deadline_value(std::chrono::steady_clock::now()));
     check(next->cancelled(), "source cancellation observes a monotonic ticket deadline");
+}
+
+void test_source_close_in_flight(const std::filesystem::path& directory) {
+    using namespace chast;
+    using namespace std::chrono_literals;
+    for (const bool hashing : {false, true}) {
+        const auto path = directory / (hashing ? "close-hashing.bin" : "close-reading.bin");
+        const std::string content(1024 * 1024, 'c');
+        { std::ofstream file(path, std::ios::binary); file << content; }
+        std::string error;
+        FileCleanupObservation observation;
+        auto reader = FileReader::open(path.string(), &error, &observation, 7401);
+        check(reader != nullptr, "in-flight close opens an original source with retained cleanup");
+        if (!reader) continue;
+        std::promise<void> entered, release;
+        auto entered_future = entered.get_future();
+        auto release_future = release.get_future().share();
+        uint64_t size = 1;
+        std::array<uint8_t, 32> digest{};
+        size_t received = 1;
+        auto call = std::async(std::launch::async, [&] {
+            unsigned boundaries = 0;
+            const auto held = [&] {
+                if (++boundaries == (hashing ? 3u : 2u)) {
+                    entered.set_value(); release_future.wait();
+                }
+                // Close alone must cancel the operation, even if the caller's
+                // cancellation predicate does not request cancellation.
+                return false;
+            };
+            std::string failure;
+            std::array<uint8_t, 8> bytes{};
+            return hashing ? reader->hash(size, digest, &failure, held)
+                           : reader->read(bytes.data(), bytes.size(), received, &failure, held);
+        });
+        const bool entered_call = entered_future.wait_for(5s) == std::future_status::ready;
+        check(entered_call, "the original source call is held at a real read boundary");
+        if (!entered_call) { release.set_value(); call.get(); continue; }
+        // Run Close separately so a regression reports a failure and releases
+        // the held call instead of hanging the test process.
+        auto close = std::async(std::launch::async, [&] { return reader->close(); });
+        const bool returned = close.wait_for(500ms) == std::future_status::ready;
+        check(returned && !close.get(), "Close returns pending without waiting for the held source call");
+        if (returned) {
+            const auto pending = observation.status();
+            check(pending.cleanup_requested && pending.in_progress && !pending.calls_drained &&
+                      !pending.file_closed && !pending.complete() && !source_exclusively_available(path) &&
+                      !observation.retry(),
+                  "pending close retains the original file and cannot report completion or block a retry");
+        }
+        release.set_value();
+        const bool succeeded = call.get();
+        if (!returned) close.get();
+        check(!succeeded && (hashing ? size == 0 && digest == std::array<uint8_t, 32>{} : received == 0),
+              "a source call retired in flight returns no bytes, size or digest");
+        reader.reset();
+        check(observation.retry() && observation.complete() && source_exclusively_available(path) && read_file(path) == content,
+              "cleanup retries after the call drains, survives its reader and preserves the source contents");
+    }
 }
 
 void test_receiver(const std::filesystem::path& directory) {
@@ -1082,6 +1142,7 @@ int main() {
         test_sha256_file(directory);
         test_source_reader(directory);
         test_source_worker_cleanup(directory);
+        test_source_close_in_flight(directory);
         test_cleanup_results(directory, false);
         test_cleanup_results(directory, true);
         test_cleanup_new_generation(directory);

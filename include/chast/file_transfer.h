@@ -179,6 +179,9 @@ public:
     bool seek(uint64_t offset, std::string* error);
     bool hash(uint64_t& size, std::array<uint8_t, 32>& digest, std::string* error,
         const std::function<bool()>& cancelled = {});
+    // Closes ordinary admission immediately. An in-flight call makes this
+    // return false without waiting; observe_cleanup() retains the original
+    // handles and can retry their close once the call drains.
     bool close(std::string* error = nullptr);
     FileCleanupObservation observe_cleanup() const;
     FileSourceCallObservation observe_source() const;
