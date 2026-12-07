@@ -9643,6 +9643,15 @@ void service_connection_management() {
                 !information.fingerprint.empty() && information.fingerprint == f.host->status().fingerprint &&
                 information.auth_mode == HostAuthMode::Click && !information.password_configured && !information.two_factor_enabled,
             "manager receives public identity and effective authentication state from the running host");
+    DWORD current_session = 0;
+    require(ProcessIdToSessionId(GetCurrentProcessId(), &current_session),
+            "read the current process session for broker identity validation");
+    require(information.runtime_id == f.host->runtime_id() &&
+                information.worker_session_id == current_session &&
+                information.worker_pid != 0 && information.worker_created != 0,
+            "broker binds the tray to the current host runtime, session, worker PID and creation time");
+    require(client.request_cleanup_retry() && until([&] { return client.connected(); }),
+            "broker accepts a cleanup retry request without exposing a journal handle");
     auto actions = client.actions();
     auto declined = std::async(std::launch::async, [&] {
         try { auto viewer = f.connect(SessionMode::FileTransfer, kPermissionFileTransfer); return false; }

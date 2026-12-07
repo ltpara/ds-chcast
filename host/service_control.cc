@@ -22,8 +22,8 @@ using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 constexpr DWORD kMaximumMessage = 512 * 1024;
 constexpr uint32_t kMagic = 0x314d4343;
-constexpr uint32_t kControlVersion = 2;
-enum class Command : uint32_t { Poll, Permissions, Chat, File, Disconnect, Approval };
+constexpr uint32_t kControlVersion = 3;
+enum class Command : uint32_t { Poll, Permissions, Chat, File, Disconnect, Approval, CleanupRetry };
 struct Handle {
     HANDLE value = nullptr;
     explicit Handle(HANDLE h = nullptr) : value(h) {}
@@ -70,6 +70,17 @@ std::string new_epoch() {
     std::string text;
     for (auto byte : bytes) { text += "0123456789abcdef"[byte >> 4]; text += "0123456789abcdef"[byte & 15]; }
     return text;
+}
+bool valid_id(const std::string& value) {
+    if (value.size() != 32) return false;
+    return std::all_of(value.begin(), value.end(), [](unsigned char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+uint64_t process_creation_time(HANDLE process) {
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!GetProcessTimes(process, &created, &exited, &kernel, &user)) return 0;
+    return (static_cast<uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
 }
 struct Writer {
     std::vector<uint8_t> bytes;
@@ -122,18 +133,22 @@ bool message_io(HANDLE pipe, HANDLE stop, std::vector<uint8_t>& bytes, bool writ
     bytes.resize(transferred);
     return transferred != 0;
 }
-std::shared_ptr<void> client_token(HANDLE pipe, const std::wstring& expected_sid) {
+std::shared_ptr<void> client_token(HANDLE pipe, const std::wstring& expected_sid,
+                                   std::wstring* authenticated_sid = nullptr) {
     ULONG session = 0;
     if (!GetNamedPipeClientSessionId(pipe, &session) || session != current_session() ||
         !ImpersonateNamedPipeClient(pipe)) return {};
     Handle token;
     HANDLE copy = nullptr;
-    const bool valid = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_DUPLICATE, TRUE, &token.value) &&
-        logon_sid(token.value) == expected_sid &&
+    const bool opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_DUPLICATE,
+                                        TRUE, &token.value);
+    const auto actual_sid = opened ? logon_sid(token.value) : std::wstring{};
+    const bool valid = opened && actual_sid == expected_sid &&
         DuplicateTokenEx(token.value, TOKEN_QUERY | TOKEN_IMPERSONATE, nullptr, SecurityImpersonation,
                          TokenImpersonation, &copy);
     if (!RevertToSelf()) std::terminate();
     if (!valid) { if (copy) CloseHandle(copy); return {}; }
+    if (authenticated_sid) *authenticated_sid = actual_sid;
     return std::shared_ptr<void>(copy, [](void* h) { CloseHandle(h); });
 }
 bool verified_server(HANDLE pipe, DWORD expected_test_pid) {
@@ -164,14 +179,19 @@ bool verified_server(HANDLE pipe, DWORD expected_test_pid) {
 }
 struct Request {
     Command command = Command::Poll;
-    std::string epoch, text;
-    uint64_t id = 0, cursor = 0;
+    std::string epoch, text, client_nonce, broker_token;
+    std::string broker_host_id, broker_fingerprint, broker_runtime;
+    uint64_t id = 0, cursor = 0, sequence = 0, broker_created = 0;
+    uint32_t broker_session = 0, broker_pid = 0;
     PermissionMask permissions = 0;
     bool allow = false;
 };
 Writer encode(const Request& request) {
     Writer out;
     out.number(kMagic); out.number(kControlVersion); out.number(static_cast<uint32_t>(request.command));
+    out.text(request.client_nonce); out.text(request.broker_token); out.number(request.sequence);
+    out.text(request.broker_host_id); out.text(request.broker_fingerprint); out.text(request.broker_runtime);
+    out.number(request.broker_session); out.number(request.broker_pid); out.number(request.broker_created);
     out.text(request.epoch); out.number(request.id); out.number(request.cursor);
     out.number(request.permissions); out.number(request.allow); out.text(request.text);
     return out;
@@ -180,8 +200,12 @@ bool decode(const std::vector<uint8_t>& bytes, Request& request) {
     Reader in{bytes};
     if (in.number() != kMagic || in.number() != kControlVersion) return false;
     const auto command = in.number();
-    if (command > static_cast<uint32_t>(Command::Approval)) return false;
+    if (command > static_cast<uint32_t>(Command::CleanupRetry)) return false;
     request.command = static_cast<Command>(command);
+    request.client_nonce = in.text(32); request.broker_token = in.text(32); request.sequence = in.number();
+    request.broker_host_id = in.text(128); request.broker_fingerprint = in.text(128); request.broker_runtime = in.text(32);
+    request.broker_session = static_cast<uint32_t>(in.number()); request.broker_pid = static_cast<uint32_t>(in.number());
+    request.broker_created = in.number();
     request.epoch = in.text(32); request.id = in.number(); request.cursor = in.number();
     const auto mask = in.number(); const auto allow = in.number();
     if (mask & ~uint64_t(kPermissionAll) || allow > 1) return false;
@@ -196,6 +220,9 @@ struct ServiceControlServer::Impl {
     std::function<ServiceRegistrationInfo()> registration;
     std::string epoch;
     std::wstring sid;
+    std::string runtime;
+    DWORD worker_session = 0, worker_pid = 0;
+    uint64_t worker_created = 0;
     Handle stop{CreateEventW(nullptr, TRUE, FALSE, nullptr)}, pipe;
     std::thread thread;
     std::atomic<bool> running{false};
@@ -207,6 +234,13 @@ struct ServiceControlServer::Impl {
     std::map<uint64_t, std::shared_ptr<Pending>> pending;
     struct Event { uint64_t sequence, id; std::string text; };
     std::deque<Event> events;
+    struct BrokerGrant {
+        std::string token, host_id, fingerprint, runtime;
+        std::wstring client_sid;
+        DWORD session = 0, pid = 0;
+        uint64_t created = 0, last_sequence = 0;
+    };
+    std::map<std::string, BrokerGrant> grants;
 
     bool start(HostServer& server, const std::wstring& name, bool test, std::string* error,
                std::function<ServiceRegistrationInfo()> registration_info) {
@@ -223,7 +257,11 @@ struct ServiceControlServer::Impl {
         }
         sid = token ? logon_sid(token.value) : std::wstring();
         epoch = new_epoch();
-        if (sid.empty() || epoch.empty() || !stop) {
+        runtime = server.runtime_id();
+        worker_session = current_session();
+        worker_pid = GetCurrentProcessId();
+        worker_created = process_creation_time(GetCurrentProcess());
+        if (sid.empty() || epoch.empty() || !valid_id(runtime) || !worker_created || !stop) {
             if (error) *error = "cannot identify the interactive logon or create the control endpoint";
             return false;
         }
@@ -240,16 +278,85 @@ struct ServiceControlServer::Impl {
         if (!pipe) { if (error) *error = "cannot create service control pipe (" + std::to_string(GetLastError()) + ")"; return false; }
         host = &server;
         registration = std::move(registration_info);
-        { std::lock_guard lock(mutex); last_poll = {}; }
+        { std::lock_guard lock(mutex); last_poll = {}; grants.clear(); }
         ResetEvent(stop.value); running = true;
         thread = std::thread([this] { loop(); });
         return true;
     }
-    Writer reply(const Request& request, const std::shared_ptr<void>& token) {
+    bool authorize(const Request& request, const std::wstring& client_sid,
+                   const std::string& host_id,
+                   const std::string& fingerprint, std::string* grant_token,
+                   std::string* error) {
+        if (grant_token) grant_token->clear();
+        if (!valid_id(request.client_nonce)) {
+            if (error) *error = "invalid broker client nonce";
+            return false;
+        }
+        if (request.broker_token.empty()) {
+            if (request.command != Command::Poll || request.sequence != 0 || !request.epoch.empty() ||
+                !request.broker_host_id.empty() || !request.broker_fingerprint.empty() ||
+                !request.broker_runtime.empty() || request.broker_session || request.broker_pid ||
+                request.broker_created) {
+                if (error) *error = "broker authorization must begin with an unbound poll";
+                return false;
+            }
+            std::lock_guard lock(mutex);
+            if (grants.contains(request.client_nonce)) {
+                if (error) *error = "broker authorization nonce was already used";
+                return false;
+            }
+            BrokerGrant grant;
+            grant.token = new_epoch();
+            grant.client_sid = client_sid;
+            grant.host_id = host_id;
+            grant.fingerprint = fingerprint;
+            grant.runtime = runtime;
+            grant.session = worker_session;
+            grant.pid = worker_pid;
+            grant.created = worker_created;
+            if (!valid_id(grant.token)) {
+                if (error) *error = "cannot issue broker authorization";
+                return false;
+            }
+            if (grants.size() >= 32) grants.erase(grants.begin());
+            if (grant_token) *grant_token = grant.token;
+            grants.emplace(request.client_nonce, std::move(grant));
+            return true;
+        }
+        if (!valid_id(request.broker_token) || request.sequence == 0) {
+            if (error) *error = "invalid broker authorization or request sequence";
+            return false;
+        }
+        std::lock_guard lock(mutex);
+        const auto found = grants.find(request.client_nonce);
+        if (found == grants.end() || found->second.token != request.broker_token ||
+            found->second.client_sid != client_sid) {
+            if (error) *error = "broker authorization is unknown or expired";
+            return false;
+        }
+        auto& grant = found->second;
+        if (request.sequence != grant.last_sequence + 1 || request.epoch != epoch ||
+            request.broker_host_id != grant.host_id || request.broker_fingerprint != grant.fingerprint ||
+            request.broker_runtime != grant.runtime || request.broker_session != grant.session ||
+            request.broker_pid != grant.pid || request.broker_created != grant.created ||
+            host_id != grant.host_id || fingerprint != grant.fingerprint || runtime != grant.runtime ||
+            worker_session != grant.session || worker_pid != grant.pid || worker_created != grant.created) {
+            if (error) *error = "broker binding or request sequence is invalid";
+            return false;
+        }
+        grant.last_sequence = request.sequence;
+        if (grant_token) *grant_token = grant.token;
+        return true;
+    }
+    Writer reply(const Request& request, const std::shared_ptr<void>& token,
+                 const std::wstring& client_sid) {
         bool success = true;
         std::string error;
-        if (request.command != Command::Poll && request.epoch != epoch) {
-            success = false; error = "The service restarted; this operation was not applied.";
+        const auto info = host->status();
+        const auto registered = registration ? registration() : ServiceRegistrationInfo{};
+        std::string grant_token;
+        if (!authorize(request, client_sid, registered.device_id, info.fingerprint, &grant_token, &error)) {
+            success = false;
         } else switch (request.command) {
             case Command::Poll: { std::lock_guard lock(mutex); last_poll = Clock::now(); break; }
             case Command::Permissions: success = host->set_permissions(request.id, request.permissions); break;
@@ -266,15 +373,18 @@ struct ServiceControlServer::Impl {
                 }
                 break;
             }
+            case Command::CleanupRetry:
+                success = host->request_cleanup_retry();
+                break;
         }
         if (!success && error.empty()) error = "The selected connection or request has ended, or the operation was refused.";
         Writer out;
-        out.number(kMagic); out.number(kControlVersion); out.number(success); out.text(epoch); out.text(error);
-        const auto info = host->status();
-        const auto registered = registration ? registration() : ServiceRegistrationInfo{};
+        out.number(kMagic); out.number(kControlVersion); out.number(success); out.text(epoch);
+        out.text(grant_token); out.text(runtime); out.number(worker_session); out.number(worker_pid);
+        out.number(worker_created); out.text(error);
         out.text(registered.device_id); out.text(info.fingerprint); out.number(static_cast<uint32_t>(info.auth_mode));
         out.number(info.password_configured); out.number(info.two_factor_enabled);
-        out.number(registered.enabled);
+        out.number(registered.enabled); out.number(host->durable_cleanup_retained());
         const auto viewers = host->viewers();
         out.number(viewers.size());
         for (const auto& viewer : viewers) {
@@ -312,10 +422,11 @@ struct ServiceControlServer::Impl {
             if (!accepted) { if (!running) break; DisconnectNamedPipe(pipe.value); continue; }
             std::vector<uint8_t> bytes;
             if (message_io(pipe.value, stop.value, bytes, false)) {
-                auto token = client_token(pipe.value, sid);
+                std::wstring client_sid;
+                auto token = client_token(pipe.value, sid, &client_sid);
                 Request request;
                 if (token && decode(bytes, request)) {
-                    auto response = reply(request, token);
+                    auto response = reply(request, token, client_sid);
                     if (message_io(pipe.value, stop.value, response.bytes, true)) {
                         // DisconnectNamedPipe discards unread buffered bytes.
                         // The client acknowledges after reading the full reply.
@@ -379,6 +490,9 @@ struct ServiceControlClient::Impl {
     std::condition_variable wake;
     bool running = false, online = false;
     std::string epoch, error = "Waiting for the service worker";
+    std::string client_nonce, broker_token, broker_host_id, broker_fingerprint, broker_runtime;
+    uint32_t broker_session = 0, broker_pid = 0;
+    uint64_t broker_created = 0, next_sequence = 0;
     ServiceHostInfo information;
     uint64_t cursor = 0, next_id = 0;
     struct Target { std::string epoch; uint64_t remote; bool approval; };
@@ -387,6 +501,12 @@ struct ServiceControlClient::Impl {
     std::vector<ServiceApproval> approvals;
     std::deque<std::pair<uint64_t, Request>> commands;
     std::vector<ServiceNotice> notices;
+    void reset_broker_locked() {
+        client_nonce = new_epoch();
+        broker_token.clear(); broker_host_id.clear(); broker_fingerprint.clear(); broker_runtime.clear();
+        broker_session = broker_pid = 0; broker_created = next_sequence = 0;
+        epoch.clear(); cursor = 0;
+    }
     uint64_t map_id(uint64_t remote, bool approval, const std::string& instance) {
         for (const auto& [id, target] : targets)
             if (target.remote == remote && target.approval == approval && target.epoch == instance) return id;
@@ -423,15 +543,25 @@ struct ServiceControlClient::Impl {
         Reader in{bytes};
         if (in.number() != kMagic || in.number() != kControlVersion) return false;
         const bool success = in.number() != 0;
-        const auto instance = in.text(32), failure = in.text();
-        if (instance.size() != 32) return false;
+        const auto instance = in.text(32), grant = in.text(32), runtime = in.text(32);
+        const auto session = in.number(), pid = in.number(), created = in.number();
+        const auto failure = in.text();
+        // Session 0 is a valid Windows session for services and test hosts.
+        // The worker PID and creation time provide the process identity
+        // binding; a zero session ID must not be treated as malformed.
+        if (!valid_id(instance) || !valid_id(grant) || !valid_id(runtime) || !pid || !created) return false;
         ServiceHostInfo info;
         info.device_id = in.text(128); info.fingerprint = in.text(128);
+        info.runtime_id = runtime;
+        info.worker_session_id = static_cast<uint32_t>(session);
+        info.worker_pid = static_cast<uint32_t>(pid);
+        info.worker_created = created;
         const auto mode = in.number();
         if (mode > static_cast<uint32_t>(HostAuthMode::Both)) return false;
         info.auth_mode = static_cast<HostAuthMode>(mode);
         info.password_configured = in.number() != 0; info.two_factor_enabled = in.number() != 0;
         info.registration_enabled = in.number() != 0;
+        info.durable_cleanup_retained = static_cast<size_t>(in.number());
         std::vector<HostViewer> active;
         auto count = in.number();
         if (count > 8) return false;
@@ -463,6 +593,13 @@ struct ServiceControlClient::Impl {
         viewers = std::move(active); approvals = std::move(requests);
         epoch = instance; cursor = newest; online = true; error.clear();
         information = std::move(info);
+        broker_token = grant;
+        broker_runtime = runtime;
+        broker_session = static_cast<uint32_t>(session);
+        broker_pid = static_cast<uint32_t>(pid);
+        broker_created = created;
+        broker_host_id = information.device_id;
+        broker_fingerprint = information.fingerprint;
         if (notices.size() > 128) notices.erase(notices.begin(), notices.end() - 128);
         while (targets.size() > 256) {
             auto stale = std::find_if(targets.begin(), targets.end(), [&](const auto& entry) {
@@ -485,10 +622,25 @@ struct ServiceControlClient::Impl {
                     action_id = commands.front().first; request = std::move(commands.front().second); commands.pop_front();
                 } else request.epoch = epoch;
                 request.cursor = cursor;
+                request.client_nonce = client_nonce;
+                if (broker_token.empty()) {
+                    request.epoch.clear();
+                    request.sequence = 0;
+                } else {
+                    request.broker_token = broker_token;
+                    request.sequence = ++next_sequence;
+                    request.broker_host_id = broker_host_id;
+                    request.broker_fingerprint = broker_fingerprint;
+                    request.broker_runtime = broker_runtime;
+                    request.broker_session = broker_session;
+                    request.broker_pid = broker_pid;
+                    request.broker_created = broker_created;
+                }
             }
             std::vector<uint8_t> response;
             if (!exchange(request, response) || !consume(response, action_id)) {
                 std::lock_guard lock(mutex);
+                reset_broker_locked();
                 online = false; viewers.clear(); approvals.clear();
                 information = {};
                 error = "Service worker unavailable; reconnecting";
@@ -507,7 +659,7 @@ struct ServiceControlClient::Impl {
     void start(std::wstring name, DWORD pid) {
         std::lock_guard lock(mutex);
         if (running) return;
-        pipe = std::move(name); expected_test_pid = pid; ResetEvent(stop.value); running = true;
+        pipe = std::move(name); expected_test_pid = pid; reset_broker_locked(); ResetEvent(stop.value); running = true;
         thread = std::thread([this] { loop(); });
     }
 };
@@ -528,6 +680,13 @@ std::vector<ServiceNotice> ServiceControlClient::take_notices() {
     std::lock_guard lock(impl_->mutex); auto notices = std::move(impl_->notices); impl_->notices.clear(); return notices;
 }
 bool ServiceControlClient::answer(uint64_t id, bool allow, PermissionMask permissions) { return impl_->enqueue(id, Command::Approval, {}, permissions, allow); }
+bool ServiceControlClient::request_cleanup_retry() {
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->running || !impl_->online || impl_->broker_token.empty() || impl_->commands.size() >= 32) return false;
+    Request request; request.command = Command::CleanupRetry; request.epoch = impl_->epoch;
+    impl_->commands.emplace_back(0, std::move(request)); impl_->wake.notify_all();
+    return true;
+}
 ConnectionActions ServiceControlClient::actions() {
     return {
         [this] { std::lock_guard lock(impl_->mutex); return impl_->viewers; },

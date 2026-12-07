@@ -21,6 +21,13 @@ struct ServiceRegistrationInfo {
 };
 struct ServiceHostInfo {
     std::string device_id, fingerprint;
+    // Authenticated broker binding for the current SYSTEM worker. These are
+    // identity facts, never native handles or PID-only capabilities.
+    std::string runtime_id;
+    uint32_t worker_session_id = 0;
+    uint32_t worker_pid = 0;
+    uint64_t worker_created = 0;
+    size_t durable_cleanup_retained = 0;
     HostAuthMode auth_mode = HostAuthMode::Password;
     bool password_configured = false, two_factor_enabled = false;
     bool registration_enabled = false;
@@ -61,6 +68,9 @@ public:
     ServiceHostInfo information() const;
     std::vector<ServiceApproval> approvals() const;
     bool answer(uint64_t id, bool allow, PermissionMask permissions);
+    // Sends a broker-authenticated retry request. The service worker performs
+    // the operation against its retained durable owners.
+    bool request_cleanup_retry();
     std::vector<ServiceNotice> take_notices();
 private:
     struct Impl;

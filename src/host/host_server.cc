@@ -2100,6 +2100,16 @@ std::vector<HostResourceCleanup> HostServer::resource_cleanup() const {
     return result;
 }
 
+bool HostServer::request_cleanup_retry() {
+    if (!running_.load()) return false;
+    cleanup_retry_requested_.store(true);
+    return true;
+}
+
+size_t HostServer::durable_cleanup_retained() const {
+    return cleanup_coordinator_ ? cleanup_coordinator_->retained() : 0;
+}
+
 void HostServer::record_block_input_cleanup(bool pending) {
     if (!cleanup_connection_id_) return;
     std::lock_guard lock(cleanup_ledger_->mutex);
@@ -3403,6 +3413,10 @@ void HostServer::run_multi() {
     while (!stopping_.load()) {
         reap_viewers();
         retry_input_cleanup(false);
+        if (cleanup_retry_requested_.exchange(false)) {
+            retry_input_cleanup(true);
+            if (cleanup_coordinator_) cleanup_coordinator_->retry();
+        }
         registry_->display_modes->retry([this](const std::string& message) { log(message); });
         registry_->display_topologies.retry();
         if (config_.serve_once) {

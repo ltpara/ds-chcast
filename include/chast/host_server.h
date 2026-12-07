@@ -709,6 +709,11 @@ public:
     HostStatus status() const;
     std::vector<HostViewer> viewers() const;
     std::vector<HostResourceCleanup> resource_cleanup() const;
+    // Queues a retry on the trusted host thread. The caller receives no
+    // journal handle, path or native resource capability; the worker applies
+    // the retry against its own retained owners and durable coordinator.
+    bool request_cleanup_retry();
+    size_t durable_cleanup_retained() const;
     // All ID-based actions fail for a departed connection. They never choose
     // another viewer, including a subsequent viewer on a sequential listener.
     bool set_permissions(uint64_t connection_id, PermissionMask permissions);
@@ -1037,6 +1042,7 @@ private:
     std::atomic<uint64_t> connection_id_{0};
     std::atomic<bool> disconnect_requested_{false};
     std::atomic<bool> running_{false};
+    std::atomic<bool> cleanup_retry_requested_{false};
     bool started_ = false;
     // True while this session's block-input action is in effect. The owner
     // retains the calling thread after the viewer departs, and retries failed
