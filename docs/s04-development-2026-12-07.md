@@ -27,3 +27,15 @@
 提交前在本机复核：Go `go build ./...`、相关包 `go vet` 与 `go test ./internal/account ./internal/api ./internal/identity ./internal/controlrole` 全部通过；Windows Release 重建 `chast-control-cleanup-receive-recovery-test`、`chast-control-cleanup-source-test`、`chast-file-transfer-test` 后，`ctest -R "control_cleanup_file_adjudication|control_cleanup_source"` 四项与 `file_transfer` 一项全部通过（无失败/跳过）。
 
 构建与测试记录保存在 `build-review-clean/s04-*`。各阶段独立记录，不合并重叠测试数字为全量验收。实际物理设备、管理员机器变更、双机与生产验收需有各自证据。
+
+## 拉取后的取消恢复修复（2026-12-07）
+
+在 `3be20a5` 上补充审核并修复 CFO6 取消恢复：原生 Read/Seek 已改变文件位置时，逻辑操作仍可能因取消、撤权或摘要计算失败而返回失败。旧重建器跳过整个失败结果，导致随后成功的 Release 被判为位置不一致。现在对照原生 Intent/Result 校验 API、句柄关联、偏移及实际读取字节数，再保留失败操作已观察到的位置；哈希进度和摘要必须保持失败前的值，不将逻辑失败或原生结果确认丢失解释为成功。
+
+新增七种离开原进程后的来源场景，包含正常哈希、未知原生结果、哈希取消、读取取消、seek 撤权、原生读取成功但摘要失败，以及未知原生结果后的成功 Release。恢复后核对原文件仍存在、原日志未变、逻辑失败与 Release 成功分别保留，未知效果仍为未知。另覆盖多块文件在第二块读取后取消，保留第一块哈希状态；使用具有有效外层日志链的隔离副本，确认伪造位置、哈希长度、摘要、缺失原生证据及修改读取字节数均被拒绝。
+
+修复前先运行新增回归，四条取消/失败路径均复现拒绝重建；修复后的两个专项入口通过。记录位于本地 `test-temp/fix-source-reconstruction-3be20a5-20261207/`，与前轮 `test-temp/review-github-3be20a5-20261207/` 审核失败证据分别保留。
+
+最终 Release 重建恢复、source、host-control 和 file-transfer 四个测试目标后，`control_cleanup_file_adjudication`、`control_cleanup_source`、`control_cleanup_source_host`、`control_cleanup_source_legacy_host`、`file_transfer` **5/5 通过（148.80 秒，无失败或跳过）**。新增专项已包含在前两项中，不重复累加为更多独立测试。最终构建和测试日志分别为 `final-build.log`、`final-ctest.log`；本轮未修改 Go/Flutter，也未重跑其测试或执行实机验收。
+
+本次只关闭已确认的取消日志重建缺陷。S04 九项整体仍未完成：生产目录恢复接线、完整来源事务终态、主机签名上报/离线重试、服务端确认后的归档及绑定/UI 仍按前述计划推进。

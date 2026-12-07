@@ -286,11 +286,81 @@ void held_read() {
     release = true; original.join();
     check(!hashed && f.finish() && f.count(FileObjectApi::Read) == 1, "the revoked original read returns no hash and retires after its actual call exits without replay");
 }
+void cancelled_history_bindings() {
+    FileSourceResult failed, released; unsigned reads = 0;
+    Fixture f(false, {}, 2 * kFileObjectChunk + 37);
+    if (!f.open([&](auto&, auto& logical) {
+        const auto complete = logical.complete;
+        logical.complete = [&, complete](const auto& r) {
+            if (r.api == FileSourceApi::HashChunk && !r.success) failed = r;
+            if (r.api == FileSourceApi::Release) released = r;
+            return complete(r);
+        };
+    }, [&](const auto& i) -> std::optional<FileObjectResult> { if (i.api == FileObjectApi::Read) ++reads; return {}; })) {
+        check(false, "cancelled history binding source opens"); return;
+    }
+    uint64_t size = 99; std::array<uint8_t, 32> hash{};
+    const bool hashed = f.reader->hash(size, hash, &f.error, [&] { return reads == 2; });
+    const bool closed = f.reader->close(&f.error);
+    check(!hashed && !size && hash == std::array<uint8_t, 32>{} && closed && reads == 2 &&
+        failed.sequence && !failed.success && failed.native.acknowledged && failed.native.succeeded &&
+        failed.hashed == kFileObjectChunk && failed.position == 2 * kFileObjectChunk && released.success,
+        "cancellation after a prior hashed chunk retains partial hash state and actual position without publishing a digest");
+    if (!closed || !failed.sequence || !released.sequence) return;
+    const auto saved = f.journal->store_history(&f.error); if (!saved) { check(false, "cancelled history snapshot opens"); return; }
+    const auto original_result = [&](auto r, unsigned variant) {
+        if (variant == 1) { ++r.position; if (r.native.sequence) ++r.native.position; }
+        if (variant == 2) ++r.hashed;
+        if (variant == 3) r.digest[0] ^= 1;
+        if (variant == 4 && r.api == FileSourceApi::HashChunk) r.native = {};
+        if (variant == 5 && r.api == FileSourceApi::HashChunk) --r.native.transferred;
+        std::vector<uint8_t> encoded; encode_file_source_result(r, encoded, &f.error); return encoded;
+    };
+    for (unsigned variant = 0; variant != 6; ++variant) {
+        // Republish only an isolated copy with a valid outer journal chain.
+        // Change Release consistently too, so rejection cannot rely solely
+        // on a mismatch between the failed call and its subsequent cleanup.
+        const auto root = f.base / ("history-copy-" + std::to_string(variant));
+        auto copy = harden_machine_state_directory(root.wstring(), &f.error) ? ControlCleanupJournal::open(root.wstring(), f.context.store, &f.error) : nullptr;
+        using K = ControlCleanupRecordKind;
+        const auto append = [&](ControlCleanupRecord r) {
+            const auto& session = f.context.session_id;
+            if (r.kind == K::Result && r.resource == f.source_record->binding().resource) {
+                if (r.effect_sequence == failed.sequence) r.data = original_result(failed, variant);
+                if (r.effect_sequence == released.sequence) r.data = original_result(released, variant);
+            }
+            switch (r.kind) {
+            case K::Begin: return copy->begin(f.context, &f.error);
+            case K::Prepare: return copy->prepare(session, r.resource, r.resource_kind, r.data, &f.error);
+            case K::PrepareCleanup: return copy->prepare_with_cleanup(session, r.resource, r.resource_kind, r.data, r.cleanup_records, &f.error);
+            case K::ReserveCleanup: return copy->reserve_cleanup(session, r.resource, r.cleanup_records, &f.error);
+            case K::Intent: return copy->effect_intent(session, r.resource, r.effect_sequence, r.data, &f.error);
+            case K::CleanupIntent: return copy->cleanup_intent(session, r.resource, r.effect_sequence, r.data, &f.error);
+            case K::Result: return copy->effect_result(session, r.resource, r.effect_sequence, r.data, &f.error);
+            case K::NotSubmitted: return copy->effect_not_submitted(session, r.resource, r.effect_sequence, r.data, &f.error);
+            case K::Retire: return copy->retire(session, r.resource, &f.error);
+            case K::Verify: return copy->verify(session, r.resource, r.data, &f.error);
+            default: return false;
+            }
+        };
+        bool copied = bool(copy);
+        for (const auto& entry : saved->records()) if (copied) copied = append(entry.operation);
+        const auto snapshot = copied ? copy->store_history(&f.error) : nullptr;
+        const auto lineage = snapshot ? ControlCleanupRecoveryLineage::read(snapshot, f.context.session_id, &f.error) : nullptr;
+        const auto history = lineage ? ControlCleanupFileHistory::read(lineage, f.context.session_id, f.file_record->resource_id(), &f.error) : nullptr;
+        std::printf("     cancelled history variant=%u error=%s\n", variant, f.error.c_str());
+        check(lineage && (variant ? !history && !f.error.empty() : history && !history->unknown_effects()),
+            variant ? "failed-call replay rejects invented position/hash/prefix, missing native evidence or altered transferred count" :
+                "unchanged cancelled history reconstructs after partial hashing and a successful Release");
+    }
+    check(f.finish() && reads == 2 && f.count(FileObjectApi::Read) == 2, "history validation never rereads the original source and its real owner still retires");
+}
 } // namespace
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::string(argv[1]) == "--cancelled-history") { cancelled_history_bindings(); return failures ? 1 : 0; }
     if (argc == 2) { fault(ControlCleanupWritePoint::Written, static_cast<Stage>(std::stoi(argv[1]))); return failures ? 1 : 0; }
-    basic(false, 0); basic(false, 2 * kFileObjectChunk + 37); basic(true, 2 * kFileObjectChunk + 37); unauthorized(); oversize(); held_read();
+    basic(false, 0); basic(false, 2 * kFileObjectChunk + 37); basic(true, 2 * kFileObjectChunk + 37); unauthorized(); oversize(); held_read(); cancelled_history_bindings();
     for (auto point : {ControlCleanupWritePoint::Written, ControlCleanupWritePoint::Published})
         for (unsigned n = 0; n <= static_cast<unsigned>(Stage::ReleaseResult); ++n) fault(point, static_cast<Stage>(n));
     return failures ? 1 : 0;

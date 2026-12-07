@@ -584,6 +584,9 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 2 && std::wstring(argv[1]) == L"--adjudication-tests") {
         adjudication_authority(); adjudication_claims(); adjudication_faults_and_stale(); adjudication_departed_successors(); adjudication_scope_replay(); return failures ? 1 : 0;
     }
+    if (argc == 2 && std::wstring(argv[1]) == L"--source-history-tests") {
+        native_source_reconstruction(); return failures ? 1 : 0;
+    }
     if (argc == 2 && std::wstring(argv[1]) == L"--file-adjudication-tests") {
         native_file_disposition(); native_file_publication(); native_file_refusals(); native_file_confirmation_faults();
         native_file_preservation_and_absence(); native_file_cleanup_and_revocation_faults(); native_directory_disposition(); native_source_reconstruction(); return failures ? 1 : 0;

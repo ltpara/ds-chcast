@@ -645,20 +645,40 @@ bool source_dependencies(Lineage& tree, const ControlCleanupResourceHistory& fil
             const auto identity = n.id(); const auto preparation = n.array<32>(); n.array<32>(); const auto intent_hash = n.array<32>(), result_hash = n.array<32>();
             const auto original = std::find_if(native.begin(), native.end(), [&](const auto& p) { return p.intent->effect_sequence == native_sequence; });
             FileObjectIntent original_intent; FileObjectResult original_result;
+            const bool file_call = intent.api == FileSourceApi::Read || intent.api == FileSourceApi::HashChunk || intent.api == FileSourceApi::Seek;
+            const auto expected_api = intent.api == FileSourceApi::Seek ? FileObjectApi::Seek : FileObjectApi::Read;
             if (!n.done() || original == native.end() || !::chast::intent(original->intent->data, original_intent) || handle == 0 ||
                 preparation != digest(file.resource().prepared) || intent_hash != digest(original->intent->data) || native_api != static_cast<uint8_t>(original_intent.api) ||
-                (intent.api != FileSourceApi::Bind && (native_sequence != intent.native_sequence || offset != intent.offset || requested != intent.requested)) ||
+                (intent.api != FileSourceApi::Bind && (!file_call || original_intent.api != expected_api || native_sequence != intent.native_sequence || handle != intent.handle ||
+                    offset != intent.offset || requested != intent.requested || original_intent.handle != handle ||
+                    original_intent.offset != offset || original_intent.requested != requested)) ||
                 requested > kFileObjectChunk || transferred > requested || submitted > 1 || observed > 1 || acknowledged > 1 || succeeded > 1 ||
                 pos != actual_position || length > INT64_MAX) return false;
             if (observed) {
                 if (original->result) {
                     if (result_hash != digest(original->result->data) || !::chast::result(original->result->data, original_result) ||
                         handle != original_result.handle || (original_intent.api == FileObjectApi::QueryIdentity && identity != original_result.identity)) return false;
+                    if (intent.api != FileSourceApi::Bind) {
+                        // Match the original native position change even when
+                        // cancellation/digest failure withheld logical output.
+                        auto expected_position = position;
+                        if (original_result.values[0]) expected_position = original_intent.api == FileObjectApi::Seek ?
+                            original_result.position : original_intent.offset + original_result.transferred;
+                        if (transferred != original_result.transferred || transferred > original_intent.requested || pos != expected_position ||
+                            (original_intent.api == FileObjectApi::Seek && original_result.values[0] && pos != original_intent.offset)) return false;
+                    }
                 } else if (success || acknowledged || !submitted || result_hash == digest({}) || handle != original_intent.handle) return false;
-            } else if (original->result || result_hash != digest({})) return false;
+            } else if (original->result || result_hash != digest({}) || pos != position) return false;
             if (success && (!submitted || !observed || !acknowledged || !succeeded)) return false;
         } else if (success && (intent.api == FileSourceApi::Bind || intent.api == FileSourceApi::Read || intent.api == FileSourceApi::HashChunk || intent.api == FileSourceApi::Seek)) return false;
-        if (!success) continue;
+        if (!success) {
+            // A failed logical call can still have observed a native Read or
+            // Seek. Retain that position for Release without advancing the
+            // hash or treating failed/unknown original effects as successful.
+            if (count || eof || actual_hashed != hashed || actual_prefix != prefix || (evidence.empty() && actual_position != position)) return false;
+            position = actual_position;
+            continue;
+        }
         switch (intent.api) {
         case FileSourceApi::Bind: if (bound || started || position || actual_position || actual_hashed) return false; bound = true; break;
         case FileSourceApi::HashStart: if (!bound || started || actual_hashed || actual_position) return false; started = true; break;

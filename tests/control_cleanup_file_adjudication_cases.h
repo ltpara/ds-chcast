@@ -28,19 +28,56 @@ bool produce_native_file(const std::filesystem::path& base, unsigned mode) {
     }
     ExitProcess(0);
 }
+enum class NativeSourceCase : unsigned { Hashed, UnknownRead, CancelHash, CancelRead, CancelSeek, FailedReadDigest, UnknownReadReleased };
 bool produce_native_source(const std::filesystem::path& base, unsigned mode) {
+    const auto scenario = static_cast<NativeSourceCase>(mode);
     bool armed = false; ControlCleanupJournalOptions options;
     options.write_checkpoint = [&](auto point) { if (armed && point == ControlCleanupWritePoint::Written) { armed = false; return false; } return true; };
     chast_test_receive::Fixture f(options, base / "producer"); if (!f.admission) return false;
     const auto path = f.resources / "departed-source.bin"; { std::ofstream out(path, std::ios::binary); out << payload; }
     auto task = std::make_shared<FileSendCleanup>(79, "departed-source.bin"); std::string error;
+    bool fault_enabled = false, read_submitted = false; FileSourceCallObservation source;
     auto reader = open_durable_file_source(f.admission, task, path, {}, &error, {}, {}, [&](const auto& i) -> std::optional<FileObjectResult> {
-        if (mode && i.api == FileObjectApi::Read) armed = true; return {};
+        if (i.api == FileObjectApi::Read) {
+            read_submitted = true;
+            if (scenario == NativeSourceCase::UnknownRead || scenario == NativeSourceCase::UnknownReadReleased) armed = true;
+            if (scenario == NativeSourceCase::FailedReadDigest) {
+                // Real isolated ReadFile, followed by a failed digest step:
+                // the native file position changes despite no logical bytes.
+                FileObjectResult r; r.sequence = i.sequence; r.api = i.api; r.handle = i.handle; r.executed = 3;
+                std::vector<uint8_t> bytes(i.requested); DWORD got = 0;
+                r.values[0] = ReadFile(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(i.handle)), bytes.data(), i.requested, &got, nullptr);
+                r.transferred = got; r.errors[0] = r.values[0] ? 0 : GetLastError(); r.errors[1] = ERROR_INVALID_DATA;
+                return r;
+            }
+        }
+        if (fault_enabled && scenario == NativeSourceCase::CancelSeek && i.api == FileObjectApi::Seek) source.close_admission();
+        return {};
     });
     if (!reader) return false;
+    source = reader->observe_source();
     uint64_t size = 0; std::array<uint8_t, 32> digest{};
-    const bool hashed = reader->hash(size, digest, &error);
-    if (mode ? hashed : !hashed || size != payload.size()) return false;
+    const bool hashed = reader->hash(size, digest, &error, [&] { return scenario == NativeSourceCase::CancelHash && read_submitted; });
+    const bool fail_hash = scenario == NativeSourceCase::UnknownRead || scenario == NativeSourceCase::UnknownReadReleased ||
+        scenario == NativeSourceCase::CancelHash || scenario == NativeSourceCase::FailedReadDigest;
+    if (fail_hash ? hashed || size || digest != std::array<uint8_t, 32>{} : !hashed || size != payload.size()) return false;
+    if (scenario == NativeSourceCase::CancelRead || scenario == NativeSourceCase::CancelSeek) {
+        if (!reader->seek(0, &error)) return false;
+        fault_enabled = true; read_submitted = false;
+        if (scenario == NativeSourceCase::CancelRead) {
+            std::array<uint8_t, 8> bytes; bytes.fill(0xaa); size_t received = 99;
+            if (reader->read(bytes.data(), bytes.size(), received, &error, [&] { return read_submitted; }) || received ||
+                !std::all_of(bytes.begin(), bytes.end(), [](auto b) { return b == 0xaa; })) return false;
+        } else if (reader->seek(1, &error)) return false;
+    }
+    if (scenario >= NativeSourceCase::CancelHash) {
+        const auto before = source.status();
+        const auto expected_position = scenario == NativeSourceCase::CancelRead ? 8u : scenario == NativeSourceCase::CancelSeek ? 1u : payload.size();
+        if (!before.ordinary_closed || !before.effects_known || before.position != expected_position ||
+            (fail_hash && (before.hashed || before.hash_finished || before.hash_returned)) || !reader->close(&error)) return false;
+        const auto after = source.status();
+        if (!after.source_released || !after.hash_released || after.position != before.position || after.hashed != before.hashed || after.digest != before.digest) return false;
+    }
     ExitProcess(0);
 }
 struct NativeAdjudicationFixture : AdjudicationFixture {
@@ -266,7 +303,10 @@ void native_directory_disposition() {
 }
 
 void native_source_reconstruction() {
-    for (unsigned mode : {0u, 1u}) {
+    for (const auto scenario : {NativeSourceCase::Hashed, NativeSourceCase::UnknownRead, NativeSourceCase::CancelHash,
+        NativeSourceCase::CancelRead, NativeSourceCase::CancelSeek, NativeSourceCase::FailedReadDigest, NativeSourceCase::UnknownReadReleased}) {
+        const auto mode = static_cast<unsigned>(scenario);
+        std::printf("     departed source scenario=%u\n", mode);
         NativeAdjudicationFixture f; DWORD code = 99;
         if (!f.child.launch(L"--produce-native-source \"" + f.scratch.base.wstring() + L"\" " + std::to_wstring(mode)) ||
             WaitForSingleObject(f.child.value.hProcess, 15000) != WAIT_OBJECT_0 || !GetExitCodeProcess(f.child.value.hProcess, &code) || code || !f.source()) {
@@ -277,8 +317,22 @@ void native_source_reconstruction() {
         f.history = ControlCleanupFileHistory::read(lineage, lineage->original().context.session_id, resource, &f.error);
         if (!f.history) std::printf("CFO6 reconstruction: %s\n", f.error.c_str());
         check(f.history && f.history->source_resources().size() == 5 && f.history->preparation().source_binding &&
-            f.history->unknown_effects() == (mode != 0), "departed source retains exact reader/token/thread/lifetime and unknown native outcomes");
+            f.history->unknown_effects() == (scenario == NativeSourceCase::UnknownRead || scenario == NativeSourceCase::UnknownReadReleased),
+            "departed source retains exact reader/token/thread/lifetime and unknown native outcomes");
         if (!f.history) continue;
+        if (scenario >= NativeSourceCase::CancelHash) {
+            const auto& logical = *f.history->source_resources().front();
+            const auto failed_api = scenario == NativeSourceCase::CancelRead ? FileSourceApi::Read :
+                scenario == NativeSourceCase::CancelSeek ? FileSourceApi::Seek : FileSourceApi::HashChunk;
+            const auto has_result = [&](FileSourceApi api, bool success) {
+                return std::any_of(logical.records().begin(), logical.records().end(), [&](const auto& r) {
+                    return r.kind == ControlCleanupRecordKind::Result && r.data.size() > 14 &&
+                        std::equal(r.data.begin(), r.data.begin() + 4, "CSR2") && r.data[12] == static_cast<uint8_t>(api) && r.data[13] == static_cast<uint8_t>(success);
+                });
+            };
+            check(has_result(failed_api, false) && has_result(FileSourceApi::Release, true),
+                "reconstruction preserves the failed logical operation and later successful release as separate original results");
+        }
         const auto grant = f.grant("departed-source-recovery"); f.claim = f.request.journal->claim_adjudication(*f.security, grant, now, &f.error);
         auto owner = f.owner(); const auto path = std::filesystem::path(f.history->preparation().parent) / f.history->preparation().leaf;
         check(owner && owner->dispose(&f.error) && owner->cleanup(&f.error) && std::filesystem::exists(path) && f.original_intact(),
