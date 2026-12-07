@@ -43,6 +43,8 @@ struct ControlCleanupFileAdjudication::Impl {
     uint64_t resource = 0, sequence = 0;
     Bytes preparation, intent, result, proof;
     bool prepared = false, retiring = false, pending = false, submitted = false, inspected = false, resolved = false, cleaned = false;
+    bool durable_retiring = false, durable_pending = false;
+    Bytes inherited_terminal;
     bool deleted = false;
     bool target_closed = false, probes_started = false;
     size_t probe_cursor = 0;
@@ -66,14 +68,38 @@ struct ControlCleanupFileAdjudication::Impl {
     bool ensure_prepared(std::string* e) {
         if (claim->journal()->requires_reopen() && !claim->journal()->reconcile(e)) return false;
         const auto r = record();
-        if (r) { if (r->prepared != preparation) return fail(e, "new file adjudicator preparation was replaced"); prepared = true; return true; }
+        if (r) {
+            if (r->prepared != preparation) return fail(e, "new file adjudicator preparation was replaced");
+            prepared = true;
+            if (r->disposition == ControlCleanupDisposition::Abandoned)
+                return fail(e, "new file adjudicator was durably abandoned");
+            sequence = r->effect_sequence;
+            durable_retiring = r->disposition == ControlCleanupDisposition::Retiring;
+            if (r->disposition == ControlCleanupDisposition::Verified) {
+                proof = r->retirement_evidence;
+                resolved = true; cleaned = true; inspected = true;
+            }
+            if (r->effect_pending) {
+                // The old worker may have submitted a native call and died
+                // before its return was recorded. This is unknown effect;
+                // never turn it into NotSubmitted or repeat the call.
+                pending = true; durable_pending = true; submitted = true;
+                intent = r->effect_intent; result = r->effect_result;
+            }
+            return true;
+        }
         if (retiring) return fail(e, "new file adjudicator never published its preparation");
         if (!current(e)) return false;
         prepared = claim->journal()->prepare_with_cleanup(claim->owner().session_id, resource, history->original().resource().kind,
             preparation, 16 + (rows.size() + anchors.size()) * 4, e);
-        return prepared;
+        if (!prepared || inherited_terminal.empty()) return prepared;
+        if (!claim->journal()->retire(claim->owner().session_id, resource, e) ||
+            !claim->journal()->verify(claim->owner().session_id, resource, inherited_terminal, e)) return false;
+        proof = inherited_terminal; resolved = true; inspected = true; cleaned = true;
+        return true;
     }
     bool reconcile(std::string* e) {
+        if (durable_pending) return fail(e, "new file adjudicator has an unknown native effect from a departed worker");
         if (!pending) return true;
         if (claim->journal()->requires_reopen() && !claim->journal()->reconcile(e)) return false;
         const auto r = record();
@@ -215,27 +241,81 @@ struct ControlCleanupFileAdjudication::Impl {
 ControlCleanupFileAdjudication::ControlCleanupFileAdjudication(std::unique_ptr<Impl> p) : impl_(std::move(p)) {}
 ControlCleanupFileAdjudication::~ControlCleanupFileAdjudication() = default;
 std::shared_ptr<ControlCleanupFileAdjudication> ControlCleanupFileAdjudication::allocate(std::shared_ptr<ControlCleanupAdjudicationClaim> claim,
-    std::shared_ptr<HostSecurity> security, std::shared_ptr<const ControlCleanupFileHistory> history, std::function<int64_t()> clock, std::string* error) {
+    std::shared_ptr<HostSecurity> security, std::shared_ptr<const ControlCleanupFileHistory> history, std::function<int64_t()> clock,
+    std::string* error, uint64_t durable_resource, std::vector<uint8_t> inherited_terminal) {
     if (error) error->clear();
     if (!claim || !security || !history || !clock || history->lineage().get() != &claim->lineage() || !claim->current(*security, clock(), error)) return {};
     auto p = std::make_unique<Impl>(); p->claim = claim; p->security = std::move(security); p->history = std::move(history); p->clock = std::move(clock);
+    p->inherited_terminal = std::move(inherited_terminal);
+    // Build only the in-memory operation plan before publishing preparation.
+    // The native parent handles are still opened later, after a predecessor
+    // terminal proof has had a chance to short-circuit successor recovery.
     for (auto path = std::filesystem::path(p->history->preparation().parent).lexically_normal(); !path.empty(); path = path.parent_path()) {
         p->paths.push_back(path); if (path == path.root_path()) break;
     }
     std::reverse(p->paths.begin(), p->paths.end());
-    if (p->paths.size() != p->history->parent_chain().size() || p->paths.empty()) { fail(error, "original path does not have the complete saved parent identity chain"); return {}; }
+    if (p->paths.size() != p->history->parent_chain().size() || p->paths.empty()) {
+        fail(error, "original path does not have the complete saved parent identity chain");
+        return {};
+    }
     p->anchors.resize(p->paths.size()); p->rows.resize(p->history->names().size());
-    const auto ntdll = GetModuleHandleW(L"ntdll.dll"); p->open = reinterpret_cast<OpenRelative>(GetProcAddress(ntdll, "NtCreateFile"));
-    p->status_error = reinterpret_cast<StatusError>(GetProcAddress(ntdll, "RtlNtStatusToDosError"));
-    if (!p->open || !p->status_error) { fail(error, "actual relative file recovery APIs are unavailable"); return {}; }
     { std::lock_guard lock(claim->resources_mutex_);
       const auto key = std::make_pair(p->history->original().context().session_id, p->history->original().resource_id());
       if (!claim->files_.insert(key).second) { fail(error, "this source file already has a retained actual adjudication owner"); return {}; }
-      p->resource = claim->next_resource_++; }
-    p->preparation = {'C','F','X','1'}; number(p->preparation, p->resource); text(p->preparation, generate_control_cleanup_id());
-    hash(p->preparation, claim->evidence()); hash(p->preparation, p->history->evidence());
+      p->resource = durable_resource ? durable_resource : claim->next_resource_++; }
+    if (durable_resource && durable_resource <= ControlCleanupAdjudicationClaim::resource_id) {
+        fail(error, "durable file participant resource id is reserved");
+        std::lock_guard lock(claim->resources_mutex_);
+        claim->files_.erase({p->history->original().context().session_id, p->history->original().resource_id()});
+        return {};
+    }
+    // Derive the preparation from the immutable source resource. It must not
+    // depend on the current claim's owner/proof, because a successor claim
+    // rebuilds this participant after the worker process has crashed.
+    p->preparation = {'C','F','X','2'}; number(p->preparation, p->resource);
+    text(p->preparation, p->history->original().context().session_id);
+    number(p->preparation, p->history->original().resource_id());
+    number(p->preparation, p->history->directory(), 1);
+    hash(p->preparation, p->history->original().resource().prepared);
+    // Commit the complete source record sequence through a bounded digest;
+    // never place an unbounded history copy into one CCJ payload frame.
+    Bytes source_digest;
+    number(source_digest, p->history->original().records().size());
+    for (const auto& record : p->history->original().records()) {
+        number(source_digest, record.sequence); number(source_digest, record.effect_sequence);
+        number(source_digest, static_cast<uint8_t>(record.kind), 1); hash(source_digest, record.data);
+    }
+    hash(p->preparation, source_digest);
+    // Recheck predecessor terminal evidence after deriving the exact
+    // preparation. This keeps successor reconstruction independent of the
+    // coordinator's discovery order and prevents a completed predecessor
+    // from being mistaken for a fresh native operation.
+    if (p->inherited_terminal.empty()) for (const auto* prior : claim->lineage().sessions()) {
+        if (prior->context.session_id == claim->owner().session_id) continue;
+        for (const auto& value : prior->resources)
+            if (value.id == p->resource && value.prepared == p->preparation &&
+                value.disposition == ControlCleanupDisposition::Verified && !value.retirement_evidence.empty())
+                p->inherited_terminal = value.retirement_evidence;
+    }
     auto owner = std::shared_ptr<ControlCleanupFileAdjudication>(new ControlCleanupFileAdjudication(std::move(p)));
-    owner->impl_->retained = owner; owner->impl_->ensure_prepared(error); return owner;
+    owner->impl_->retained = owner;
+    // Keep the owner alive when durable preparation fails. The caller may
+    // still need cleanup() to publish the exact NotSubmitted/close evidence
+    // for a checkpoint failure, as the original owner did.
+    if (!owner->impl_->ensure_prepared(error)) return owner;
+    // A successor may be rebuilding a participant whose predecessor already
+    // published its terminal proof. In that case the original namespace may
+    // have been deleted or replaced by the predecessor; no new parent handle
+    // or native API capability is needed to reuse the durable terminal state.
+    if (owner->impl_->resolved || owner->impl_->durable_pending) {
+        owner->impl_->retained.reset();
+        return owner;
+    }
+    const auto ntdll = GetModuleHandleW(L"ntdll.dll");
+    owner->impl_->open = reinterpret_cast<OpenRelative>(GetProcAddress(ntdll, "NtCreateFile"));
+    owner->impl_->status_error = reinterpret_cast<StatusError>(GetProcAddress(ntdll, "RtlNtStatusToDosError"));
+    if (!owner->impl_->open || !owner->impl_->status_error) { fail(error, "actual relative file recovery APIs are unavailable"); return {}; }
+    return owner;
 }
 bool ControlCleanupFileAdjudication::inspect(std::string* e) { std::lock_guard lock(impl_->mutex); if (e) e->clear(); const bool ok = impl_->inspect(e); impl_->error = ok || !e ? "" : *e; return ok; }
 bool ControlCleanupFileAdjudication::dispose(std::string* e) {
@@ -247,8 +327,19 @@ bool ControlCleanupFileAdjudication::dispose(std::string* e) {
         std::lock_guard resources(p.claim->resources_mutex_);
         for (const auto& child : p.history->children()) {
             const auto original = p.history->lineage()->source()->resource_history(p.history->original().context().session_id, child.resource, nullptr);
+            bool durable_resolved = false;
+            if (original) {
+                const uint8_t role = original->resource().prepared.size() >= 3 &&
+                    std::equal(original->resource().prepared.begin(), original->resource().prepared.begin() + 3, "CDA") ? 2 : 1;
+                const auto participant = ControlCleanupAdjudicationClaim::participant_resource_id(
+                    original->context().session_id, child.resource, role);
+                for (const auto& session : p.claim->journal()->sessions()) if (session.context == p.claim->owner())
+                    for (const auto& value : session.resources) if (value.id == participant &&
+                        value.disposition == ControlCleanupDisposition::Verified && !value.retirement_evidence.empty())
+                        durable_resolved = true;
+            }
             if (!original || (original->resource().disposition != ControlCleanupDisposition::Verified &&
-                !p.claim->resolved_resources_.contains({original->context().session_id, child.resource})))
+                !p.claim->resolved_resources_.contains({original->context().session_id, child.resource}) && !durable_resolved))
                 return fail(e, "original directory child has not completed its independent actual disposition and cleanup");
         }
     }

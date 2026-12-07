@@ -428,6 +428,7 @@ add_library(chast.host STATIC
     src/host/control_cleanup_receive_history.cc
     src/host/control_cleanup_recovery_lineage.cc
     src/host/control_cleanup_adjudication.cc
+    src/host/control_cleanup_file_tree_recovery.cc
     src/win/control_cleanup_file_adjudication.cc
     src/win/control_cleanup_producer_exit.cc
     src/host/control_cleanup_receive_recovery.cc

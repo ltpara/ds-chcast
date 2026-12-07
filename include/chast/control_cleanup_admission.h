@@ -22,6 +22,8 @@
 
 namespace chast {
 
+class ControlCleanupFileTreeRecovery;
+
 struct ControlCleanupProof {
     bool observed = false;
     bool complete = false;
@@ -109,6 +111,13 @@ public:
         const std::string& original_session, const ClientHello& hello,
         const std::string& peer_address, const HostSecurity::TicketRequest& ticket,
         HostSecurity&, int64_t now, std::string* error);
+    // Starts the worker-owned ClipboardStaging participant coordinator for an
+    // already published claim. A pending result is still a valid recovery
+    // object; callers inspect its status instead of treating claim publication
+    // as resource completion.
+    std::shared_ptr<ControlCleanupFileTreeRecovery> recover_file_tree(
+        const std::shared_ptr<ControlCleanupAdjudicationClaim>&,
+        const std::shared_ptr<HostSecurity>&, std::function<int64_t()>, std::string* error);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

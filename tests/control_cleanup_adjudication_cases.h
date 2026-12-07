@@ -52,9 +52,17 @@ bool produce_adjudication(const std::filesystem::path& base, unsigned mode) {
     options.write_checkpoint = [&](auto point) { if (armed && point == ControlCleanupWritePoint::Published) { armed = false; return false; } return true; };
     AdjudicationFixture f(base); if (!f.ready(0, options)) return false;
     const auto grant = f.grant("actual-adjudicator-exit"); if (!grant) return false;
-    armed = mode != 0;
+    armed = mode == 1;
     const auto claim = f.request.journal->claim_adjudication(*f.security, grant, now, &f.error);
-    if (mode ? bool(claim) || !f.request.journal->requires_reopen() : !claim || !claim->current(*f.security, now, &f.error)) return false;
+    if (mode == 1 ? bool(claim) || !f.request.journal->requires_reopen() : !claim || !claim->current(*f.security, now, &f.error)) return false;
+    if (mode == 2) {
+        std::string tree_error;
+        const auto tree = ControlCleanupFileTreeRecovery::allocate(
+            claim, f.security, [] { return now; }, &tree_error);
+        if (!tree || tree->reconcile(&tree_error)) return false;
+        const auto state = tree->status();
+        if (state.native_participants == 0 || state.cleaned < state.native_participants || state.pending == 0) return false;
+    }
     ExitProcess(0);
 }
 void adjudication_authority() {

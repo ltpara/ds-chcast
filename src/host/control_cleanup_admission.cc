@@ -10,6 +10,7 @@
 #include <thread>
 #include <atomic>
 #include "chast/access_ticket.h"
+#include "chast/control_cleanup_file_tree_recovery.h"
 
 namespace chast {
 namespace {
@@ -914,6 +915,7 @@ struct ControlCleanupCoordinator::Impl {
     bool stopping = false;
     std::vector<std::shared_ptr<ControlCleanupAdmission>> owners;
     std::vector<std::shared_ptr<ControlCleanupAdjudicationClaim>> adjudication_claims;
+    std::vector<std::shared_ptr<ControlCleanupFileTreeRecovery>> file_tree_recoveries;
     std::thread worker;
     mutable bool recovery_status_cached = false;
     mutable std::chrono::steady_clock::time_point recovery_status_at{};
@@ -969,8 +971,18 @@ void ControlCleanupCoordinator::retry() {
     std::vector<std::shared_ptr<ControlCleanupAdmission>> owners;
     { std::lock_guard lock(impl_->mutex); owners = impl_->owners; }
     for (const auto& owner : owners) { try { owner->retry(); } catch (...) {} }
+    std::vector<std::shared_ptr<ControlCleanupFileTreeRecovery>> recoveries;
+    { std::lock_guard lock(impl_->mutex); recoveries = impl_->file_tree_recoveries; }
+    for (const auto& recovery : recoveries) {
+        if (!recovery) continue;
+        std::string error;
+        try { recovery->reconcile(&error); } catch (...) {}
+    }
     std::lock_guard lock(impl_->mutex);
     std::erase_if(impl_->owners, [](const auto& owner) { return owner->verified(); });
+    std::erase_if(impl_->file_tree_recoveries, [](const auto& recovery) {
+        return recovery && recovery->status().complete;
+    });
     impl_->recovery_status_cached = false;
 }
 size_t ControlCleanupCoordinator::retained() const { std::lock_guard lock(impl_->mutex); return impl_->owners.size(); }
@@ -1134,5 +1146,25 @@ std::shared_ptr<ControlCleanupAdjudicationClaim> ControlCleanupCoordinator::adju
         impl_->recovery_status_cached = false;
     }
     return claim;
+}
+std::shared_ptr<ControlCleanupFileTreeRecovery> ControlCleanupCoordinator::recover_file_tree(
+    const std::shared_ptr<ControlCleanupAdjudicationClaim>& claim,
+    const std::shared_ptr<HostSecurity>& security, std::function<int64_t()> clock, std::string* error) {
+    if (error) error->clear();
+    if (!claim || !security || !clock) {
+        if (error) *error = "ClipboardStaging recovery needs the worker claim, security instance and clock";
+        return {};
+    }
+    auto recovery = ControlCleanupFileTreeRecovery::allocate(claim, security, std::move(clock), error);
+    if (!recovery) return {};
+    {
+        std::lock_guard lock(impl_->mutex);
+        impl_->file_tree_recoveries.push_back(recovery);
+    }
+    std::string reconcile_error;
+    recovery->reconcile(&reconcile_error);
+    // A pending participant is an expected durable outcome. Only allocation
+    // failure is a request failure; the worker retry loop keeps this object.
+    return recovery;
 }
 } // namespace chast

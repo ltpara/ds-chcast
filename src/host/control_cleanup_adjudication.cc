@@ -109,4 +109,16 @@ bool ControlCleanupAdjudicationClaim::current(HostSecurity& security, int64_t no
     if (!journal_->adjudication_claim_current(*this)) return fail(error, "adjudication claim or its complete original/participant fence changed");
     return security.cleanup_adjudication_authority_current(*grant_, now, error);
 }
+uint64_t ControlCleanupAdjudicationClaim::participant_resource_id(const std::string& source_session,
+    uint64_t source_resource, uint8_t role) {
+    Bytes input{'C','P','I','D',role};
+    text(input, source_session); number(input, source_resource);
+    std::array<uint8_t, 32> digest{}; SHA256(input.data(), input.size(), digest.data());
+    uint64_t value = UINT64_C(0x4000000000000000);
+    for (unsigned n = 0; n != 7; ++n) value |= uint64_t(digest[n]) << (8 * n);
+    // 64 is reserved by the adjudication claim itself. Keeping the high bit
+    // clear also leaves room for a future journal namespace check.
+    if (value == 64) value = 65;
+    return value;
+}
 }

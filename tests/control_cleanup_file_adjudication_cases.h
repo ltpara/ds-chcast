@@ -339,3 +339,73 @@ void native_source_reconstruction() {
             "new actual source owner verifies and preserves the file without replaying old reads or adopting old token handles");
     }
 }
+
+void native_file_tree_coordinator() {
+    AdjudicationFixture f;
+    if (!f.ready()) { check(false, "ClipboardStaging tree source reconstructs for coordinator"); return; }
+    std::string error;
+    const auto original = f.request.producers->lineage()->original().context.session_id;
+    auto claim = f.request.journal->claim_adjudication(*f.security, f.grant("file-tree-coordinator"), now, &error);
+    auto tree = claim ? ControlCleanupFileTreeRecovery::allocate(claim, f.security, [] { return now; }, &error) : nullptr;
+    if (!tree) { std::printf("tree coordinator allocate: %s\n", error.c_str()); check(false, "ClipboardStaging coordinator allocates all durable participants"); return; }
+    const auto initial = tree->status();
+    check(initial.participants >= 5 && initial.native_participants >= 4 && initial.logical_participants >= 1 &&
+        initial.borrow_participants >= 1 && initial.barrier_participants >= 1 &&
+        initial.pending == initial.participants && initial.source_current,
+        "ClipboardStaging coordinator discovers payload, sidecar, directories, receiver and barrier from one sealed source point");
+    const bool complete = tree->reconcile(&error);
+    const auto after = tree->status();
+    check(!complete && after.source_current && after.cleaned >= after.native_participants && after.resolved >= after.native_participants &&
+        after.pending >= 1 && after.blocked >= 1 && !error.empty(),
+        "child-to-parent native participants settle independently while the unproved lifetime barrier remains pending");
+    check(claim && claim->lineage().original().context.session_id == original,
+        "tree coordinator keeps the original source lineage attached to its durable claim");
+
+    // A second coordinator in the same worker must rebuild terminal native
+    // participants from their durable CFX2 preparations instead of allocating
+    // another process-local owner or repeating Delete.
+    error.clear();
+    auto rebuilt = ControlCleanupFileTreeRecovery::allocate(claim, f.security, [] { return now; }, &error);
+    const auto rebuilt_status = rebuilt ? rebuilt->status() : ControlCleanupFileTreeRecoveryStatus{};
+    check(rebuilt && rebuilt_status.cleaned >= after.cleaned && rebuilt_status.pending >= 1,
+        "durable participant preparations rebuild terminal native state without duplicate ownership");
+}
+
+void native_file_tree_successor_worker() {
+    // The first worker creates the claim, settles native file participants and
+    // exits. The parent process then opens the same journal and creates a new
+    // claim, which must rebuild the durable participants from the predecessor
+    // evidence without adopting the old owner or issuing another Delete.
+    AdjudicationFixture f;
+    if (!f.ready(2, {}, true)) {
+        std::printf("successor file tree: %s\n", f.error.c_str());
+        check(false, "a departed worker leaves a recoverable ClipboardStaging tree");
+        return;
+    }
+    auto count_deletes = [&] {
+        const auto snapshot = f.request.journal->store_history(&f.error);
+        size_t count = 0;
+        if (!snapshot) return count;
+        for (const auto& entry : snapshot->records())
+            if (entry.operation.data.size() >= 5 && std::equal(entry.operation.data.begin(), entry.operation.data.begin() + 4, "AFI1") &&
+                entry.operation.data[4] == 5) ++count;
+        return count;
+    };
+    const auto before = count_deletes();
+    auto claim = f.request.journal->claim_adjudication(*f.security, f.grant("file-tree-successor-worker"), now, &f.error);
+    std::string error;
+    auto tree = claim ? ControlCleanupFileTreeRecovery::allocate(claim, f.security, [] { return now; }, &error) : nullptr;
+    if (!tree) {
+        std::printf("successor file tree allocate: %s\n", error.c_str());
+        check(false, "a successor worker rebuilds the durable ClipboardStaging participants");
+        return;
+    }
+    const auto initial = tree->status();
+    const auto complete = tree->reconcile(&error);
+    const auto after = tree->status();
+    check(claim && initial.participants >= 5 && initial.native_participants >= 4 && initial.borrow_participants >= 1 &&
+        initial.barrier_participants >= 1 && after.cleaned >= after.native_participants && after.pending >= 1 && !complete,
+        "a successor claim reconstructs native, receiver, borrow and barrier participants across worker processes");
+    check(count_deletes() == before,
+        "successor participant recovery reuses predecessor terminal evidence without repeating native Delete");
+}

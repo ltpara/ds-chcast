@@ -2121,7 +2121,10 @@ bool HostServer::request_cleanup_adjudication(const std::string& original_sessio
     }
     const auto claim = cleanup_coordinator_->adjudicate(
         original_session, hello, "127.0.0.1:0", ticket, *security_, unix_now(), error);
-    return static_cast<bool>(claim);
+    if (!claim) return false;
+    const auto recovery = cleanup_coordinator_->recover_file_tree(
+        claim, security_, [] { return unix_now(); }, error);
+    return static_cast<bool>(recovery);
 }
 
 size_t HostServer::durable_cleanup_retained() const {

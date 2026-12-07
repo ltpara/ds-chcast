@@ -43,3 +43,13 @@
 ## Windows 机器 producer 接线（2026-12-07）
 
 新增 [Windows 机器 producer 接线记录](control-role-machine-producer-2026-12-07.md)。服务安装和启动会 provision `%ProgramData%\\chast\\control-cleanup`，worker 由 SYSTEM token 启动并使用实际 host identity 打开该根；托盘不直接写机器 journal。随后加入受保护 broker 基础入口，绑定调用方 logon SID、host/runtime/session、worker PID/创建时间、worker epoch、一次性 token 和连续请求序号，只允许 worker 自己执行 `CleanupRetry`。Release `host_parity` **1/1（220.03 秒）**及三个持久 HostServer 回归 **3/3（71.50 秒）**通过。恢复 claim、跨 SID/崩溃恢复、真实 SCM/SYSTEM 验收、完整资源树、签名回执/确认、绑定/UI 和 H02 继续是后续工作。
+
+## ClipboardStaging participant recovery（2026-12-08）
+
+本轮新增 [ClipboardStaging/file tree participant recovery 记录](control-role-file-tree-recovery-2026-12-08.md)。worker 在已确认的 recovery claim 上从同一份 sealed lineage 发现 payload、sidecar、目录、receiver、parent borrow 和 lifetime barrier，并按文件/sidecar、receiver、子目录到父目录、borrow/barrier 的依赖顺序协调。native file/directory participant 使用根据原 session、原 resource 和 role 稳定派生的持久 ID；恢复不会采用旧数值 HANDLE，也不会把完整来源历史复制进单个 participant frame。participant 已有 predecessor terminal proof 时直接重建终态；predecessor 留有未确认的 native Intent 时保持 blocked/unknown，不改写成 NotSubmitted，也不重复 native API。
+
+本轮修复还拒绝把 adjudication claim 的保留 resource ID `64` 当作 participant ID。原始 ClipboardStaging barrier 本身可以使用 source session 的 resource `64`，coordinator 已按 session 边界区分它。跨 worker successor 回归覆盖了前一 worker 创建 claim、完成 native participant、退出，后续 worker 重建 successor claim 和 participants 的过程，验证不重复 Delete；同一 claim 重建、borrow/barrier 发现、目录父子顺序、权限撤销、替换文件、hard link、外部句柄、确认丢失和 CFO6 source 场景也已通过。
+
+最终验证：Windows Release 构建 `chast-control-cleanup-receive-recovery-test` 与 `chast-service` 成功；`--file-adjudication-tests` 全部通过；CTest `control_cleanup_adjudication` 与 `control_cleanup_file_adjudication` **2/2 通过（80.10 秒）**。构建中的既有 MSVC 默认库冲突警告仍存在，但没有新增编译错误。本轮仍未进行真实 SCM/SYSTEM、跨 logon SID、服务崩溃自动重启、注销/登录或物理剪贴板验收。
+
+本轮只完成 participant coordinator 的阶段性交付，不关闭 S04。receiver 的真实接收/发布 terminal proof、lifetime barrier 的独立原始退出证明、原事务最终 disposition/退役/归档、其他资源 participant、跨 SID 服务接管、签名回执确认和绑定/UI 继续按[未完成工作清单](unfinished-work-2026-12-07.md)推进。

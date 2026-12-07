@@ -57,7 +57,13 @@ public:
     bool current(HostSecurity&, int64_t now, std::string*) const;
     const ControlCleanupContext& owner() const { return grant_->owner(); }
     const ControlCleanupRecoveryLineage& lineage() const { return grant_->lineage(); }
+    const std::shared_ptr<const ControlCleanupRecoveryLineage>& lineage_handle() const { return grant_->request_.producers->lineage(); }
     const std::shared_ptr<ControlCleanupJournal>& journal() const { return journal_; }
     const std::vector<uint8_t>& evidence() const { return proof_; }
+    // Stable IDs for participant records created by a recovered worker. The
+    // source key and role are durable inputs; the value is never a native
+    // HANDLE and is safe to recompute after the worker is restarted.
+    static uint64_t participant_resource_id(const std::string& source_session,
+        uint64_t source_resource, uint8_t role);
 };
 }

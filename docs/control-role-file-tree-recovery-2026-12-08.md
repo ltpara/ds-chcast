@@ -1,0 +1,50 @@
+# S04：ClipboardStaging/file tree participant recovery
+
+日期：2026-12-08；范围限定 Windows。基线为 `b63eaa1` `feat(control): connect worker recovery adjudication` 加本轮工作区修改。本记录描述 recovery claim 之后的 participant 阶段性交付，不把 participant 完成解释为原事务完成。
+
+## 本轮交付
+
+`ControlCleanupFileTreeRecovery` 从一份已经密封且仍然 current 的 `ControlCleanupRecoveryLineage` 发现 ClipboardStaging 的完整文件树。它识别 payload、sidecar、目录、receiver、目录 parent borrow 和 lifetime barrier，并将每个逻辑资源映射到稳定的 participant resource ID。ID 输入是原 session、原 resource 和 participant role，能够在 worker 重启或 successor claim 中重新计算；adjudication claim 自身的 resource `64` 被保留，source session 中合法的 barrier resource `64` 不会被错误跳过。
+
+native file/directory participant 使用自己的持久 preparation、Intent、Result 和 terminal proof。实际操作只使用新打开的相对句柄，先核对保存的父目录身份、文件身份、名称、链接数和 namespace 状态，再按子到父顺序执行必要的 Delete/Close。旧日志中的 numeric HANDLE 只作为来源证据，不能被恢复进程采用。已发布的文件、替换对象、多链接对象、外部持有对象和身份不明对象继续保持可审计的 pending/ambiguous 状态。
+
+participant preparation 绑定原始 resource preparation 和来源记录摘要，避免把完整历史复制到一个 CCJ frame。若 predecessor participant 已有匹配的 Verified terminal proof，successor 直接重建已完成 participant，不重新 pin 已经被前 worker 删除的父目录，也不重复 Delete。若 predecessor 有未确认的 native Intent/Result，则 successor 保持 blocked/unknown，等待独立裁决，不能把未知效果解释成 NotSubmitted 或成功。
+
+HostServer 在 recovery claim 发布后启动 file tree coordinator，worker retry 队列继续协调 pending participant。participant coordinator 的状态只表示各 participant 的独立状态；即使所有 native participant 已完成，也不能因此关闭原 root、结束全部 producer session 或归档来源日志。
+
+## 验证证据
+
+Windows Release 构建通过：
+
+```text
+cmake --build build/root --config Release --target chast-control-cleanup-receive-recovery-test chast-service -j 4
+```
+
+定向回归 `chast-control-cleanup-receive-recovery-test.exe --file-adjudication-tests` 通过，覆盖：
+
+- payload、sidecar、root/subdirectory、receiver、borrow 和 barrier 的 participant discovery；
+- native participant 的 child-to-parent 顺序和 barrier pending；
+- 同一 claim 重建时复用 durable preparation；
+- 前 worker 创建并处理 claim 后退出，successor worker 重建 participant；
+- successor 不重复 native Delete，也不使用 predecessor 的 HANDLE；
+- replacement、hard link、外部句柄、权限撤销、Intent/Result/Close/Verify 确认丢失和 CFO6 source recovery。
+
+CTest 最终结果：`control_cleanup_adjudication` 与 `control_cleanup_file_adjudication` **2/2 通过，80.10 秒**。构建保留工程已有的 MSVC `LNK4098` 默认库冲突警告；本轮没有新增编译错误。测试输出保存在本地 `test-temp/file-tree-recovery-full-final2-20261208.log`，该目录是本地证据，不作为提交内容。
+
+## 尚未完成
+
+receiver participant 目前只能在已有 receive history、payload/sidecar participant 终态满足条件时建立独立 terminal proof，还没有接入真实接收、发布、剪贴板公开可见性和完整 receiver 生命周期。lifetime barrier 仍要求独立的原始退出证明，因此会安全地保持 pending。borrow 的完整 predecessor terminal proof 重用和最终 barrier verify 也未完成。
+
+participant 全部完成后，原事务仍缺少最终 disposition、全部 session/producer 退役、recovery claim 关闭、unknown effect 最终协调、签名回执确认后的归档和压缩约束。输入、BlockInput、壁纸、电源、媒体、录制、helper、显示和连接等资源也没有接入同等完整的 participant recovery。
+
+真实 Windows 服务验收仍待执行：SYSTEM worker、SCM 启动/重启、worker 崩溃接管、跨 logon SID、注销/登录、会话切换、writer lock、客户端断线后的持久查询、另一 SID 接管拒绝、容量和日志增长。H01 缺正式发布证书和签名构建，不能用测试签名替代；H02 精确显示恢复和 C03 历史查看端退出继续后置。
+
+## 后续计划
+
+1. 接入真实 receiver/publication terminal proof 和独立 barrier exit proof，补确认丢失、未知效果和 successor 再次崩溃测试。
+2. 在所有 ClipboardStaging participant 终态成立后，实现原 root 的最终 disposition、participant/session 退役、claim 关闭及来源归档前的持久确认约束。
+3. 将同一恢复模型扩展到其他 Windows native resources，并为每类资源保留独立身份核对、Intent/Result/unknown effect 和 terminal proof。
+4. 在 Windows service worker 上完成 SYSTEM/SCM、跨 SID、重启、会话切换、容量和长时运行验收，再评估是否开放默认生产持久恢复入口。
+5. 接入签名回执、服务端幂等确认、绑定/UI 和离线重试；之后推进 H02 精确重建及全部源事务归档，C03 最后处理。
+
+结论：本轮完成了 ClipboardStaging/file tree participant recovery 的可验证阶段，但 S04 整体、正式 Windows 验收和产品发布仍未完成。

@@ -24,7 +24,8 @@ class ControlCleanupFileAdjudication : public std::enable_shared_from_this<Contr
 public:
     static std::shared_ptr<ControlCleanupFileAdjudication> allocate(
         std::shared_ptr<ControlCleanupAdjudicationClaim>, std::shared_ptr<HostSecurity>,
-        std::shared_ptr<const ControlCleanupFileHistory>, std::function<int64_t()> clock, std::string*);
+        std::shared_ptr<const ControlCleanupFileHistory>, std::function<int64_t()> clock, std::string*,
+        uint64_t durable_resource = 0, std::vector<uint8_t> inherited_terminal = {});
     ~ControlCleanupFileAdjudication();
     ControlCleanupFileAdjudication(const ControlCleanupFileAdjudication&) = delete;
     ControlCleanupFileAdjudication& operator=(const ControlCleanupFileAdjudication&) = delete;
