@@ -7,6 +7,9 @@
 #include "chast/control_cleanup_file.h"
 #include "chast/control_cleanup_directory.h"
 #include "chast/control_cleanup_file_history.h"
+#include "chast/control_cleanup_source.h"
+#include "chast/control_cleanup_file_access.h"
+#include "chast/control_cleanup_file_access_scope.h"
 #include <openssl/sha.h>
 #include <algorithm>
 #include <map>
@@ -88,7 +91,38 @@ bool borrow(const Bytes& b, DirectoryBorrowBinding& p) {
     p.process = r.process(); p.root.handle = r.num(); p.root.identity = r.id(); p.path = r.path();
     Bytes out; return r.done() && encode_directory_borrow_binding(p, out, nullptr) && out == b;
 }
+FileAccessIdentity access_identity(Reader& r) {
+    FileAccessIdentity p; p.token = r.num(); p.authentication = r.num(); p.modified = r.num(); p.expires = static_cast<int64_t>(r.num());
+    p.type = static_cast<uint32_t>(r.num(4)); p.impersonation = static_cast<uint32_t>(r.num(4));
+    p.groups = static_cast<uint32_t>(r.num(4)); p.privileges = static_cast<uint32_t>(r.num(4)); p.session = static_cast<uint32_t>(r.num(4)); p.sid = r.str(); return p;
+}
+bool access_borrow(const Bytes& b, FileAccessBorrowBinding& p) {
+    if (!tagged(b, "CAB1")) return false;
+    Reader r{b, 4}; p.object = r.str(); p.owner = r.str(); p.call.resource = r.num(); p.call.object = r.str(); p.handle = r.num(); p.identity = access_identity(r);
+    Bytes canonical; return r.done() && encode_file_access_borrow(p, canonical, nullptr) && canonical == b;
+}
+bool access_scope(const Bytes& b, FileAccessScopePreparation& p) {
+    if (!tagged(b, "CXS1")) return false;
+    Reader r{b, 4}; p.binding.resource = r.num(); p.binding.object = r.str(); p.binding.restore_resource = r.num(); p.binding.restore_object = r.str();
+    p.binding.mode = static_cast<FileAccessScopeMode>(r.num(1)); if (!access_borrow(r.blob(), p.binding.borrow)) return false;
+    p.thread.process = r.process(); p.thread.id = static_cast<uint32_t>(r.num(4)); p.thread.created = r.num();
+    Bytes canonical; return r.done() && encode_file_access_scope_preparation(p, canonical, nullptr) && canonical == b;
+}
+bool source_binding(const Bytes& b, FileSourceBinding& p) {
+    if (!tagged(b, "CSB1")) return false;
+    Reader r{b, 4}; p.resource = r.num(); p.object = r.str(); p.file_resource = r.num(); p.file_object = r.str();
+    p.request.transfer_id = static_cast<uint32_t>(r.num(4)); p.request.generation = r.str(); p.request.final_leaf = r.path();
+    if (!access_scope(r.blob(), p.access)) return false;
+    p.barrier.resource = r.num(); p.barrier.object = r.str();
+    Bytes canonical; return r.done() && encode_file_source_binding(p, canonical, nullptr) && canonical == b;
+}
 bool file_preparation(const Bytes& b, ControlCleanupResourceKind kind, FileObjectPreparation& p) {
+    if (tagged(b, "CFO6")) {
+        Reader r{b, 4}; const auto original = r.blob(4); FileSourceBinding source;
+        if (!source_binding(r.blob(), source) || !r.done() || tagged(original, "CFO6") || !file_preparation(original, kind, p)) return false;
+        p.source_binding = std::move(source);
+        Bytes canonical; return encode_control_cleanup_file_preparation(p, kind, canonical, nullptr) && canonical == b;
+    }
     if (b.size() < 4 || !std::equal(b.begin(), b.begin() + 3, "CFO") || b[3] < '1' || b[3] > '5') return false;
     Reader r{b, 4}; if (r.num() != 16 + static_cast<uint8_t>(kind)) return false;
     p.object_id = r.str(); bool has_borrow = b[3] == '2'; const bool has_barrier = b[3] >= '3';
@@ -535,6 +569,109 @@ bool native_file_facts(const ControlCleanupResourceHistory& h, const FileObjectP
     facts.unknown |= h.resource().effect_pending;
     return true;
 }
+bool source_dependencies(Lineage& tree, const ControlCleanupResourceHistory& file, const FileObjectPreparation& prep,
+    std::vector<std::shared_ptr<const ControlCleanupResourceHistory>>& histories) {
+    if (!prep.source_binding) return true;
+    const auto& b = *prep.source_binding; const auto& scope = b.access.binding;
+    if (b.file_resource != file.resource_id() || b.file_object != prep.object_id || b.request.final_leaf != prep.leaf ||
+        b.access.thread.process != prep.process || !prep.cleanup_barrier || b.barrier != *prep.cleanup_barrier) return false;
+    const auto logical = tree.get(b.resource), access_scope_history = tree.get(scope.resource), restore = tree.get(scope.restore_resource), barrier = tree.get(b.barrier.resource);
+    Bytes binding_bytes, scope_bytes;
+    if (!encode_file_source_binding(b, binding_bytes, nullptr) || !encode_file_access_scope_preparation(b.access, scope_bytes, nullptr)) return false;
+    Bytes expected{'C','S','P','2'}; hash(expected, binding_bytes); expected.insert(expected.end(), binding_bytes.begin(), binding_bytes.end());
+    if (!logical || !access_scope_history || !restore || !barrier || logical->resource().prepared != expected ||
+        access_scope_history->resource().prepared != scope_bytes || !prepared_at(*logical) || prepared_at(*logical) >= prepared_at(file) ||
+        !tree.member(b.barrier, b.resource, b.object, 5, prepared_at(*logical)) ||
+        !tree.member(b.barrier, scope.resource, scope.object, 4, prepared_at(*access_scope_history))) return false;
+    const auto& restore_bytes = restore->resource().prepared;
+    if (!tagged(restore_bytes, "CXP1")) return false;
+    Reader restoration{restore_bytes, 4}; if (restoration.array<32>() != digest(scope_bytes)) return false;
+    restoration.num(); const auto no_token = restoration.num(1); access_identity(restoration);
+    if (!restoration.done() || no_token > 1 || !prepared_at(*restore) || prepared_at(*restore) >= prepared_at(file)) return false;
+    std::shared_ptr<const ControlCleanupResourceHistory> token;
+    for (const auto& session : tree.source->sessions()) if (session.context == file.context()) for (const auto& r : session.resources) {
+        if (!tagged(r.prepared, "CAO1")) continue;
+        Reader origin{r.prepared, 4}; FileAccessPreparation p; p.object = origin.str(); p.process = origin.process();
+        const auto supplied = origin.num(1); p.supplied = supplied == 1; p.source = origin.num(); Bytes canonical;
+        if (!origin.done() || supplied > 1 || !encode_file_access_preparation(p, canonical, nullptr) || canonical != r.prepared) return false;
+        if (p.object != scope.borrow.owner) continue;
+        if (token || p.process != prep.process || p.supplied != (scope.mode == FileAccessScopeMode::Impersonation)) return false;
+        token = tree.get(r.id);
+    }
+    if (!token || prepared_at(*token) >= prepared_at(*access_scope_history)) return false;
+    FileAccessIntent borrow_intent{scope.borrow.owner, 0, scope.borrow.handle, FileAccessApi::Borrow, false, scope.borrow};
+    std::vector<Pair> token_calls; if (!pairs(*token, token_calls)) return false;
+    bool borrowed = false;
+    for (const auto& p : token_calls) {
+        if (!tagged(p.intent->data, "CAI1") && !tagged(p.intent->data, "CAI2")) return false;
+        Reader i{p.intent->data, 4}; const auto object = i.str(); const auto sequence = i.num(); const auto api = i.num(1);
+        const auto handle = i.num(); const auto cleanup = i.num(1);
+        if (object != scope.borrow.owner || sequence != p.intent->effect_sequence || cleanup > 1) return false;
+        if (api != static_cast<uint8_t>(FileAccessApi::Borrow)) continue;
+        FileAccessBorrowBinding binding; if (!access_borrow(i.blob(), binding) || !i.done()) return false;
+        if (binding != scope.borrow) continue;
+        borrow_intent.sequence = sequence; Bytes canonical;
+        if (handle != scope.borrow.handle || cleanup || !encode_file_access_intent(borrow_intent, canonical, nullptr) || canonical != p.intent->data ||
+            !p.result || p.result->sequence >= prepared_at(*access_scope_history)) return false;
+        Reader r{p.result->data, 4}; FileAccessResult result; result.sequence = r.num(); result.api = static_cast<FileAccessApi>(r.num(1));
+        result.executed = static_cast<uint8_t>(r.num(1)); result.handle = r.num();
+        for (auto& value : result.values) value = static_cast<uint32_t>(r.num(4));
+        for (auto& value : result.errors) value = static_cast<uint32_t>(r.num(4));
+        result.required = static_cast<uint32_t>(r.num(4)); result.returned = static_cast<uint32_t>(r.num(4)); result.identity = access_identity(r);
+        FileAccessBorrowBinding returned; if (!access_borrow(r.blob(), returned)) return false; result.borrow = returned; result.exit_evidence = r.blob();
+        if (!r.done() || !encode_file_access_result(result, canonical, nullptr) || canonical != p.result->data || result.sequence != sequence ||
+            result.api != FileAccessApi::Borrow || !result.values[0] || returned != scope.borrow) return false;
+        borrowed = true;
+    }
+    if (!borrowed) return false;
+    std::vector<Pair> calls, native; if (!pairs(*logical, calls) || !pairs(file, native)) return false;
+    uint64_t hashed = 0, position = 0; Digest prefix{}; bool bound = false, started = false, finished = false;
+    for (const auto& p : calls) {
+        if (!tagged(p.intent->data, "CSI2")) return false;
+        Reader i{p.intent->data, 4}; FileSourceIntent intent; intent.object = i.str(); intent.sequence = i.num();
+        intent.api = static_cast<FileSourceApi>(i.num(1)); const auto cleanup = i.num(1); intent.cleanup = cleanup == 1;
+        intent.native_sequence = i.num(); intent.handle = i.num(); intent.offset = i.num(); intent.requested = static_cast<uint32_t>(i.num(4)); Bytes canonical;
+        if (!i.done() || cleanup > 1 || intent.object != b.object || intent.sequence != p.intent->effect_sequence ||
+            !encode_file_source_intent(intent, canonical, nullptr) || canonical != p.intent->data) return false;
+        if (p.not_submitted || !p.result) continue;
+        if (!tagged(p.result->data, "CSR2")) return false;
+        Reader r{p.result->data, 4}; const auto sequence = r.num(); const auto api = r.num(1); const auto success = r.num(1), eof = r.num(1);
+        const auto count = r.num(), actual_hashed = r.num(), actual_position = r.num(); const auto actual_prefix = r.array<32>(); const auto evidence = r.blob(); const auto error = r.str();
+        if (!r.done() || sequence != intent.sequence || api != static_cast<uint8_t>(intent.api) || success > 1 || eof > 1 || count > kFileObjectChunk ||
+            actual_hashed > kMaxFileTransferBytes || actual_position > kMaxFileTransferBytes || error.size() > 1024 || error.find('\0') != std::string::npos) return false;
+        if (!evidence.empty()) {
+            Reader n{evidence}; const auto native_sequence = n.num(), handle = n.num(), native_api = n.num(1), offset = n.num(), length = n.num(), pos = n.num();
+            const auto requested = n.num(4), transferred = n.num(4), submitted = n.num(1), observed = n.num(1), acknowledged = n.num(1), succeeded = n.num(1);
+            const auto identity = n.id(); const auto preparation = n.array<32>(); n.array<32>(); const auto intent_hash = n.array<32>(), result_hash = n.array<32>();
+            const auto original = std::find_if(native.begin(), native.end(), [&](const auto& p) { return p.intent->effect_sequence == native_sequence; });
+            FileObjectIntent original_intent; FileObjectResult original_result;
+            if (!n.done() || original == native.end() || !::chast::intent(original->intent->data, original_intent) || handle == 0 ||
+                preparation != digest(file.resource().prepared) || intent_hash != digest(original->intent->data) || native_api != static_cast<uint8_t>(original_intent.api) ||
+                (intent.api != FileSourceApi::Bind && (native_sequence != intent.native_sequence || offset != intent.offset || requested != intent.requested)) ||
+                requested > kFileObjectChunk || transferred > requested || submitted > 1 || observed > 1 || acknowledged > 1 || succeeded > 1 ||
+                pos != actual_position || length > INT64_MAX) return false;
+            if (observed) {
+                if (original->result) {
+                    if (result_hash != digest(original->result->data) || !::chast::result(original->result->data, original_result) ||
+                        handle != original_result.handle || (original_intent.api == FileObjectApi::QueryIdentity && identity != original_result.identity)) return false;
+                } else if (success || acknowledged || !submitted || result_hash == digest({}) || handle != original_intent.handle) return false;
+            } else if (original->result || result_hash != digest({})) return false;
+            if (success && (!submitted || !observed || !acknowledged || !succeeded)) return false;
+        } else if (success && (intent.api == FileSourceApi::Bind || intent.api == FileSourceApi::Read || intent.api == FileSourceApi::HashChunk || intent.api == FileSourceApi::Seek)) return false;
+        if (!success) continue;
+        switch (intent.api) {
+        case FileSourceApi::Bind: if (bound || started || position || actual_position || actual_hashed) return false; bound = true; break;
+        case FileSourceApi::HashStart: if (!bound || started || actual_hashed || actual_position) return false; started = true; break;
+        case FileSourceApi::HashChunk: if (!started || finished || intent.offset != position || actual_hashed != hashed + count || actual_position != position + count || bool(eof) != (count == 0)) return false; break;
+        case FileSourceApi::HashFinish: if (!started || finished || actual_hashed != hashed || actual_prefix != prefix) return false; finished = true; break;
+        case FileSourceApi::Read: if (!finished || intent.offset != position || actual_position != position + count || actual_hashed != hashed || actual_prefix != prefix) return false; break;
+        case FileSourceApi::Seek: if (actual_position != intent.offset || actual_hashed != hashed || actual_prefix != prefix) return false; break;
+        case FileSourceApi::Release: if (actual_hashed != hashed || actual_position != position || actual_prefix != prefix) return false; break;
+        }
+        hashed = actual_hashed; position = actual_position; prefix = actual_prefix;
+    }
+    histories = {logical, token, access_scope_history, restore, barrier}; return true;
+}
 }
 struct ControlCleanupFileHistory::Impl {
     std::shared_ptr<const ControlCleanupRecoveryLineage> lineage;
@@ -542,6 +679,9 @@ struct ControlCleanupFileHistory::Impl {
     FileObjectPreparation preparation;
     std::vector<DirectoryIdentity> parents;
     NativeFileFacts facts;
+    std::vector<std::shared_ptr<const ControlCleanupResourceHistory>> sources;
+    bool directory = false;
+    std::vector<DirectoryChildRef> children;
     Bytes proof;
 };
 ControlCleanupFileHistory::ControlCleanupFileHistory(std::shared_ptr<const Impl> p) : impl_(std::move(p)) {}
@@ -581,6 +721,8 @@ std::shared_ptr<const ControlCleanupFileHistory> ControlCleanupFileHistory::read
     } else for (const auto& a : p->preparation.anchors) p->parents.push_back(a.identity);
     if (p->parents.empty() || p->parents.size() > 64 || !native_file_facts(h, p->preparation, p->facts))
         return reject("native file has ambiguous original handles/results or parent identities");
+    if (!source_dependencies(tree, h, p->preparation, p->sources))
+        return reject("original source reader/token/scope/restoration/lifetime histories are inconsistent");
     p->facts.names.insert(p->facts.names.begin(), p->preparation.leaf);
     // All relevant recovery aliases are inspected even when their old offer
     // binding cannot authorize a resumed checkpoint (for example CRQ2).
@@ -613,6 +755,77 @@ std::shared_ptr<const ControlCleanupFileHistory> ControlCleanupFileHistory::read
     Bytes names; number(names, p->facts.names.size());
     for (const auto& name : p->facts.names) { number(names, name.size(), 2); for (auto c : name) number(names, c, 2); }
     hash(p->proof, names);
+    if (!p->sources.empty()) { p->proof[3] = '2'; number(p->proof, p->sources.size()); for (const auto& source : p->sources) { number(p->proof, source->resource_id()); hash(p->proof, source->resource().prepared); } }
+    return std::shared_ptr<const ControlCleanupFileHistory>(new const ControlCleanupFileHistory(std::move(p)));
+}
+std::shared_ptr<const ControlCleanupFileHistory> ControlCleanupFileHistory::read_directory(
+    std::shared_ptr<const ControlCleanupRecoveryLineage> lineage, const std::string& session, uint64_t resource, std::string* error) {
+    if (error) error->clear();
+    auto reject = [&](const char* why) -> std::shared_ptr<const ControlCleanupFileHistory> { fail(error, why); return {}; };
+    if (!lineage || std::none_of(lineage->sessions().begin(), lineage->sessions().end(), [&](const auto* s) { return s->context.session_id == session; }))
+        return reject("directory is outside the complete original source transaction");
+    auto p = std::make_shared<Impl>(); p->lineage = std::move(lineage); p->directory = true;
+    p->original = p->lineage->source()->resource_history(session, resource, error); if (!p->original) return {};
+    const auto& h = *p->original; DirectoryPreparation prep;
+    if (!directory_preparation(h.resource().prepared, prep, h.resource().kind) || prep.process != DirectoryProcess{h.context().process_id,
+        h.context().os_session_id, h.context().process_created, h.context().store.owner_sid}) return reject("directory has a foreign original preparation/process");
+    const std::shared_ptr<ControlCleanupJournal> unused; Lineage tree{unused, h, {}, {}, p->lineage->source(), h.resource().kind};
+    if (prep.cleanup_barrier && !tree.member(*prep.cleanup_barrier, resource, prep.object_id, 1, prepared_at(h)))
+        return reject("directory has no acknowledged original lifetime member");
+    if (prep.borrowed_parent && (!prep.cleanup_barrier || !tree.parent(*prep.borrowed_parent, *prep.cleanup_barrier, prepared_at(h))))
+        return reject("directory has an incomplete original parent borrow/lifetime chain");
+    std::function<bool(const DirectoryPreparation&, unsigned)> parents = [&](const auto& origin, unsigned depth) {
+        if (depth >= 64) return false;
+        if (!origin.borrowed_parent) { for (const auto& a : origin.anchors) p->parents.push_back(a.identity); return true; }
+        const auto prior = tree.get(origin.borrowed_parent->parent_resource); DirectoryPreparation parent;
+        if (!prior || !directory_preparation(prior->resource().prepared, parent, h.resource().kind) || !parents(parent, depth + 1)) return false;
+        p->parents.push_back(origin.borrowed_parent->root.identity); return true;
+    };
+    if (!parents(prep, 0) || p->parents.empty() || p->parents.size() > 64) return reject("directory lacks its complete original parent identities");
+    p->preparation.object_id = prep.object_id; p->preparation.process = prep.process; p->preparation.mode = FileObjectMode::Temporary;
+    p->preparation.parent = prep.parent; p->preparation.leaf = prep.leaf;
+    p->preparation.cleanup_barrier = prep.cleanup_barrier; p->facts.names.push_back(prep.leaf);
+    std::vector<Pair> calls; if (!pairs(h, calls)) return reject("directory has inconsistent original call pairing");
+    uint64_t root = 0; const auto parent_handle = prep.borrowed_parent ? prep.borrowed_parent->root.handle : prep.anchors.back().handle;
+    for (const auto& call : calls) {
+        DirectoryIntent i; DirectoryResult r;
+        if (!directory_intent(call.intent->data, i) || i.object_id != prep.object_id || i.sequence != call.intent->effect_sequence)
+            return reject("directory intent has another original owner");
+        if (call.not_submitted) continue;
+        if (!call.result) { p->facts.unknown = true; continue; }
+        if (!directory_result(call.result->data, r) || r.api != i.api || r.sequence != i.sequence)
+            return reject("directory original return changed its API identity");
+        if (i.api == DirectoryApi::Create) {
+            if (root || i.handle != parent_handle) return reject("directory create reused an original root");
+            if (nt_ok(r.values[0]) && nt_ok(r.io_status)) {
+                if (r.information != 2 || !r.handle || r.handle == parent_handle) return reject("directory create lacks its actual new root");
+                root = r.handle;
+            } else if (r.handle) return reject("directory creation has an ambiguous original handle");
+        } else if (i.api == DirectoryApi::QueryIdentity) {
+            if (!root || i.handle != root || r.handle != root) return reject("directory identity query has another original root");
+            if (r.values[0] && r.values[1]) {
+                if (!r.identity.created || r.identity.file_id == std::array<uint8_t, 16>{} || !(r.identity.attributes & 0x10) ||
+                    (r.identity.attributes & 0x400) || (p->facts.known && !p->facts.id.same_object(r.identity))) return reject("directory identity changed");
+                p->facts.id = r.identity; p->facts.known = true;
+            }
+        } else if (i.api == DirectoryApi::CloseRoot && r.values[0]) root = 0;
+    }
+    p->facts.unknown |= h.resource().effect_pending;
+    for (const auto* owner : p->lineage->sessions()) if (owner->context == h.context()) for (const auto& child : owner->resources) {
+        if (!tagged(child.prepared, "CLP1")) continue;
+        Reader wrapper{child.prepared, 4}; DirectoryBorrowBinding b;
+        if (!borrow(wrapper.blob(), b) || !wrapper.done()) return reject("directory child has a noncanonical original borrow");
+        if (b.parent_resource != resource) continue;
+        if (b.parent_object != prep.object_id || b.process != prep.process || (p->facts.known && !b.root.identity.same_object(p->facts.id)) ||
+            std::any_of(p->children.begin(), p->children.end(), [&](const auto& prior) { return prior.resource == b.child.resource || prior.object == b.child.object; }))
+            return reject("directory child replaced its original parent or sibling identity");
+        p->children.push_back(b.child);
+    }
+    p->proof = {'C','D','H','1'}; hash(p->proof, p->lineage->evidence()); text(p->proof, session); number(p->proof, resource);
+    hash(p->proof, h.resource().prepared); number(p->proof, p->facts.known, 1); number(p->proof, p->facts.unknown, 1); ::chast::identity(p->proof, p->facts.id);
+    Bytes parents_and_children; for (const auto& parent : p->parents) ::chast::identity(parents_and_children, parent);
+    for (const auto& child : p->children) { number(parents_and_children, child.resource); text(parents_and_children, child.object); number(parents_and_children, static_cast<uint8_t>(child.kind), 1); }
+    hash(p->proof, parents_and_children);
     return std::shared_ptr<const ControlCleanupFileHistory>(new const ControlCleanupFileHistory(std::move(p)));
 }
 const std::shared_ptr<const ControlCleanupRecoveryLineage>& ControlCleanupFileHistory::lineage() const { return impl_->lineage; }
@@ -624,6 +837,9 @@ bool ControlCleanupFileHistory::identity_known() const { return impl_->facts.kno
 bool ControlCleanupFileHistory::unknown_effects() const { return impl_->facts.unknown; }
 bool ControlCleanupFileHistory::publication_attempted() const { return impl_->facts.publication; }
 const std::vector<std::wstring>& ControlCleanupFileHistory::names() const { return impl_->facts.names; }
+const std::vector<std::shared_ptr<const ControlCleanupResourceHistory>>& ControlCleanupFileHistory::source_resources() const { return impl_->sources; }
+bool ControlCleanupFileHistory::directory() const { return impl_->directory; }
+const std::vector<DirectoryChildRef>& ControlCleanupFileHistory::children() const { return impl_->children; }
 const Bytes& ControlCleanupFileHistory::evidence() const { return impl_->proof; }
 }
 

@@ -104,7 +104,7 @@ struct ControlCleanupFileAdjudication::Impl {
             HANDLE h = nullptr; IO_STATUS_BLOCK io{};
             const ACCESS_MASK access = FILE_READ_ATTRIBUTES | SYNCHRONIZE | (temporary_file_object(history->preparation().mode) ? DELETE : 0);
             const auto status = open(&h, access, &attr, &io, nullptr, FILE_ATTRIBUTE_NORMAL, 0, FILE_OPEN,
-                FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT, nullptr, 0);
+                FILE_SYNCHRONOUS_IO_NONALERT | (history->directory() ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE) | FILE_OPEN_REPARSE_POINT, nullptr, 0);
             r.values[0] = static_cast<uint32_t>(status); r.errors[0] = status >= 0 ? 0 : status_error(status); r.handle = h ? bits(h) : 0;
             r.io_status = static_cast<uint32_t>(io.Status); r.information = io.Information;
         } else if (api == Api::Query) {
@@ -173,7 +173,7 @@ struct ControlCleanupFileAdjudication::Impl {
             if (!r.queried) return fail(e, "actual recorded file identity cannot be queried");
             if (!r.named && !call(Api::Name, r.handle, i, false, false, e)) return false;
             if (!r.named) return fail(e, "actual recorded file name escaped its pinned original parent");
-            if (!history->identity_known() || (r.id.same_object(history->identity()) && !plain(r.id, false))) ++ambiguous;
+            if (!history->identity_known() || (r.id.same_object(history->identity()) && !plain(r.id, history->directory()))) ++ambiguous;
             else if (r.id.same_object(history->identity())) { ++owned; matched = i; matched_identity = r.id; }
             else ++foreign;
         }
@@ -243,6 +243,15 @@ bool ControlCleanupFileAdjudication::dispose(std::string* e) {
     if (e) e->clear();
     const bool ok = [&] {
     if (p.cleaned || p.retiring) return fail(e, "actual file adjudicator ordinary admission is closed");
+    if (p.history->directory()) {
+        std::lock_guard resources(p.claim->resources_mutex_);
+        for (const auto& child : p.history->children()) {
+            const auto original = p.history->lineage()->source()->resource_history(p.history->original().context().session_id, child.resource, nullptr);
+            if (!original || (original->resource().disposition != ControlCleanupDisposition::Verified &&
+                !p.claim->resolved_resources_.contains({original->context().session_id, child.resource})))
+                return fail(e, "original directory child has not completed its independent actual disposition and cleanup");
+        }
+    }
     if (!p.inspect(e)) return false;
     if (p.resolved) return true;
     if (p.state == ControlCleanupFileNamespace::Absent) { p.resolved = true; return true; }
@@ -290,7 +299,10 @@ bool ControlCleanupFileAdjudication::cleanup(std::string* e) {
     if (impl_->cleaned) return true; impl_->retiring = true;
     const bool done = impl_->finish(e); impl_->error = done || !e ? "" : *e;
     if (done) {
-        { std::lock_guard resources(impl_->claim->resources_mutex_); impl_->claim->files_.erase({impl_->history->original().context().session_id, impl_->history->original().resource_id()}); }
+        { std::lock_guard resources(impl_->claim->resources_mutex_);
+          const auto original = std::make_pair(impl_->history->original().context().session_id, impl_->history->original().resource_id());
+          if (impl_->resolved) impl_->claim->resolved_resources_.emplace(original, impl_->proof);
+          impl_->claim->files_.erase(original); }
         impl_->retained.reset();
     }
     return done;

@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <winioctl.h>
 #include "chast/control_cleanup_admission.h"
+#include "chast/control_cleanup_file_history.h"
 #include "chast/file_transfer.h"
 #include "chast/machine_state_security.h"
 #include "test_workdir.h"
@@ -163,6 +164,13 @@ void basic(bool fake, size_t length) {
     check(f.reader->seek(offset, &f.error) && f.reader->read(read.data(), read.size(), got, &f.error) && got == std::min<size_t>(length - offset, kFileObjectChunk) &&
         std::equal(read.begin(), read.begin() + got, bytes.begin() + offset) && f.count(FileObjectApi::Open) == 1,
         "resume reads use the exact hashed source handle and publish only confirmed original bytes");
+    const auto snapshot = f.journal->store_history(&f.error);
+    const auto lineage = ControlCleanupRecoveryLineage::read(snapshot, f.context.session_id, &f.error);
+    const auto reconstructed = ControlCleanupFileHistory::read(lineage, f.context.session_id, f.file_record->resource_id(), &f.error);
+    if (!reconstructed) std::printf("     source history: %s\n", f.error.c_str());
+    check(reconstructed && reconstructed->preparation().source_binding == f.source_record->binding() &&
+        reconstructed->source_resources().size() == 5 && reconstructed->identity_known() && !reconstructed->unknown_effects(),
+        "CFO6 reconstructs its exact reader, native source, token, thread restoration and lifetime histories without adopting handles");
     HANDLE writer = CreateFileW(f.path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
     check(writer == INVALID_HANDLE_VALUE, "the original source refuses concurrent writes while its hash/read handle is held"); if (writer != INVALID_HANDLE_VALUE) CloseHandle(writer);
     const auto renamed = f.path.wstring() + L".renamed";

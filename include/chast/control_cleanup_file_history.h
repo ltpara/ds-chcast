@@ -13,6 +13,8 @@ class ControlCleanupFileHistory {
 public:
     static std::shared_ptr<const ControlCleanupFileHistory> read(
         std::shared_ptr<const ControlCleanupRecoveryLineage>, const std::string& session, uint64_t resource, std::string*);
+    static std::shared_ptr<const ControlCleanupFileHistory> read_directory(
+        std::shared_ptr<const ControlCleanupRecoveryLineage>, const std::string& session, uint64_t resource, std::string*);
     ControlCleanupFileHistory(const ControlCleanupFileHistory&) = delete;
     ControlCleanupFileHistory& operator=(const ControlCleanupFileHistory&) = delete;
     const std::shared_ptr<const ControlCleanupRecoveryLineage>& lineage() const;
@@ -26,6 +28,11 @@ public:
     // Every original/participant native publication name for this same file,
     // including lost result ACKs. The preparation's temporary name is first.
     const std::vector<std::wstring>& names() const;
+    // CFO6's separately prepared reader, token, thread scope, restoration and
+    // lifetime histories at the same sealed source point. Handles are evidence.
+    const std::vector<std::shared_ptr<const ControlCleanupResourceHistory>>& source_resources() const;
+    bool directory() const;
+    const std::vector<DirectoryChildRef>& children() const;
     const std::vector<uint8_t>& evidence() const;
 };
 }

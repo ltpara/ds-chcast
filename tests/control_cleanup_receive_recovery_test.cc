@@ -15,6 +15,7 @@
 #include "clipboard_stub.h"
 #include "control_cleanup_receive_fixture.h"
 #include "access_ticket_vector.h"
+#include "../src/host/file_send_source.h"
 #include <type_traits>
 
 namespace {
@@ -558,6 +559,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-lineage") return produce_lineage(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-adjudication") return produce_adjudication(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-native-file") return produce_native_file(argv[2], _wtoi(argv[3])) ? 0 : 2;
+    if (argc == 4 && std::wstring(argv[1]) == L"--produce-native-source") return produce_native_source(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 5 && std::wstring(argv[1]) == L"--produce-host") {
         const auto host = std::filesystem::path(argv[3]).u8string(), fingerprint = std::filesystem::path(argv[4]).u8string();
         return produce(argv[2], {std::string(host.begin(), host.end()), std::string(fingerprint.begin(), fingerprint.end()), {}}) ? 0 : 2;
@@ -584,7 +586,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (argc == 2 && std::wstring(argv[1]) == L"--file-adjudication-tests") {
         native_file_disposition(); native_file_publication(); native_file_refusals(); native_file_confirmation_faults();
-        native_file_preservation_and_absence(); native_file_cleanup_and_revocation_faults(); return failures ? 1 : 0;
+        native_file_preservation_and_absence(); native_file_cleanup_and_revocation_faults(); native_directory_disposition(); native_source_reconstruction(); return failures ? 1 : 0;
     }
     if (argc == 2 && std::wstring(argv[1]) == L"--resume-tests") {
         resumed_file(); resume_authority_and_changes(); resume_requires_clean_predecessor(); concurrent_resume_claims(); resume_claim_faults(); resume_return_faults(); resumed_effect_faults(); return failures ? 1 : 0;

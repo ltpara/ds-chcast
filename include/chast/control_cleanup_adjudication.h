@@ -2,6 +2,7 @@
 #include "chast/control_cleanup_recovery_lineage.h"
 #include <mutex>
 #include <set>
+#include <map>
 
 namespace chast {
 class HostSecurity;
@@ -45,6 +46,9 @@ class ControlCleanupAdjudicationClaim {
     std::mutex resources_mutex_;
     uint64_t next_resource_ = 65;
     std::set<std::pair<std::string, uint64_t>> files_;
+    // Only actual adjudication owners can publish an independently resolved
+    // and closed child here. Original API evidence remains immutable.
+    std::map<std::pair<std::string, uint64_t>, std::vector<uint8_t>> resolved_resources_;
     ControlCleanupAdjudicationClaim() = default;
 public:
     static constexpr uint64_t resource_id = 64;

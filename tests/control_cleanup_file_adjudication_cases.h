@@ -28,6 +28,21 @@ bool produce_native_file(const std::filesystem::path& base, unsigned mode) {
     }
     ExitProcess(0);
 }
+bool produce_native_source(const std::filesystem::path& base, unsigned mode) {
+    bool armed = false; ControlCleanupJournalOptions options;
+    options.write_checkpoint = [&](auto point) { if (armed && point == ControlCleanupWritePoint::Written) { armed = false; return false; } return true; };
+    chast_test_receive::Fixture f(options, base / "producer"); if (!f.admission) return false;
+    const auto path = f.resources / "departed-source.bin"; { std::ofstream out(path, std::ios::binary); out << payload; }
+    auto task = std::make_shared<FileSendCleanup>(79, "departed-source.bin"); std::string error;
+    auto reader = open_durable_file_source(f.admission, task, path, {}, &error, {}, {}, [&](const auto& i) -> std::optional<FileObjectResult> {
+        if (mode && i.api == FileObjectApi::Read) armed = true; return {};
+    });
+    if (!reader) return false;
+    uint64_t size = 0; std::array<uint8_t, 32> digest{};
+    const bool hashed = reader->hash(size, digest, &error);
+    if (mode ? hashed : !hashed || size != payload.size()) return false;
+    ExitProcess(0);
+}
 struct NativeAdjudicationFixture : AdjudicationFixture {
     std::shared_ptr<const ControlCleanupFileHistory> history;
     std::shared_ptr<ControlCleanupAdjudicationClaim> claim;
@@ -206,5 +221,67 @@ void native_file_cleanup_and_revocation_faults() {
         check(!owner->dispose(&f.error) && std::filesystem::exists(f.file()) && !owner->status().delete_accepted && !f.error.empty(),
             "current authorization is required both before Delete Intent and again after its durable acknowledgment");
         check(owner->cleanup(&f.error) && owner->status().cleaned && f.original_intact(), "revocation still permits this retained owner's independent Close and exact NotSubmitted evidence");
+    }
+}
+
+void native_directory_disposition() {
+    NativeAdjudicationFixture f;
+    if (!f.ready_native()) { check(false, "departed directory tree has a complete actual source"); return; }
+    const auto lineage = f.request.producers->lineage(); const auto session = lineage->original().context.session_id;
+    std::vector<std::shared_ptr<const ControlCleanupFileHistory>> directories, files;
+    for (const auto& resource : lineage->original().resources) {
+        const auto& prepared = resource.prepared;
+        if (prepared.size() < 4) continue;
+        if (std::equal(prepared.begin(), prepared.begin() + 3, "CDA")) {
+            const auto history = ControlCleanupFileHistory::read_directory(lineage, session, resource.id, &f.error);
+            if (!history) std::printf("directory source: %s\n", f.error.c_str());
+            check(history && history->directory() && history->identity_known(), "original directory reconstructs its own parent/child/lifetime identities");
+            if (history) directories.push_back(history);
+        } else if (std::equal(prepared.begin(), prepared.begin() + 3, "CFO")) {
+            const auto history = ControlCleanupFileHistory::read(lineage, session, resource.id, &f.error);
+            if (history) files.push_back(history);
+        }
+    }
+    check(directories.size() == 2 && files.size() == 2, "complete directory recovery retains root, child, payload and sidecar");
+    if (directories.empty()) return;
+    std::sort(directories.begin(), directories.end(), [](const auto& a, const auto& b) { return a->parent_chain().size() > b->parent_chain().size(); });
+    const auto root = directories.back();
+    auto parent = ControlCleanupFileAdjudication::allocate(f.claim, f.security, root, [] { return now; }, &f.error);
+    check(parent && !parent->dispose(&f.error) && !parent->status().delete_accepted && !parent->status().inspected,
+        "parent disposition is refused before opening until every original child has independent cleanup");
+    if (parent) check(parent->cleanup(&f.error), "unused parent owner independently retires while child recovery remains available");
+    for (const auto& history : files) {
+        auto file = ControlCleanupFileAdjudication::allocate(f.claim, f.security, history, [] { return now; }, &f.error);
+        check(file && file->dispose(&f.error) && file->cleanup(&f.error), "each original payload/sidecar independently resolves and closes before its parent");
+    }
+    for (const auto& history : directories) {
+        const auto path = std::filesystem::path(history->preparation().parent) / history->preparation().leaf;
+        auto directory = ControlCleanupFileAdjudication::allocate(f.claim, f.security, history, [] { return now; }, &f.error);
+        const bool disposed = directory && directory->dispose(&f.error);
+        if (!disposed) std::printf("directory disposition: %s\n", f.error.c_str());
+        check(disposed && directory->status().delete_accepted && !std::filesystem::exists(path) && directory->cleanup(&f.error),
+            "new directory owner verifies actual identity and empty namespace in child-to-parent order");
+    }
+    check(f.original_intact(), "directory cleanup preserves every original API result, unknown effect and source transaction");
+}
+
+void native_source_reconstruction() {
+    for (unsigned mode : {0u, 1u}) {
+        NativeAdjudicationFixture f; DWORD code = 99;
+        if (!f.child.launch(L"--produce-native-source \"" + f.scratch.base.wstring() + L"\" " + std::to_wstring(mode)) ||
+            WaitForSingleObject(f.child.value.hProcess, 15000) != WAIT_OBJECT_0 || !GetExitCodeProcess(f.child.value.hProcess, &code) || code || !f.source()) {
+            std::printf("departed source: %s\n", f.error.c_str()); check(false, "actual departed CFO6 producer reconstructs"); continue;
+        }
+        const auto lineage = f.request.producers->lineage(); uint64_t resource = 0;
+        for (const auto& r : lineage->original().resources) if (r.prepared.size() >= 4 && std::equal(r.prepared.begin(), r.prepared.begin() + 4, "CFO6")) resource = r.id;
+        f.history = ControlCleanupFileHistory::read(lineage, lineage->original().context.session_id, resource, &f.error);
+        if (!f.history) std::printf("CFO6 reconstruction: %s\n", f.error.c_str());
+        check(f.history && f.history->source_resources().size() == 5 && f.history->preparation().source_binding &&
+            f.history->unknown_effects() == (mode != 0), "departed source retains exact reader/token/thread/lifetime and unknown native outcomes");
+        if (!f.history) continue;
+        const auto grant = f.grant("departed-source-recovery"); f.claim = f.request.journal->claim_adjudication(*f.security, grant, now, &f.error);
+        auto owner = f.owner(); const auto path = std::filesystem::path(f.history->preparation().parent) / f.history->preparation().leaf;
+        check(owner && owner->dispose(&f.error) && owner->cleanup(&f.error) && std::filesystem::exists(path) && f.original_intact(),
+            "new actual source owner verifies and preserves the file without replaying old reads or adopting old token handles");
     }
 }
