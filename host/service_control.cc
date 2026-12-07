@@ -385,6 +385,14 @@ struct ServiceControlServer::Impl {
         out.text(registered.device_id); out.text(info.fingerprint); out.number(static_cast<uint32_t>(info.auth_mode));
         out.number(info.password_configured); out.number(info.two_factor_enabled);
         out.number(registered.enabled); out.number(host->durable_cleanup_retained());
+        const auto recovery = host->durable_cleanup_recovery_status();
+        out.number(recovery.pending_lineages); out.number(recovery.pending_sessions);
+        out.number(recovery.pending_resources); out.number(recovery.pending_effects);
+        out.number(recovery.abandoned_resources); out.number(recovery.journal_available);
+        out.number(recovery.scan_complete); out.number(recovery.producer_observation_complete);
+        out.number(recovery.all_producers_exited);
+        out.number(recovery.recovery_ready); out.number(recovery.has_unknown_effect);
+        out.number(recovery.has_pid_reuse); out.text(recovery.error);
         const auto viewers = host->viewers();
         out.number(viewers.size());
         for (const auto& viewer : viewers) {
@@ -562,6 +570,19 @@ struct ServiceControlClient::Impl {
         info.password_configured = in.number() != 0; info.two_factor_enabled = in.number() != 0;
         info.registration_enabled = in.number() != 0;
         info.durable_cleanup_retained = static_cast<size_t>(in.number());
+        info.durable_cleanup_pending_lineages = static_cast<size_t>(in.number());
+        info.durable_cleanup_pending_sessions = static_cast<size_t>(in.number());
+        info.durable_cleanup_pending_resources = static_cast<size_t>(in.number());
+        info.durable_cleanup_pending_effects = static_cast<size_t>(in.number());
+        info.durable_cleanup_abandoned_resources = static_cast<size_t>(in.number());
+        info.durable_cleanup_journal_available = in.number() != 0;
+        info.durable_cleanup_scan_complete = in.number() != 0;
+        info.durable_cleanup_producer_observation_complete = in.number() != 0;
+        info.durable_cleanup_producers_exited = in.number() != 0;
+        info.durable_cleanup_recovery_ready = in.number() != 0;
+        info.durable_cleanup_unknown_effect = in.number() != 0;
+        info.durable_cleanup_pid_reuse = in.number() != 0;
+        info.durable_cleanup_recovery_error = in.text();
         std::vector<HostViewer> active;
         auto count = in.number();
         if (count > 8) return false;

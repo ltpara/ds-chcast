@@ -3,6 +3,26 @@
 #include "chast/control_cleanup_producer_exit.h"
 
 namespace chast {
+// Read-only worker status for unfinished durable cleanup transactions. The
+// counts describe the validated journal snapshot; readiness is only a signal
+// that the later authorization/claim path may be attempted.
+struct ControlCleanupRecoveryStatus {
+    size_t retained_owners = 0;
+    size_t pending_lineages = 0;
+    size_t pending_sessions = 0;
+    size_t pending_resources = 0;
+    size_t pending_effects = 0;
+    size_t abandoned_resources = 0;
+    bool journal_available = false;
+    bool scan_complete = false;
+    bool producer_observation_complete = true;
+    bool all_producers_exited = false;
+    bool recovery_ready = false;
+    bool has_unknown_effect = false;
+    bool has_pid_reuse = false;
+    std::string error;
+};
+
 // Complete source scope for one original transaction and every recovery
 // participant. Includes all resource kinds and unknown effects, independent
 // of checkpoint availability or CRQ2/CRQ3/CRQ5 binding completeness.

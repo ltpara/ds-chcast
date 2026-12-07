@@ -714,6 +714,7 @@ public:
     // the retry against its own retained owners and durable coordinator.
     bool request_cleanup_retry();
     size_t durable_cleanup_retained() const;
+    ControlCleanupRecoveryStatus durable_cleanup_recovery_status() const;
     // All ID-based actions fail for a departed connection. They never choose
     // another viewer, including a subsequent viewer on a sequential listener.
     bool set_permissions(uint64_t connection_id, PermissionMask permissions);

@@ -39,7 +39,8 @@ broker 现在是可验证的受保护请求入口，仍不是完整恢复协调�
 
 ## 下一步
 
-1. 在独立 SYSTEM 服务和交互用户环境运行 broker，验证 SCM 启动、worker 崩溃重启、服务重启、会话切换、writer lock、响应丢失和另一 SID 接管拒绝。
-2. 将恢复 claim、participant 接管和异常 journal 裁决接入 broker；每个恢复资源必须保留独立的实际身份、Intent、Result、未知效果和终态证据。
-3. 补完整 ClipboardStaging/HostServer 持久资源树、签名回执、服务端确认、绑定/UI，再评估是否开放默认生产恢复入口。
-4. S04 闭环后继续 H02 虚拟显示精确恢复，并把 C03 历史查看端退出问题留在最后处理。
+1. 先使用 worker 的[只读恢复扫描状态](control-role-recovery-scan-2026-12-08.md)作为受保护 recovery request 的输入，恢复 claim 仍由 worker 自己创建和复核。
+2. 在独立 SYSTEM 服务和交互用户环境运行 broker，验证 SCM 启动、worker 崩溃重启、服务重启、会话切换、writer lock、响应丢失和另一 SID 接管拒绝。
+3. 将恢复 claim、participant 接管和异常 journal 裁决接入 broker；每个恢复资源必须保留独立的实际身份、Intent、Result、未知效果和终态证据。
+4. 补完整 ClipboardStaging/HostServer 持久资源树、签名回执、服务端确认、绑定/UI，再评估是否开放默认生产恢复入口。
+5. S04 闭环后继续 H02 虚拟显示精确恢复，并把 C03 历史查看端退出问题留在最后处理。

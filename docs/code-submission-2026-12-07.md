@@ -10,6 +10,7 @@
 - 原文件完整父链/相关发布名称、新实际句柄的身份与 namespace 核查、暂存文件处置、确认丢失协调和独立收尾。
 - 配套测试、阶段记录、当前台账及[未完成工作清单](unfinished-work-2026-12-07.md)。
 - Windows service worker 的机器清理目录 provisioning、受保护目录校验、实际 host identity factory，以及生产接线边界文档。
+- worker 只读恢复扫描状态、service broker 状态字段和空 journal/live owner 回归。
 
 ## 本轮提交
 
@@ -30,3 +31,6 @@
 早期阶段文档中的“未提交、未推送”描述是对应阶段写入时的工作区状态，按历史快照理解；本记录及分支实际 Git 历史用于核对当前提交。未完成工作仍以[当前清单](unfinished-work-2026-12-07.md)为准：原目录/列表和其余资源的最终裁决、原事务终态/退役、签名回执/服务端确认/归档、完整生产树、受限 broker、跨 SID 恢复、绑定/UI 和 H02 仍待，C03 最后。
 
 本轮提交 ID：`cd16a1b`（`feat(control): wire machine cleanup producer`）、`3c4b7b1`（`feat(control): add authenticated cleanup broker`）、`e4ea81b`（`docs: record cleanup broker progress`）和 `3527d3c`（`test(control): cover broker failure paths`）。新增提交补充了 10 项原始 Windows broker 异常路径断言及 `control-role-broker-2026-12-08.md`。前述提交已通过 `http://127.0.0.1:10808` 推送；本页补记需在本次文档提交后再次推送。
+本轮提交 ID：`cd16a1b`（`feat(control): wire machine cleanup producer`）、`3c4b7b1`（`feat(control): add authenticated cleanup broker`）、`e4ea81b`（`docs: record cleanup broker progress`）、`3527d3c`（`test(control): cover broker failure paths`）和 `26a34b0`（`docs: record broker failure coverage`）。本次恢复扫描实现和文档将在下一提交中补充；此前提交已通过 `http://127.0.0.1:10808` 推送，本次提交完成后仍需再次推送。
+
+本次恢复扫描验证：Release `chast-control-cleanup-admission-test`、`chast-host-parity-test`、`chast-service` 构建通过；`control_cleanup_admission` **1/1（34.23 秒）**，最终 `host_parity` **1/1（219.01 秒）**通过。该阶段只读重建恢复状态，不创建 claim，不执行真实资源恢复。

@@ -11,6 +11,7 @@
 #include "chast/control_cleanup_barrier.h"
 #include "chast/control_cleanup_receive.h"
 #include "chast/control_cleanup_source.h"
+#include "chast/control_cleanup_recovery_lineage.h"
 #include "chast/quic.h"
 #include <functional>
 #include <memory>
@@ -93,6 +94,11 @@ public:
     QuicAdmissionResult prepare(const ControlCleanupContext&, bool input);
     void retry();
     size_t retained() const;
+    // Read-only reconstruction of unfinished durable transactions. The scan
+    // never creates a claim, changes a journal frame, or invokes a resource
+    // backend. A producer observation may report "not ready" when the exact
+    // original process is still alive or its exit cannot be proved.
+    ControlCleanupRecoveryStatus recovery_status() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

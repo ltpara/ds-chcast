@@ -70,6 +70,22 @@ void test_aborted_handshake() {
     check(admission->begin_cleanup().ok() && admission->observe_cleanup(input(), transport()).ok() &&
         f.journal->sequence() == sequence, "duplicate retirement observations do not create duplicate journal transitions");
 }
+void test_recovery_status_is_read_only() {
+    Fixture f; if (!f.journal) { check(false, "recovery status fixture opened"); return; }
+    ControlCleanupCoordinator coordinator(f.journal);
+    const auto before = coordinator.recovery_status();
+    check(before.journal_available && before.scan_complete && before.pending_lineages == 0 &&
+        before.pending_sessions == 0 && before.pending_resources == 0 &&
+        before.producer_observation_complete && before.all_producers_exited &&
+        !before.recovery_ready && f.journal->sequence() == 0,
+        "empty durable store reports a complete read-only scan without creating recovery work");
+    const auto prepared = coordinator.prepare(f.context, false);
+    const auto during = coordinator.recovery_status();
+    check(prepared.error.ok() && during.journal_available && during.scan_complete &&
+        during.retained_owners == 1 && during.pending_lineages == 0 &&
+        !during.recovery_ready && f.journal->sessions().size() == 1,
+        "an owner retained by the live coordinator is excluded from restart recovery status");
+}
 void test_preparation_publication_failures() {
     for (const int at : {1, 2, 3, 8, 13, 14}) {
         for (const auto point : {ControlCleanupWritePoint::Staged, ControlCleanupWritePoint::Published}) {
@@ -697,7 +713,7 @@ void test_directory_factory_and_retirement() {
 }
 int main() {
     std::cout << std::unitbuf;
-    test_aborted_handshake(); test_preparation_publication_failures(); test_application_start_failure();
+    test_aborted_handshake(); test_recovery_status_is_read_only(); test_preparation_publication_failures(); test_application_start_failure();
     test_uncertain_input_retirement(); test_retained_backend_proofs(); test_old_owner_is_not_adopted();
     test_typed_power_cannot_use_scope_proof(); test_typed_power_preparation_and_retirement_race();
     test_typed_power_factory_identity(); test_power_contexts_are_independent();

@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <atomic>
 
@@ -912,6 +913,9 @@ struct ControlCleanupCoordinator::Impl {
     bool stopping = false;
     std::vector<std::shared_ptr<ControlCleanupAdmission>> owners;
     std::thread worker;
+    mutable bool recovery_status_cached = false;
+    mutable std::chrono::steady_clock::time_point recovery_status_at{};
+    mutable ControlCleanupRecoveryStatus recovery_status_value;
 };
 ControlCleanupCoordinator::ControlCleanupCoordinator(std::shared_ptr<ControlCleanupJournal> journal)
     : impl_(std::make_unique<Impl>()) {
@@ -952,6 +956,7 @@ QuicAdmissionResult ControlCleanupCoordinator::prepare(const ControlCleanupConte
     state->journal = impl_->journal; state->context = context;
     auto owner = std::shared_ptr<ControlCleanupAdmission>(new ControlCleanupAdmission(std::move(state)));
     impl_->owners.push_back(owner); // retain before the first disk write
+    impl_->recovery_status_cached = false;
     Error prepared = Error::success();
     try { prepared = owner->prepare(input); }
     catch (...) { prepared = failure("durable admission allocation or preparation failed"); }
@@ -963,6 +968,100 @@ void ControlCleanupCoordinator::retry() {
     for (const auto& owner : owners) { try { owner->retry(); } catch (...) {} }
     std::lock_guard lock(impl_->mutex);
     std::erase_if(impl_->owners, [](const auto& owner) { return owner->verified(); });
+    impl_->recovery_status_cached = false;
 }
 size_t ControlCleanupCoordinator::retained() const { std::lock_guard lock(impl_->mutex); return impl_->owners.size(); }
+ControlCleanupRecoveryStatus ControlCleanupCoordinator::recovery_status() const {
+    ControlCleanupRecoveryStatus result;
+    std::set<std::string> retained_sessions;
+    {
+        std::lock_guard lock(impl_->mutex);
+        const auto now = std::chrono::steady_clock::now();
+        if (impl_->recovery_status_cached && now - impl_->recovery_status_at < std::chrono::seconds(1))
+            return impl_->recovery_status_value;
+        result.retained_owners = impl_->owners.size();
+        for (const auto& owner : impl_->owners) {
+            if (owner) retained_sessions.insert(owner->context().session_id);
+        }
+    }
+    if (!impl_->journal) {
+        result.error = "trusted cleanup journal is unavailable";
+        return result;
+    }
+    std::string error;
+    const auto history = impl_->journal->store_history(&error);
+    if (!history) {
+        result.error = error.empty() ? "trusted cleanup journal history is unavailable" : error;
+        return result;
+    }
+    result.journal_available = true;
+    bool scan_ok = true;
+    std::set<std::string> roots;
+    size_t outstanding_sessions = 0;
+    for (const auto& session : history->sessions()) {
+        if (session.outstanding()) ++outstanding_sessions;
+        if (session.recovery_root.empty()) roots.insert(session.context.session_id);
+    }
+    const auto remember_error = [&](const std::string& value) {
+        if (result.error.empty()) result.error = value;
+    };
+    bool all_exited = true;
+    bool observed_lineage = false;
+    for (const auto& session : history->sessions()) {
+        if (!session.outstanding() || !session.recovery_root.empty() ||
+            retained_sessions.contains(session.context.session_id)) continue;
+        observed_lineage = true;
+        ++result.pending_lineages;
+        std::string lineage_error;
+        const auto lineage = ControlCleanupRecoveryLineage::read(
+            history, session.context.session_id, &lineage_error);
+        if (!lineage) {
+            scan_ok = false;
+            remember_error(lineage_error.empty() ? "durable recovery lineage cannot be reconstructed" : lineage_error);
+            continue;
+        }
+        result.pending_sessions += lineage->sessions().size();
+        result.pending_resources += lineage->resource_count();
+        result.pending_effects += lineage->pending_effects();
+        result.abandoned_resources += lineage->abandoned_resources();
+        result.has_unknown_effect = result.has_unknown_effect || lineage->pending_effects() != 0;
+        std::string producer_error;
+        const auto producers = ControlCleanupRecoveryProducerSet::observe(lineage, &producer_error);
+        if (!producers) {
+            result.producer_observation_complete = false;
+            all_exited = false;
+            remember_error(producer_error.empty() ? "one or more original producers have no confirmed exit evidence" : producer_error);
+            continue;
+        }
+        for (const auto& exit : producers->exits()) {
+            if (exit->outcome() == ControlCleanupProducerExit::Outcome::PidReused)
+                result.has_pid_reuse = true;
+        }
+        // observe() only returns a producer set after every exact process in
+        // this lineage has a confirmed termination observation.
+    }
+    // A participant with a non-empty root must be covered by the root scan.
+    // Treat an orphaned fence as an incomplete scan instead of presenting a
+    // partial status that could be mistaken for a recoverable transaction.
+    for (const auto& session : history->sessions()) {
+        if (session.outstanding() && !session.recovery_root.empty() &&
+            !roots.contains(session.recovery_root)) {
+            scan_ok = false;
+            remember_error("durable recovery participant refers to a missing original root");
+        }
+    }
+    if (!observed_lineage) all_exited = true;
+    result.all_producers_exited = all_exited;
+    result.scan_complete = scan_ok;
+    result.recovery_ready = result.scan_complete && result.pending_lineages != 0 &&
+        result.producer_observation_complete && result.all_producers_exited;
+    {
+        std::lock_guard lock(impl_->mutex);
+        result.retained_owners = impl_->owners.size();
+        impl_->recovery_status_value = result;
+        impl_->recovery_status_at = std::chrono::steady_clock::now();
+        impl_->recovery_status_cached = true;
+    }
+    return result;
+}
 } // namespace chast

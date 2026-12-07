@@ -2110,6 +2110,15 @@ size_t HostServer::durable_cleanup_retained() const {
     return cleanup_coordinator_ ? cleanup_coordinator_->retained() : 0;
 }
 
+ControlCleanupRecoveryStatus HostServer::durable_cleanup_recovery_status() const {
+    if (!cleanup_coordinator_) {
+        ControlCleanupRecoveryStatus result;
+        result.error = "trusted cleanup coordinator is unavailable";
+        return result;
+    }
+    return cleanup_coordinator_->recovery_status();
+}
+
 void HostServer::record_block_input_cleanup(bool pending) {
     if (!cleanup_connection_id_) return;
     std::lock_guard lock(cleanup_ledger_->mutex);
