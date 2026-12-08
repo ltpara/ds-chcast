@@ -55,9 +55,11 @@ parent-borrow participant 改用 `CBE3` proof，在原 `CLP1` preparation 和每
 
 ## Successor logical terminal validation
 
-后续审查发现 receive/barrier predecessor 终态也必须经过与 borrow 相同的来源核验。`CTRE4`/`CTE4` 含实际 producer-exit observation：successor 的 observer 身份和可观察退出状态集合会变化或扩展，因此不能要求重算后的完整字节与前代逐字节相同，也不能忽略前代终态。现在 successor 先核对稳定 preparation、source 与 child proof；对 `CTRE4` 校验原 receiver 身份、history、children 和允许的退出结局，对 `CTE4` 校验已有退出 session 是当前 lineage 的有序前缀、退出结局合法、其余来源/child proof 完全一致。通过后在新 claim 中复用前代 terminal proof 的原字节。`CTRE3`/`CTE3` 仅在精确内容匹配时兼容。
+后续审查发现 receive/barrier predecessor 终态也必须经过与 borrow 相同的来源核验。首版 successor 比较放宽了 `CTRE4`/`CTE4` 中退出状态/摘要字段；复审后关闭该兼容路径：旧 `CTRE4`/`CTE4` 只允许逐字节精确复用，不能在字段不同的情况下跳过退出证据。
 
-新增真实 departed-worker 回归：验证前代 receive、barrier 和 borrow proof 可在 successor 中逐字节复用，且不重复 Delete；另外分别构造 receive/barrier preparation 冲突及 preparation 正确但 terminal proof 伪造的前代，后继必须保持 blocked/pending。Release `chast-control-cleanup-receive-recovery-test` 与 `chast-service` 构建成功，`--adjudication-tests` 全部通过；CTest `control_cleanup_file_adjudication` **1/1（69.72 秒）**通过。MSVC `LNK4098` 默认库冲突警告仍存在；本次未执行全量 CTest、Go/Flutter、真实 SYSTEM/SCM 或物理剪贴板验收。
+新格式 `CTRE5`/`CTE5` 保存 `CPE1` 退出观察中稳定的原进程 PID/创建时间/OS session、NTSTATUS、查询到的创建/退出时间及 wait 结果（不包含会随观察者变化的字段）。successor 解析旧 proof 的每项观察，要求原身份匹配 sealed lineage，退出结局及 OS 查询结果组合符合 Exited/PID-reused/Absent 语义，并逐字节核验剩余 source/history/child proof；barrier 中旧退出 session 必须是当前 source exit 列表的有序前缀。只有这些校验成功才逐字节复用 predecessor proof。`CTRE3`/`CTE3` 也只在 proof 本身精确一致时兼容。
+
+新增真实 departed-worker 回归：验证前代 receive、barrier 和 borrow proof 可在 successor 中逐字节复用，且不重复 Delete；另外分别构造 receive/barrier preparation 冲突，以及 preparation 正确但 CPE1 退出状态组合伪造的前代，后继必须保持 blocked/pending。Release `chast-control-cleanup-receive-recovery-test` 与 `chast-service` 构建成功，`--adjudication-tests` 全部通过；CTRE5/CTE5 代码迭代的 CTest `control_cleanup_file_adjudication` **1/1（69.28 秒）**通过。MSVC `LNK4098` 默认库冲突警告仍存在；本次未执行全量 CTest、Go/Flutter、真实 SYSTEM/SCM 或物理剪贴板验收。
 
 ## 已确认取消恢复
 

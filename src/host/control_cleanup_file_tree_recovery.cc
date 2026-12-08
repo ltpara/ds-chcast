@@ -20,6 +20,9 @@ void number(Bytes& out, uint64_t value, unsigned width = 8) {
 void text(Bytes& out, const std::string& value) {
     number(out, value.size(), 4); out.insert(out.end(), value.begin(), value.end());
 }
+void blob(Bytes& out, const Bytes& value) {
+    number(out, value.size(), 4); out.insert(out.end(), value.begin(), value.end());
+}
 void hash(Bytes& out, const Bytes& value) {
     std::array<uint8_t, 32> digest{};
     SHA256(value.data(), value.size(), digest.data());
@@ -34,51 +37,97 @@ bool tag5(const Bytes& value, const char* prefix) {
 bool tag3(const Bytes& value, const char* prefix) {
     return value.size() >= 3 && std::equal(value.begin(), value.begin() + 3, prefix);
 }
-bool terminal_outcome(uint8_t value) { return value >= 1 && value <= 3; }
 uint32_t u32_at(const Bytes& value, size_t offset) {
     return uint32_t(value[offset]) | (uint32_t(value[offset + 1]) << 8) |
         (uint32_t(value[offset + 2]) << 16) | (uint32_t(value[offset + 3]) << 24);
 }
-bool same_terminal_except_exit_observation(const Bytes& prior, const Bytes& expected, size_t exit_count) {
+bool read_text(const Bytes& value, size_t& offset, std::string& text_value) {
+    if (offset > value.size() || value.size() - offset < 4) return false;
+    const auto length = u32_at(value, offset); offset += 4;
+    if (length > value.size() - offset) return false;
+    text_value.assign(value.begin() + offset, value.begin() + offset + length); offset += length;
+    return true;
+}
+bool read_blob(const Bytes& value, size_t& offset, Bytes& blob_value) {
+    if (offset > value.size() || value.size() - offset < 4) return false;
+    const auto length = u32_at(value, offset); offset += 4;
+    if (length > value.size() - offset) return false;
+    blob_value.assign(value.begin() + offset, value.begin() + offset + length); offset += length;
+    return true;
+}
+uint64_t u64_at(const Bytes& value, size_t offset) {
+    uint64_t result = 0;
+    for (unsigned index = 0; index < 8; ++index) result |= uint64_t(value[offset + index]) << (8 * index);
+    return result;
+}
+bool valid_exit_observation(const Bytes& evidence, const ControlCleanupContext& original) {
+    if (evidence.size() != 45 || !tag(evidence, "CPE1") || evidence[4] < 1 || evidence[4] > 3 ||
+        u32_at(evidence, 5) != original.process_id || u64_at(evidence, 9) != original.process_created ||
+        u32_at(evidence, 17) != original.os_session_id) return false;
+    const auto outcome = evidence[4];
+    const auto status = u32_at(evidence, 21);
+    const auto queried_created = u64_at(evidence, 25);
+    const auto queried_exited = u64_at(evidence, 33);
+    const auto wait = u32_at(evidence, 41);
+    if (outcome == 1) return status == 0 && queried_created == original.process_created && queried_exited && wait == 0;
+    if (outcome == 2) return status == 0 && queried_created && queried_created != original.process_created && wait == UINT32_MAX;
+    return status == UINT32_C(0xc000000b) && !queried_created && !queried_exited && wait == UINT32_MAX;
+}
+Bytes exit_observation(const ControlCleanupProducerExit& exit) {
+    auto evidence = exit.evidence();
+    if (evidence.size() > 45) evidence.resize(45);
+    return evidence;
+}
+bool same_terminal_except_exit_observation(const Bytes& prior, const Bytes& expected,
+    const ControlCleanupRecoveryLineage& lineage) {
     if (prior == expected) return true;
-    if (tag5(prior, "CTRE4") && tag5(expected, "CTRE4")) {
-        if (prior.size() != expected.size() || prior.size() < 5 + 8 + 4 + 4 + 8 + 1 + 32 + 32) return false;
+    if ((tag5(prior, "CTRE4") && tag5(expected, "CTRE4")) || (tag(prior, "CTE4") && tag(expected, "CTE4"))) return false;
+    if (tag5(prior, "CTRE5") && tag5(expected, "CTRE5")) {
+        if (prior.size() < 5 + 8 + 4 + 4 + 4 + 8 + 4 + 45 || expected.size() < 5 + 8 + 4 + 4 + 4 + 8 + 4 + 45) return false;
         const size_t text_at = 5 + 8;
-        const auto text_size = u32_at(expected, text_at);
-        if (text_size > expected.size() - text_at - 4 || u32_at(prior, text_at) != text_size) return false;
-        const size_t outcome_at = text_at + 4 + text_size + 4 + 8;
-        const size_t exit_digest_at = outcome_at + 1 + 32;
-        if (exit_digest_at + 32 > expected.size() || !terminal_outcome(prior[outcome_at])) return false;
-        return std::equal(prior.begin(), prior.begin() + outcome_at, expected.begin()) &&
-            std::equal(prior.begin() + outcome_at + 1, prior.begin() + exit_digest_at, expected.begin() + outcome_at + 1) &&
-            std::equal(prior.begin() + exit_digest_at + 32, prior.end(), expected.begin() + exit_digest_at + 32);
+        size_t prior_at = text_at, expected_at = text_at;
+        std::string prior_session, expected_session;
+        if (!read_text(prior, prior_at, prior_session) || !read_text(expected, expected_at, expected_session) ||
+            prior_session != expected_session || prior_at + 12 > prior.size() || expected_at + 12 > expected.size() ||
+            !std::equal(prior.begin(), prior.begin() + prior_at + 12, expected.begin())) return false;
+        prior_at += 12; expected_at += 12;
+        Bytes prior_exit, expected_exit;
+        if (!read_blob(prior, prior_at, prior_exit) || !read_blob(expected, expected_at, expected_exit)) return false;
+        const auto original = std::find_if(lineage.sessions().begin(), lineage.sessions().end(), [&](const auto* session) {
+            return session->context.session_id == prior_session;
+        });
+        return original != lineage.sessions().end() && valid_exit_observation(prior_exit, (*original)->context) &&
+            valid_exit_observation(expected_exit, (*original)->context) &&
+            std::equal(prior.begin() + prior_at, prior.end(), expected.begin() + expected_at) &&
+            prior.size() - prior_at == expected.size() - expected_at;
     }
-    if (tag(prior, "CTE4") && tag(expected, "CTE4")) {
+    if (tag(prior, "CTE5") && tag(expected, "CTE5")) {
         constexpr size_t exits_at = 4 + 8 + 32 + 32;
-        if (prior.size() < exits_at + 4 || expected.size() < exits_at + 4 || exit_count > UINT32_MAX ||
-            u32_at(prior, exits_at) == 0 || u32_at(prior, exits_at) > exit_count || u32_at(expected, exits_at) != exit_count ||
+        if (prior.size() < exits_at + 4 || expected.size() < exits_at + 4 ||
+            u32_at(prior, exits_at) == 0 || u32_at(prior, exits_at) > u32_at(expected, exits_at) ||
             !std::equal(prior.begin(), prior.begin() + exits_at, expected.begin())) return false;
         const auto prior_exit_count = u32_at(prior, exits_at);
         size_t prior_at = exits_at + 4, expected_at = exits_at + 4;
-        for (size_t index = 0; index < exit_count; ++index) {
-            if (expected_at + 4 > expected.size() || (index < prior_exit_count && prior_at + 4 > prior.size())) return false;
-            const auto expected_size = u32_at(expected, expected_at);
-            if (expected_size > expected.size() - expected_at - 4) return false;
-            const size_t expected_text = expected_at + 4;
-            if (index < prior_exit_count) {
-                const auto prior_size = u32_at(prior, prior_at);
-                const size_t prior_text = prior_at + 4;
-                if (prior_size != expected_size || prior_size > prior.size() - prior_at - 4 ||
-                    !std::equal(prior.begin() + prior_text, prior.begin() + prior_text + prior_size,
-                        expected.begin() + expected_text)) return false;
-                prior_at = prior_text + prior_size;
-                if (prior_at + 33 > prior.size() || !terminal_outcome(prior[prior_at])) return false;
-                prior_at += 33;
-            }
-            expected_at = expected_text + expected_size;
-            if (expected_at + 33 > expected.size()) return false;
-            ++expected_at;
-            expected_at += 32;
+        for (size_t index = 0; index < prior_exit_count; ++index) {
+            std::string prior_session, expected_session;
+            Bytes prior_exit, expected_exit;
+            if (!read_text(prior, prior_at, prior_session) || !read_blob(prior, prior_at, prior_exit) ||
+                !read_text(expected, expected_at, expected_session) || !read_blob(expected, expected_at, expected_exit) ||
+                prior_session != expected_session) return false;
+            const auto original = std::find_if(lineage.sessions().begin(), lineage.sessions().end(), [&](const auto* session) {
+                return session->context.session_id == prior_session;
+            });
+            if (original == lineage.sessions().end() || !valid_exit_observation(prior_exit, (*original)->context) ||
+                !valid_exit_observation(expected_exit, (*original)->context)) return false;
+        }
+        for (uint32_t index = prior_exit_count; index < u32_at(expected, exits_at); ++index) {
+            std::string expected_session;
+            Bytes expected_exit;
+            if (!read_text(expected, expected_at, expected_session) || !read_blob(expected, expected_at, expected_exit)) return false;
+            const auto original = std::find_if(lineage.sessions().begin(), lineage.sessions().end(), [&](const auto* session) {
+                return session->context.session_id == expected_session;
+            });
+            if (original == lineage.sessions().end() || !valid_exit_observation(expected_exit, (*original)->context)) return false;
         }
         return std::equal(prior.begin() + prior_at, prior.end(), expected.begin() + expected_at) &&
             prior.size() - prior_at == expected.size() - expected_at;
@@ -147,15 +196,15 @@ struct ControlCleanupFileTreeRecovery::Impl {
         });
     }
     bool validate_predecessor_logical_terminal(uint64_t participant, const Bytes& preparation,
-        const Bytes& proof, const Bytes& legacy, size_t exit_count, Bytes* inherited_terminal, std::string* error) const {
+        const Bytes& proof, const Bytes& legacy, Bytes* inherited_terminal, std::string* error) const {
         for (const auto* prior : claim->lineage().sessions()) {
             for (const auto& resource : prior->resources) {
                 if (resource.id != participant) continue;
                 if (resource.prepared != preparation)
                     return fail(error, "predecessor logical participant preparation conflicts with the sealed source");
                 if (resource.disposition == ControlCleanupDisposition::Verified) {
-                    if (!same_terminal_except_exit_observation(resource.retirement_evidence, proof, exit_count) &&
-                        !same_terminal_except_exit_observation(resource.retirement_evidence, legacy, exit_count))
+                    if (!same_terminal_except_exit_observation(resource.retirement_evidence, proof, claim->lineage()) &&
+                        !same_terminal_except_exit_observation(resource.retirement_evidence, legacy, claim->lineage()))
                         return fail(error, "predecessor logical terminal proof conflicts with its exact source and child evidence");
                     if (inherited_terminal) *inherited_terminal = resource.retirement_evidence;
                 } else if (resource.disposition != ControlCleanupDisposition::Open || resource.effect_sequence ||
@@ -210,10 +259,10 @@ struct ControlCleanupFileTreeRecovery::Impl {
              original_exit->outcome() != ControlCleanupProducerExit::Outcome::PidReused &&
              original_exit->outcome() != ControlCleanupProducerExit::Outcome::Absent))
             return fail(error, "receive recovery lacks an exact original producer exit observation");
-        Bytes proof{'C','T','R','E','4'}; number(proof, slot.source_resource);
+        Bytes proof{'C','T','R','E','5'}; number(proof, slot.source_resource);
         text(proof, slot.receive->context().session_id); number(proof, slot.receive->context().process_id, 4);
-        number(proof, slot.receive->context().process_created); number(proof, static_cast<uint8_t>(original_exit->outcome()), 1);
-        hash(proof, slot.receive->evidence()); hash(proof, original_exit->evidence());
+        number(proof, slot.receive->context().process_created); blob(proof, exit_observation(*original_exit));
+        hash(proof, slot.receive->evidence());
         for (const auto& child : slots) if (child.source_resource == checkpoint.file_resource || child.source_resource == slot.receive->sidecar_resource()) {
             number(proof, child.source_resource); number(proof, child.participant_resource);
             if (child.native) hash(proof, child.native->evidence());
@@ -225,7 +274,7 @@ struct ControlCleanupFileTreeRecovery::Impl {
             if (child.native) hash(legacy, child.native->evidence());
         number(legacy, slot.receive->acknowledged_checkpoints()); number(legacy, slot.receive->final_digest_observed(), 1);
         Bytes inherited_terminal;
-        if (!validate_predecessor_logical_terminal(slot.participant_resource, preparation, proof, legacy, 1,
+        if (!validate_predecessor_logical_terminal(slot.participant_resource, preparation, proof, legacy,
             &inherited_terminal, error)) return false;
         if (saved->disposition == ControlCleanupDisposition::Verified) {
             if (saved->retirement_evidence != proof && saved->retirement_evidence != legacy)
@@ -320,10 +369,10 @@ struct ControlCleanupFileTreeRecovery::Impl {
                 else if (child.receive) hash(legacy, child.receive->evidence());
                 else if (child.logical_history) hash(legacy, child.logical_history->resource().retirement_evidence);
             }
-            Bytes proof{'C','T','E','4'}; number(proof, slot.source_resource); hash(proof, barrier->evidence()); hash(proof, barrier->terminal());
+            Bytes proof{'C','T','E','5'}; number(proof, slot.source_resource); hash(proof, barrier->evidence()); hash(proof, barrier->terminal());
             number(proof, exits.size(), 4);
             for (const auto& exit : exits) {
-                text(proof, exit->original().session_id); number(proof, static_cast<uint8_t>(exit->outcome()), 1); hash(proof, exit->evidence());
+                text(proof, exit->original().session_id); blob(proof, exit_observation(*exit));
             }
             for (const auto& child : slots) if (&child != &slot && child.terminal && child.resolved &&
                 (child.type == Slot::Type::File || child.type == Slot::Type::Directory ||
@@ -338,7 +387,7 @@ struct ControlCleanupFileTreeRecovery::Impl {
                 }
             }
             Bytes inherited_terminal;
-            if (!validate_predecessor_logical_terminal(slot.participant_resource, preparation, proof, legacy, exits.size(),
+            if (!validate_predecessor_logical_terminal(slot.participant_resource, preparation, proof, legacy,
                 &inherited_terminal, error)) return false;
             if (saved->disposition == ControlCleanupDisposition::Verified) {
                 if (saved->retirement_evidence != proof && saved->retirement_evidence != legacy)
@@ -384,8 +433,7 @@ struct ControlCleanupFileTreeRecovery::Impl {
         proof[3] = '3';
         hash(proof, source_key(*slot.logical_history, slot.type == Slot::Type::Borrow ? 5 : 4));
         for (const auto& child : slots) if (&child != &slot && child.native) hash(proof, child.native->evidence());
-        if (!validate_predecessor_logical_terminal(slot.participant_resource, preparation, proof, legacy, 0,
-            nullptr, error)) return false;
+        if (!validate_predecessor_logical_terminal(slot.participant_resource, preparation, proof, legacy, nullptr, error)) return false;
         if (saved->disposition == ControlCleanupDisposition::Verified) {
             if (saved->retirement_evidence != proof && saved->retirement_evidence != legacy)
                 return fail(error, "verified borrow participant proof conflicts with its exact source and native children");

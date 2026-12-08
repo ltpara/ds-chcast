@@ -12,6 +12,9 @@ void adjudication_hash(Bytes& output, const Bytes& value) {
     std::array<uint8_t, 32> digest{}; SHA256(value.data(), value.size(), digest.data());
     output.insert(output.end(), digest.begin(), digest.end());
 }
+Bytes adjudication_exit_observation(const ControlCleanupProducerExit& exit) {
+    Bytes evidence = exit.evidence(); if (evidence.size() > 45) evidence.resize(45); return evidence;
+}
 Bytes adjudication_logical_preparation(const ControlCleanupResourceHistory& source, uint64_t participant,
     uint8_t role, const char* magic) {
     Bytes source_key{'C','P','R','1'};
@@ -29,6 +32,36 @@ Bytes adjudication_logical_preparation(const ControlCleanupResourceHistory& sour
     adjudication_number(preparation, participant); adjudication_text(preparation, source.context().session_id);
     adjudication_number(preparation, source.resource_id()); adjudication_number(preparation, role);
     adjudication_hash(preparation, source_key); return preparation;
+}
+Bytes adjudication_invalid_exit_terminal(const ControlCleanupAdjudicationRequest& request,
+    const ControlCleanupSession& original, const ControlCleanupResource& source, uint8_t role, std::string* error) {
+    Bytes evidence;
+    if (role == 3) {
+        const auto receive = ControlCleanupReceiveHistory::read(request.journal, original.context.session_id,
+            source.id, 0, error);
+        if (!receive) return {};
+        for (const auto& exit : request.producers->exits()) if (exit && exit->original() == receive->context())
+            evidence = adjudication_exit_observation(*exit);
+        if (evidence.size() != 45) return {};
+        evidence[4] = 2;
+        Bytes terminal{'C','T','R','E','5'}; adjudication_number(terminal, source.id);
+        adjudication_text(terminal, receive->context().session_id);
+        adjudication_number(terminal, receive->context().process_id, 4); adjudication_number(terminal, receive->context().process_created);
+        adjudication_number(terminal, evidence.size(), 4); terminal.insert(terminal.end(), evidence.begin(), evidence.end());
+        adjudication_hash(terminal, receive->evidence()); return terminal;
+    }
+    const auto barrier = ControlCleanupBarrierHistory::read(request.producers->lineage()->source(),
+        original.context.session_id, source.id, error);
+    if (!barrier) return {};
+    for (const auto& exit : request.producers->exits()) if (exit && exit->original() == original.context)
+        evidence = adjudication_exit_observation(*exit);
+    if (evidence.size() != 45) return {};
+    evidence[4] = 2;
+    Bytes terminal{'C','T','E','5'}; adjudication_number(terminal, source.id);
+    adjudication_hash(terminal, barrier->evidence()); adjudication_hash(terminal, barrier->terminal());
+    adjudication_number(terminal, 1, 4); adjudication_text(terminal, original.context.session_id);
+    adjudication_number(terminal, evidence.size(), 4); terminal.insert(terminal.end(), evidence.begin(), evidence.end());
+    return terminal;
 }
 bool produce_adjudication_verified_receiver(const std::filesystem::path& base) {
     chast_test_receive::Fixture f({}, base / "producer");
@@ -233,9 +266,10 @@ bool produce_adjudication_bad_logical_participant(const std::filesystem::path& b
         lineage.original().context.session_id, source->id, role);
     auto preparation = adjudication_logical_preparation(*source_history, participant, role, role == 3 ? "CTR2" : "CBT2");
     if (bad_preparation) preparation = {'C','B','A','D',role};
-    const Bytes terminal{'C','B','A','D','-','t','e','r','m','i','n','a','l'};
+    const auto terminal = bad_preparation ? Bytes{'C','B','A','D','-','t','e','r','m','i','n','a','l'} :
+        adjudication_invalid_exit_terminal(f.request, lineage.original(), *source, role, &f.error);
     if (!claim || !f.request.journal->prepare_with_cleanup(claim->owner().session_id, participant,
-        ControlCleanupResourceKind::ClipboardStaging, preparation, 16, &f.error) ||
+        ControlCleanupResourceKind::ClipboardStaging, preparation, 16, &f.error) || terminal.empty() ||
         !f.request.journal->retire(claim->owner().session_id, participant, &f.error) ||
         !f.request.journal->verify(claim->owner().session_id, participant, terminal, &f.error)) {
         std::printf("logical participant predecessor setup: %s\n", f.error.c_str()); return false;
@@ -438,11 +472,10 @@ void adjudication_barrier_departed_producer_outcomes() {
             std::find_if(successor->resources.begin(), successor->resources.end(), [participant](const auto& value) { return value.id == participant; });
         const bool terminal = successor != owner.end() && resource != successor->resources.end() &&
             resource->disposition == ControlCleanupDisposition::Verified && resource->retirement_evidence.size() > 4 &&
-            std::equal(resource->retirement_evidence.begin(), resource->retirement_evidence.begin() + 4, "CTE4");
-        std::array<uint8_t, 32> exit_digest{};
-        if (observed) SHA256(observed->evidence().data(), observed->evidence().size(), exit_digest.data());
+            std::equal(resource->retirement_evidence.begin(), resource->retirement_evidence.begin() + 4, "CTE5");
+        const auto exit_observation = observed ? adjudication_exit_observation(*observed) : Bytes{};
         const bool bound = terminal && std::search(resource->retirement_evidence.begin(), resource->retirement_evidence.end(),
-            exit_digest.begin(), exit_digest.end()) != resource->retirement_evidence.end();
+            exit_observation.begin(), exit_observation.end()) != resource->retirement_evidence.end();
         const Bytes expected_terminal = terminal ? resource->retirement_evidence : Bytes{};
         check(observed && observed->outcome() == expected && complete && state.complete && state.pending == 0 && bound,
             "barrier recovery uses exact absent/PID-reused exit evidence even when the original barrier terminal was never persisted");
@@ -504,15 +537,13 @@ void adjudication_verified_receiver_successor() {
         std::find_if(successor->resources.begin(), successor->resources.end(), [participant](const auto& resource) { return resource.id == participant; });
     const auto saved_barrier = successor == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
         std::find_if(successor->resources.begin(), successor->resources.end(), [barrier_participant](const auto& resource) { return resource.id == barrier_participant; });
-    std::array<uint8_t, 32> exit_digest{};
-    if (!f.request.producers->exits().empty()) {
-        const auto& evidence = f.request.producers->exits().front()->evidence();
-        SHA256(evidence.data(), evidence.size(), exit_digest.data());
-    }
+    Bytes exit_observation;
+    for (const auto& exit : f.request.producers->exits()) if (exit && exit->original() == lineage.original().context)
+        exit_observation = adjudication_exit_observation(*exit);
     bool exit_bound = false;
     if (successor != sessions.end() && saved_barrier != successor->resources.end())
         exit_bound = std::search(saved_barrier->retirement_evidence.begin(), saved_barrier->retirement_evidence.end(),
-            exit_digest.begin(), exit_digest.end()) != saved_barrier->retirement_evidence.end();
+            exit_observation.begin(), exit_observation.end()) != saved_barrier->retirement_evidence.end();
     const Bytes receiver_terminal = successor != sessions.end() && saved != successor->resources.end() ? saved->retirement_evidence : Bytes{};
     if (!complete) {
         std::printf("verified receiver recovery pending=%zu blocked=%zu error=%s detail=%s\n",
@@ -530,7 +561,7 @@ void adjudication_verified_receiver_successor() {
         saved->disposition == ControlCleanupDisposition::Verified && saved->prepared.size() >= 4 &&
         std::equal(saved->prepared.begin(), saved->prepared.begin() + 4, "CTR2") &&
         saved_barrier != successor->resources.end() && saved_barrier->disposition == ControlCleanupDisposition::Verified &&
-        saved_barrier->retirement_evidence.size() > 4 && std::equal(saved_barrier->retirement_evidence.begin(), saved_barrier->retirement_evidence.begin() + 4, "CTE4") && exit_bound,
+        saved_barrier->retirement_evidence.size() > 4 && std::equal(saved_barrier->retirement_evidence.begin(), saved_barrier->retirement_evidence.begin() + 4, "CTE5") && exit_bound,
         "successor recovery terminalizes the receiver and barrier from independently confirmed receiver and producer exit evidence");
     std::string rebuild_error;
     const auto rebuilt = claim ? ControlCleanupFileTreeRecovery::allocate(claim, f.security, [] { return now; }, &rebuild_error) : nullptr;
@@ -576,15 +607,15 @@ void adjudication_open_receiver_recovery() {
     }) : current.end();
     const auto saved = successor == current.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
         std::find_if(successor->resources.begin(), successor->resources.end(), [participant](const auto& resource) { return resource.id == participant; });
-    std::array<uint8_t, 32> exit_digest{};
+    Bytes exit_observation;
     for (const auto& exit : f.request.producers->exits()) if (exit && exit->original() == history->context())
-        SHA256(exit->evidence().data(), exit->evidence().size(), exit_digest.data());
+        exit_observation = adjudication_exit_observation(*exit);
     if (!complete) std::printf("open receiver recovery pending=%zu blocked=%zu error=%s detail=%s\n",
         state.pending, state.blocked, state.error.c_str(), tree_error.c_str());
     check(tree && complete && state.complete && state.pending == 0 && state.cleaned >= state.native_participants &&
         successor != current.end() && saved != successor->resources.end() && saved->disposition == ControlCleanupDisposition::Verified &&
-        saved->retirement_evidence.size() > 4 && std::equal(saved->retirement_evidence.begin(), saved->retirement_evidence.begin() + 4, "CTRE4") &&
-        std::search(saved->retirement_evidence.begin(), saved->retirement_evidence.end(), exit_digest.begin(), exit_digest.end()) != saved->retirement_evidence.end(),
+        saved->retirement_evidence.size() > 4 && std::equal(saved->retirement_evidence.begin(), saved->retirement_evidence.begin() + 4, "CTRE5") &&
+        std::search(saved->retirement_evidence.begin(), saved->retirement_evidence.end(), exit_observation.begin(), exit_observation.end()) != saved->retirement_evidence.end(),
         "new worker proves the actual receiver publication and terminal state using its exact original producer exit evidence");
 }
 void adjudication_multiple_receiver_generations() {
@@ -630,7 +661,7 @@ void adjudication_multiple_receiver_generations() {
             std::find_if(successor->resources.begin(), successor->resources.end(), [participant](const auto& resource) { return resource.id == participant; });
         both_terminal = both_terminal && saved != successor->resources.end() &&
             saved->disposition == ControlCleanupDisposition::Verified && saved->retirement_evidence.size() > 4 &&
-            std::equal(saved->retirement_evidence.begin(), saved->retirement_evidence.begin() + 4, "CTRE4");
+            std::equal(saved->retirement_evidence.begin(), saved->retirement_evidence.begin() + 4, "CTRE5");
     }
     check(complete && state.complete && state.pending == 0 && both_terminal,
         "successor recovery settles each receiver generation independently before terminalizing their shared lifetime barrier");
@@ -658,7 +689,7 @@ void adjudication_borrow_terminal_successor_reuse() {
             lineage.original().context.session_id, source_resource.id, role);
         const auto saved = std::find_if((*predecessor)->resources.begin(), (*predecessor)->resources.end(),
             [participant](const auto& resource) { return resource.id == participant; });
-        const char* magic = is_borrow ? "CBE3" : is_receive ? "CTRE4" : "CTE4";
+        const char* magic = is_borrow ? "CBE3" : is_receive ? "CTRE5" : "CTE5";
         if (saved == (*predecessor)->resources.end() || saved->disposition != ControlCleanupDisposition::Verified ||
             saved->retirement_evidence.size() < 4 || !std::equal(saved->retirement_evidence.begin(), saved->retirement_evidence.begin() + 4, magic)) {
             borrow_proofs.clear(); logical_proofs.clear(); break;
@@ -761,7 +792,7 @@ void adjudication_cancelled_receiver_recovery() {
         std::find_if(successor->resources.begin(), successor->resources.end(), [participant](const auto& resource) { return resource.id == participant; });
     check(complete && tree->status().complete && successor != current.end() && saved != successor->resources.end() &&
         saved->disposition == ControlCleanupDisposition::Verified && saved->retirement_evidence.size() > 4 &&
-        std::equal(saved->retirement_evidence.begin(), saved->retirement_evidence.begin() + 4, "CTRE4"),
+        std::equal(saved->retirement_evidence.begin(), saved->retirement_evidence.begin() + 4, "CTRE5"),
         "successor deletes only the confirmed unpublished partial and terminalizes its cancelled receiver");
 
     AdjudicationFixture pending_fixture;
