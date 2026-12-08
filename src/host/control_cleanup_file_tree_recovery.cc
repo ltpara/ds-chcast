@@ -290,12 +290,28 @@ struct ControlCleanupFileTreeRecovery::Impl {
             saved = current_resource(slot.participant_resource);
         }
         if (!saved) return fail(error, "logical participant preparation disappeared");
-        Bytes proof{static_cast<uint8_t>('C'), static_cast<uint8_t>(slot.type == Slot::Type::Borrow ? 'B' : 'T'),
-            static_cast<uint8_t>('E'), static_cast<uint8_t>('2')};
-        number(proof, slot.source_resource); hash(proof, slot.logical_history->resource().prepared);
+        Bytes legacy{static_cast<uint8_t>('C'), static_cast<uint8_t>(slot.type == Slot::Type::Borrow ? 'B' : 'T'), 'E', '2'};
+        number(legacy, slot.source_resource); hash(legacy, slot.logical_history->resource().prepared);
+        for (const auto& child : slots) if (&child != &slot && child.native) hash(legacy, child.native->evidence());
+        Bytes proof = legacy;
+        proof[3] = '3';
+        hash(proof, source_key(*slot.logical_history, slot.type == Slot::Type::Borrow ? 5 : 4));
         for (const auto& child : slots) if (&child != &slot && child.native) hash(proof, child.native->evidence());
+        for (const auto* prior : claim->lineage().sessions()) {
+            if (prior->context.session_id == claim->owner().session_id) continue;
+            for (const auto& resource : prior->resources) {
+                if (resource.id != slot.participant_resource) continue;
+                if (resource.prepared != preparation) return fail(error, "predecessor logical participant preparation conflicts with the sealed source");
+                if (resource.disposition == ControlCleanupDisposition::Verified) {
+                    if (resource.retirement_evidence != proof && resource.retirement_evidence != legacy)
+                        return fail(error, "predecessor logical terminal proof conflicts with its exact source and child evidence");
+                } else if (resource.disposition == ControlCleanupDisposition::Abandoned || resource.effect_pending || resource.effect_sequence ||
+                    resource.disposition == ControlCleanupDisposition::Retiring)
+                    return fail(error, "predecessor logical participant has an unresolved or non-reusable terminal outcome");
+            }
+        }
         if (saved->disposition == ControlCleanupDisposition::Verified) {
-            if (saved->retirement_evidence != proof)
+            if (saved->retirement_evidence != proof && saved->retirement_evidence != legacy)
                 return fail(error, "verified borrow participant proof conflicts with its exact source and native children");
             slot.terminal = true; slot.resolved = true; return true;
         }

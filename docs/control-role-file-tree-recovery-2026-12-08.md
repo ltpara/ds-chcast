@@ -47,6 +47,12 @@ Windows Release 构建 `chast-control-cleanup-receive-recovery-test` 与 `chast-
 
 Windows Release 定向验证：重建 `chast-control-cleanup-receive-recovery-test` 成功；`control_cleanup_adjudication` **1/1（32.60 秒）**与 `control_cleanup_file_adjudication` **1/1（70.00 秒）**分别通过。此为两项独立定向结果，不是全量 CTest。构建仍有既有 MSVC `LNK4098` 警告。
 
+## Borrow predecessor terminal proof
+
+parent-borrow participant 改用 `CBE3` proof，在原 `CLP1` preparation 和每个相关 child native proof 外加入从 sealed source records 重算的来源摘要。后继 claim 重新发现前代相同 participant ID 时，必须先验证 durable preparation 和 terminal proof 与当前 sealed lineage、child evidence 一致；冲突、Abandoned、Effect 或 Retiring 的前代 participant 阻止 successor 终态化。有效 proof 在 successor 代次重发为相同字节，不重复原生 Delete。只对精确匹配的旧 `CBE2` 证明保留兼容核验。
+
+新增跨 worker successor 回归：前一 worker 完成两个 receiver generation 的整棵 file tree 后退出，后继 worker从包含前代 claim 的 lineage 再次申领；验证所有 borrow `CBE3` proof 字节完全复用，file-tree recovery 完成，native Delete 数不增加。Windows Release 重建成功；`control_cleanup_adjudication` **1/1（44.85 秒）**、`control_cleanup_receive_history` 与 `control_cleanup_file_adjudication` **3/3（120.71 秒）**通过。批次为定向测试，不合并成全量验收。
+
 ## 已确认取消恢复
 
 receiver history 现在可识别一种可安全终态化的取消：原 producer 已为 receiver 写入精确 Verified terminal、checkpoint/sidecar 链完整、没有 unresolved effect，且 payload 没有任何 Publish intent；digest 尚未确认或明确不匹配时，只能先由新 native participant 独立收尾实际 payload/sidecar，之后才产生 `CTRE4` receiver proof。成功回执绑定原 terminal/history、真实 producer exit 与两个 child proof。缺少原 receiver terminal、存在 Publish intent、unknown native effect、身份或权限不匹配仍拒绝完成；仅凭进程退出不把取消推断为成功。
@@ -55,7 +61,7 @@ receiver history 现在可识别一种可安全终态化的取消：原 producer
 
 ## 尚未完成
 
-receiver/barrier proof 目前覆盖已确认完整摘要/native publication 和精确确认的未发布取消，不等同于真实剪贴板公开可见性、所有不同列表、撤权及后台发送路径的完整 receiver 生命周期验收。未知 native effect、效果确认丢失但无法重建的对象、外部占用和身份不明仍保持 blocked/unknown。borrow 的跨 successor predecessor terminal proof 复用、原 root 最终裁决/全部 session 退役/claim 关闭/归档压缩仍未完成。
+receiver/barrier proof 目前覆盖已确认完整摘要/native publication 和精确确认的未发布取消，不等同于真实剪贴板公开可见性、所有不同列表、撤权及后台发送路径的完整 receiver 生命周期验收。未知 native effect、效果确认丢失但无法重建的对象、外部占用和身份不明仍保持 blocked/unknown。borrow predecessor terminal proof 已在受控 successor fixture 中验证；原 root 最终裁决/全部 session 退役/claim 关闭/归档压缩仍未完成。
 
 participant 全部完成后，原事务仍缺少最终 disposition、全部 session/producer 退役、recovery claim 关闭、unknown effect 最终协调、签名回执确认后的归档和压缩约束。输入、BlockInput、壁纸、电源、媒体、录制、helper、显示和连接等资源也没有接入同等完整的 participant recovery。
 

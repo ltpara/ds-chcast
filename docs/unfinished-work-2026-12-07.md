@@ -14,7 +14,7 @@
 
 **文件处置成功或新 owner 的 AFE1 Verified，只证明该新 owner 的独立收尾，不能替代原事务的最终裁决、退役或归档。**
 
-2026-12-08 更新：CFO6 来源读取、文件/目录 native participant、ClipboardStaging participant discovery 和 successor claim 的阶段组件已经实现。coordinator 能从同一 sealed lineage 发现 payload、sidecar、目录、receiver、borrow 和 barrier；已确认的 predecessor terminal proof 可以在 successor worker 中重建，未确认 native effect 则继续 blocked/unknown。续接修复后，完整摘要和实际发布已确认、但原 worker 在 receiver/barrier terminal 前退出的场景可由 successor 依据精确 producer exit 与 child proof 终态化；新增同一 source lineage 两个 transfer ID/generation（一代已 terminal、一代已发布未 terminal）以及已确认半文件取消/未确认取消拒绝终态化的回归。恢复别名和 successor claim 会阻止旧取消被误判为最终状态。最新当前版本 Release 构建成功；`control_cleanup_receive_restart` **1/1（117.47 秒）**通过，`control_cleanup_receive_history`、`control_cleanup_receive_publication`、`control_cleanup_adjudication`、`control_cleanup_file_adjudication` **4/4（159.08 秒）**通过；其他 `control_cleanup_receive_recovery`/`receive_resume`/`receive_resume_history` 在前一代码迭代分别通过，不合并为全量验收。详细范围与限制见[ClipboardStaging/file tree participant recovery](control-role-file-tree-recovery-2026-12-08.md)。
+2026-12-08 更新：CFO6 来源读取、文件/目录 native participant、ClipboardStaging participant discovery 和 successor claim 的阶段组件已经实现。coordinator 能从同一 sealed lineage 发现 payload、sidecar、目录、receiver、borrow 和 barrier；已确认的 predecessor terminal proof 可以在 successor worker 中重建，未确认 native effect 则继续 blocked/unknown。续接修复后，完整摘要和实际发布已确认、但原 worker 在 receiver/barrier terminal 前退出的场景可由 successor 依据精确 producer exit 与 child proof 终态化；新增同一 source lineage 两个 transfer ID/generation（一代已 terminal、一代已发布未 terminal）、已确认半文件取消/未确认取消拒绝终态化，以及双 successor worker 完整 file tree 后逐字节复用 borrow `CBE3` proof 的回归。恢复别名和 successor claim 会阻止旧取消被误判为最终状态。当前 Release 构建成功；最新跨 successor 联测 `control_cleanup_adjudication` **1/1（44.85 秒）**以及 `control_cleanup_receive_history`/`control_cleanup_file_adjudication` **3/3（120.71 秒）**通过。`control_cleanup_receive_restart` **1/1（117.47 秒）**、`receive_publication` 等前一代码迭代通过；各批次独立记录，不合并成全量验收。详细范围与限制见[ClipboardStaging/file tree participant recovery](control-role-file-tree-recovery-2026-12-08.md)。
 
 ## 当前修复主线：S04
 
@@ -23,7 +23,7 @@
 | 顺序 | 未完成工作 | 下一交付与完成条件 |
 | --- | --- | --- |
 | 1 | CFO6 原 reader/source/hash/access 的生产闭环 | 来源重建和逐项关联组件已完成；仍需把真实发送/读取生命周期、确认丢失后的最终处置和原事务退役接入完整生产流程。不采用日志里的旧数值 HANDLE |
-| 2 | 原目录树、父子次序、借用与寿命屏障 | coordinator 已覆盖 native 文件/目录、子到父顺序及 borrow-before-barrier；已确认摘要/发布后的 receiver 与缺少原 barrier terminal 的 successor exit proof 已接线。仍需完整多列表/代次生产路径、borrow 跨 successor proof 复用、逐列表退役和最终归档。身份不明、外部占用或残留对象必须保留明确状态 |
+| 2 | 原目录树、父子次序、借用与寿命屏障 | coordinator 已覆盖 native 文件/目录、子到父顺序及 borrow-before-barrier；已确认摘要/发布后的 receiver、缺少原 barrier terminal 的 successor exit proof，以及 borrow `CBE3` proof 的跨 successor 字节复用已完成受控阶段验证。仍需完整多列表生产路径、逐列表退役和最终归档。身份不明、外部占用或残留对象必须保留明确状态 |
 | 3 | 其余资源的持久恢复与最终裁决 | 继续覆盖输入/BlockInput、壁纸、电源、媒体、录制、helper、显示及连接等资源的原身份、实际效果与独立恢复义务。已有进程内清理结果和 producer 退出证据不能统一解释为系统状态已恢复 |
 | 4 | 完整 ClipboardStaging 与 HostServer 持久树 | participant coordinator、HostServer claim 后接线、双 transfer generation 及已确认未发布取消终态已完成阶段验证；未确认取消保持 pending；仍需覆盖不同列表、后台调用、撤权、实际发送路径和每个原列表的独立终态 |
 | 5 | 机器 producer、受限 broker 与边界覆盖 | 已完成 service worker 固定机器根、目录 provisioning、实际 identity factory、只读恢复扫描、完整 lineage/producer 退出重建、当前授权核验和原子 recovery claim；另有跨 worker successor fixture。仍需真实 SYSTEM/SCM、跨 SID 接管、broker 撤销/持久操作查询、长期运行、容量预留、日志增长及恢复再次崩溃验证 |
