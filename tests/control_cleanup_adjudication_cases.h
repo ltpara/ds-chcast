@@ -2,6 +2,34 @@ static_assert(!std::is_default_constructible_v<ControlCleanupAdjudicationGrant>)
 static_assert(!std::is_copy_constructible_v<ControlCleanupAdjudicationGrant>);
 static_assert(!std::is_default_constructible_v<ControlCleanupAdjudicationClaim>);
 static_assert(!std::is_copy_constructible_v<ControlCleanupAdjudicationClaim>);
+void adjudication_number(Bytes& output, uint64_t value, unsigned width = 8) {
+    for (unsigned index = 0; index < width; ++index) output.push_back(static_cast<uint8_t>(value >> (8 * index)));
+}
+void adjudication_text(Bytes& output, const std::string& value) {
+    adjudication_number(output, value.size(), 4); output.insert(output.end(), value.begin(), value.end());
+}
+void adjudication_hash(Bytes& output, const Bytes& value) {
+    std::array<uint8_t, 32> digest{}; SHA256(value.data(), value.size(), digest.data());
+    output.insert(output.end(), digest.begin(), digest.end());
+}
+Bytes adjudication_logical_preparation(const ControlCleanupResourceHistory& source, uint64_t participant,
+    uint8_t role, const char* magic) {
+    Bytes source_key{'C','P','R','1'};
+    adjudication_text(source_key, source.context().session_id); adjudication_number(source_key, source.resource_id());
+    adjudication_number(source_key, role); adjudication_number(source_key, static_cast<uint8_t>(source.resource().kind), 1);
+    adjudication_number(source_key, source.resource().prepared.size(), 4);
+    source_key.insert(source_key.end(), source.resource().prepared.begin(), source.resource().prepared.end());
+    adjudication_number(source_key, source.records().size(), 4);
+    for (const auto& record : source.records()) {
+        adjudication_number(source_key, record.sequence); adjudication_number(source_key, record.effect_sequence);
+        adjudication_number(source_key, static_cast<uint8_t>(record.kind), 1); adjudication_hash(source_key, record.data);
+    }
+    Bytes preparation{static_cast<uint8_t>(magic[0]), static_cast<uint8_t>(magic[1]),
+        static_cast<uint8_t>(magic[2]), static_cast<uint8_t>(magic[3])};
+    adjudication_number(preparation, participant); adjudication_text(preparation, source.context().session_id);
+    adjudication_number(preparation, source.resource_id()); adjudication_number(preparation, role);
+    adjudication_hash(preparation, source_key); return preparation;
+}
 bool produce_adjudication_verified_receiver(const std::filesystem::path& base) {
     chast_test_receive::Fixture f({}, base / "producer");
     auto receiver = f.receive(payload, 77, {}, {}, {}, true, true);
@@ -162,6 +190,12 @@ struct AdjudicationFixture {
         return child.launch(L"--produce-complete-multiple-tree \"" + scratch.base.wstring() + L"\"") &&
             WaitForSingleObject(child.value.hProcess, 30000) == WAIT_OBJECT_0 && GetExitCodeProcess(child.value.hProcess, &code) && !code && source();
     }
+    bool ready_bad_logical_participant(uint8_t role, bool bad_preparation) {
+        DWORD code = 99;
+        return child.launch(L"--produce-bad-logical-participant \"" + scratch.base.wstring() + L"\" " +
+            std::to_wstring(role) + L" " + (bad_preparation ? L"1" : L"0")) &&
+            WaitForSingleObject(child.value.hProcess, 30000) == WAIT_OBJECT_0 && GetExitCodeProcess(child.value.hProcess, &code) && !code && source();
+    }
     Hello ticket(const ControlCleanupAdjudicationRequest& r, const std::string& id, uint32_t mask = permissions, bool legacy = false) {
         ControlCleanupReceiveRecoveryRequest input; input.owner = r.owner; return hello(input, id, mask, "alice", legacy);
     }
@@ -178,6 +212,33 @@ bool produce_adjudication_complete_multiple_tree(const std::filesystem::path& ba
     const auto tree = claim ? ControlCleanupFileTreeRecovery::allocate(claim, f.security, [] { return now; }, &tree_error) : nullptr;
     if (!tree || !tree->reconcile(&tree_error) || !tree->status().complete) {
         std::printf("predecessor receiver tree reconciliation: %s\n", tree_error.c_str()); return false;
+    }
+    ExitProcess(0);
+}
+bool produce_adjudication_bad_logical_participant(const std::filesystem::path& base, uint8_t role, bool bad_preparation) {
+    AdjudicationFixture f(base);
+    if (!f.ready_multiple_final_receivers()) { std::printf("logical participant source: %s\n", f.error.c_str()); return false; }
+    const auto& lineage = *f.request.producers->lineage();
+    const auto source = std::find_if(lineage.original().resources.begin(), lineage.original().resources.end(), [role](const auto& resource) {
+        if (resource.kind != ControlCleanupResourceKind::ClipboardStaging || resource.prepared.size() < 4) return false;
+        const char* tag = role == 3 ? "CRP2" : "CBP1";
+        return std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, tag);
+    });
+    if (source == lineage.original().resources.end()) return false;
+    auto source_history = f.request.journal->resource_history(lineage.original().context.session_id, source->id, &f.error);
+    if (!source_history) return false;
+    const auto claim = f.request.journal->claim_adjudication(*f.security,
+        f.grant("bad-logical-participant-" + std::to_string(role)), now, &f.error);
+    const auto participant = ControlCleanupAdjudicationClaim::participant_resource_id(
+        lineage.original().context.session_id, source->id, role);
+    auto preparation = adjudication_logical_preparation(*source_history, participant, role, role == 3 ? "CTR2" : "CBT2");
+    if (bad_preparation) preparation = {'C','B','A','D',role};
+    const Bytes terminal{'C','B','A','D','-','t','e','r','m','i','n','a','l'};
+    if (!claim || !f.request.journal->prepare_with_cleanup(claim->owner().session_id, participant,
+        ControlCleanupResourceKind::ClipboardStaging, preparation, 16, &f.error) ||
+        !f.request.journal->retire(claim->owner().session_id, participant, &f.error) ||
+        !f.request.journal->verify(claim->owner().session_id, participant, terminal, &f.error)) {
+        std::printf("logical participant predecessor setup: %s\n", f.error.c_str()); return false;
     }
     ExitProcess(0);
 }
@@ -585,21 +646,29 @@ void adjudication_borrow_terminal_successor_reuse() {
         return session->context.session_id == lineage.original().adjudication_session;
     });
     std::map<uint64_t, Bytes> borrow_proofs;
+    std::map<std::pair<uint64_t, uint8_t>, Bytes> logical_proofs;
     if (predecessor != lineage.sessions().end()) for (const auto& source_resource : lineage.original().resources) {
-        if (source_resource.kind != ControlCleanupResourceKind::ClipboardStaging || source_resource.prepared.size() < 4 ||
-            !std::equal(source_resource.prepared.begin(), source_resource.prepared.begin() + 4, "CLP1")) continue;
+        if (source_resource.kind != ControlCleanupResourceKind::ClipboardStaging || source_resource.prepared.size() < 4) continue;
+        const bool is_borrow = std::equal(source_resource.prepared.begin(), source_resource.prepared.begin() + 4, "CLP1");
+        const bool is_receive = std::equal(source_resource.prepared.begin(), source_resource.prepared.begin() + 4, "CRP2");
+        const bool is_barrier = std::equal(source_resource.prepared.begin(), source_resource.prepared.begin() + 4, "CBP1");
+        if (!is_borrow && !is_receive && !is_barrier) continue;
+        const uint8_t role = is_borrow ? 5 : is_receive ? 3 : 4;
         const auto participant = ControlCleanupAdjudicationClaim::participant_resource_id(
-            lineage.original().context.session_id, source_resource.id, 5);
+            lineage.original().context.session_id, source_resource.id, role);
         const auto saved = std::find_if((*predecessor)->resources.begin(), (*predecessor)->resources.end(),
             [participant](const auto& resource) { return resource.id == participant; });
+        const char* magic = is_borrow ? "CBE3" : is_receive ? "CTRE4" : "CTE4";
         if (saved == (*predecessor)->resources.end() || saved->disposition != ControlCleanupDisposition::Verified ||
-            saved->retirement_evidence.size() < 4 || !std::equal(saved->retirement_evidence.begin(), saved->retirement_evidence.begin() + 4, "CBE3")) {
-            borrow_proofs.clear(); break;
+            saved->retirement_evidence.size() < 4 || !std::equal(saved->retirement_evidence.begin(), saved->retirement_evidence.begin() + 4, magic)) {
+            borrow_proofs.clear(); logical_proofs.clear(); break;
         }
-        borrow_proofs.emplace(source_resource.id, saved->retirement_evidence);
+        if (is_borrow) borrow_proofs.emplace(source_resource.id, saved->retirement_evidence);
+        else logical_proofs.emplace(std::make_pair(source_resource.id, role), saved->retirement_evidence);
     }
-    check(!borrow_proofs.empty(), "the completed predecessor persists exact terminal proofs for its parent-borrow participants");
-    if (borrow_proofs.empty()) return;
+    check(!borrow_proofs.empty() && logical_proofs.size() >= 3,
+        "the completed predecessor persists exact receive, barrier and parent-borrow terminal proofs");
+    if (borrow_proofs.empty() || logical_proofs.empty()) return;
     const auto before = f.request.journal->store_history(&f.error);
     auto delete_count = [](const std::shared_ptr<const ControlCleanupJournalHistory>& history) {
         size_t count = 0;
@@ -612,6 +681,11 @@ void adjudication_borrow_terminal_successor_reuse() {
     std::string tree_error;
     const auto tree = claim ? ControlCleanupFileTreeRecovery::allocate(claim, f.security, [] { return now; }, &tree_error) : nullptr;
     const bool complete = tree && tree->reconcile(&tree_error);
+    if (!complete) {
+        const auto state = tree ? tree->status() : ControlCleanupFileTreeRecoveryStatus{};
+        std::printf("logical proof successor pending=%zu blocked=%zu error=%s detail=%s\n",
+            state.pending, state.blocked, state.error.c_str(), tree_error.c_str());
+    }
     const auto current = f.request.journal->sessions();
     const auto successor = claim ? std::find_if(current.begin(), current.end(), [&](const auto& session) { return session.context == claim->owner(); }) : current.end();
     bool exact_reused = successor != current.end();
@@ -624,9 +698,41 @@ void adjudication_borrow_terminal_successor_reuse() {
             saved->retirement_evidence == proof && saved->retirement_evidence.size() >= 4 &&
             std::equal(saved->retirement_evidence.begin(), saved->retirement_evidence.begin() + 4, "CBE3");
     }
+    for (const auto& [key, proof] : logical_proofs) {
+        const auto participant = ControlCleanupAdjudicationClaim::participant_resource_id(
+            lineage.original().context.session_id, key.first, key.second);
+        const auto saved = successor == current.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
+            std::find_if(successor->resources.begin(), successor->resources.end(), [participant](const auto& resource) { return resource.id == participant; });
+        if (saved == successor->resources.end() || saved->disposition != ControlCleanupDisposition::Verified || saved->retirement_evidence != proof)
+            std::printf("logical predecessor mismatch source=%llu role=%u found=%u disposition=%u proof-size=%zu expected-size=%zu\n",
+                static_cast<unsigned long long>(key.first), static_cast<unsigned>(key.second),
+                static_cast<unsigned>(saved != successor->resources.end()), saved != successor->resources.end() ?
+                    static_cast<unsigned>(saved->disposition) : 0,
+                saved != successor->resources.end() ? saved->retirement_evidence.size() : 0, proof.size());
+        exact_reused = exact_reused && saved != successor->resources.end() && saved->disposition == ControlCleanupDisposition::Verified &&
+            saved->retirement_evidence == proof;
+    }
     const auto after = f.request.journal->store_history(&f.error);
     check(complete && tree->status().complete && exact_reused && delete_count(after) == deletes_before,
-        "successor validates and reuses each exact predecessor borrow proof without repeating native Delete");
+        "successor validates and reuses exact receive, barrier and borrow proofs without repeating native Delete");
+}
+void adjudication_logical_predecessor_mismatch() {
+    for (const uint8_t role : {uint8_t{3}, uint8_t{4}}) for (const bool bad_preparation : {false, true}) {
+        AdjudicationFixture f;
+        if (!f.ready_bad_logical_participant(role, bad_preparation)) {
+            std::printf("mismatched logical predecessor role %u preparation=%u: %s\n", role, bad_preparation, f.error.c_str());
+            check(false, "a departed predecessor with a forged logical participant reconstructs for validation");
+            continue;
+        }
+        const auto claim = f.request.journal->claim_adjudication(*f.security,
+            f.grant("logical-predecessor-mismatch-" + std::to_string(role)), now, &f.error);
+        std::string tree_error;
+        const auto tree = claim ? ControlCleanupFileTreeRecovery::allocate(claim, f.security, [] { return now; }, &tree_error) : nullptr;
+        const bool complete = tree && tree->reconcile(&tree_error);
+        const auto state = tree ? tree->status() : ControlCleanupFileTreeRecoveryStatus{};
+        check(tree && !complete && !state.complete && state.pending != 0 && state.blocked != 0,
+            "successor keeps a receiver/barrier pending when its predecessor preparation or terminal proof conflicts");
+    }
 }
 void adjudication_cancelled_receiver_recovery() {
     AdjudicationFixture f;

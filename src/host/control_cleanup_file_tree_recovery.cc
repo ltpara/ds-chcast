@@ -28,8 +28,62 @@ void hash(Bytes& out, const Bytes& value) {
 bool tag(const Bytes& value, const char* prefix) {
     return value.size() >= 4 && std::equal(value.begin(), value.begin() + 4, prefix);
 }
+bool tag5(const Bytes& value, const char* prefix) {
+    return value.size() >= 5 && std::equal(value.begin(), value.begin() + 5, prefix);
+}
 bool tag3(const Bytes& value, const char* prefix) {
     return value.size() >= 3 && std::equal(value.begin(), value.begin() + 3, prefix);
+}
+bool terminal_outcome(uint8_t value) { return value >= 1 && value <= 3; }
+uint32_t u32_at(const Bytes& value, size_t offset) {
+    return uint32_t(value[offset]) | (uint32_t(value[offset + 1]) << 8) |
+        (uint32_t(value[offset + 2]) << 16) | (uint32_t(value[offset + 3]) << 24);
+}
+bool same_terminal_except_exit_observation(const Bytes& prior, const Bytes& expected, size_t exit_count) {
+    if (prior == expected) return true;
+    if (tag5(prior, "CTRE4") && tag5(expected, "CTRE4")) {
+        if (prior.size() != expected.size() || prior.size() < 5 + 8 + 4 + 4 + 8 + 1 + 32 + 32) return false;
+        const size_t text_at = 5 + 8;
+        const auto text_size = u32_at(expected, text_at);
+        if (text_size > expected.size() - text_at - 4 || u32_at(prior, text_at) != text_size) return false;
+        const size_t outcome_at = text_at + 4 + text_size + 4 + 8;
+        const size_t exit_digest_at = outcome_at + 1 + 32;
+        if (exit_digest_at + 32 > expected.size() || !terminal_outcome(prior[outcome_at])) return false;
+        return std::equal(prior.begin(), prior.begin() + outcome_at, expected.begin()) &&
+            std::equal(prior.begin() + outcome_at + 1, prior.begin() + exit_digest_at, expected.begin() + outcome_at + 1) &&
+            std::equal(prior.begin() + exit_digest_at + 32, prior.end(), expected.begin() + exit_digest_at + 32);
+    }
+    if (tag(prior, "CTE4") && tag(expected, "CTE4")) {
+        constexpr size_t exits_at = 4 + 8 + 32 + 32;
+        if (prior.size() < exits_at + 4 || expected.size() < exits_at + 4 || exit_count > UINT32_MAX ||
+            u32_at(prior, exits_at) == 0 || u32_at(prior, exits_at) > exit_count || u32_at(expected, exits_at) != exit_count ||
+            !std::equal(prior.begin(), prior.begin() + exits_at, expected.begin())) return false;
+        const auto prior_exit_count = u32_at(prior, exits_at);
+        size_t prior_at = exits_at + 4, expected_at = exits_at + 4;
+        for (size_t index = 0; index < exit_count; ++index) {
+            if (expected_at + 4 > expected.size() || (index < prior_exit_count && prior_at + 4 > prior.size())) return false;
+            const auto expected_size = u32_at(expected, expected_at);
+            if (expected_size > expected.size() - expected_at - 4) return false;
+            const size_t expected_text = expected_at + 4;
+            if (index < prior_exit_count) {
+                const auto prior_size = u32_at(prior, prior_at);
+                const size_t prior_text = prior_at + 4;
+                if (prior_size != expected_size || prior_size > prior.size() - prior_at - 4 ||
+                    !std::equal(prior.begin() + prior_text, prior.begin() + prior_text + prior_size,
+                        expected.begin() + expected_text)) return false;
+                prior_at = prior_text + prior_size;
+                if (prior_at + 33 > prior.size() || !terminal_outcome(prior[prior_at])) return false;
+                prior_at += 33;
+            }
+            expected_at = expected_text + expected_size;
+            if (expected_at + 33 > expected.size()) return false;
+            ++expected_at;
+            expected_at += 32;
+        }
+        return std::equal(prior.begin() + prior_at, prior.end(), expected.begin() + expected_at) &&
+            prior.size() - prior_at == expected.size() - expected_at;
+    }
+    return false;
 }
 Bytes source_key(const ControlCleanupResourceHistory& source, uint8_t role) {
     Bytes result{'C','P','R','1'};
@@ -92,6 +146,27 @@ struct ControlCleanupFileTreeRecovery::Impl {
             return slot.source_resource == id && slot.resolved && slot.terminal;
         });
     }
+    bool validate_predecessor_logical_terminal(uint64_t participant, const Bytes& preparation,
+        const Bytes& proof, const Bytes& legacy, size_t exit_count, Bytes* inherited_terminal, std::string* error) const {
+        for (const auto* prior : claim->lineage().sessions()) {
+            for (const auto& resource : prior->resources) {
+                if (resource.id != participant) continue;
+                if (resource.prepared != preparation)
+                    return fail(error, "predecessor logical participant preparation conflicts with the sealed source");
+                if (resource.disposition == ControlCleanupDisposition::Verified) {
+                    if (!same_terminal_except_exit_observation(resource.retirement_evidence, proof, exit_count) &&
+                        !same_terminal_except_exit_observation(resource.retirement_evidence, legacy, exit_count))
+                        return fail(error, "predecessor logical terminal proof conflicts with its exact source and child evidence");
+                    if (inherited_terminal) *inherited_terminal = resource.retirement_evidence;
+                } else if (resource.disposition != ControlCleanupDisposition::Open || resource.effect_sequence ||
+                    resource.effect_pending || resource.effect_not_submitted || !resource.effect_intent.empty() ||
+                    !resource.effect_result.empty() || !resource.retirement_evidence.empty()) {
+                    return fail(error, "predecessor logical participant has an unresolved or non-reusable terminal outcome");
+                }
+            }
+        }
+        return true;
+    }
     bool prepare_logical(Slot& slot, std::string* error) {
         if (slot.prepared) return true;
         const auto source = claim->lineage().source()->resource_history(
@@ -115,6 +190,9 @@ struct ControlCleanupFileTreeRecovery::Impl {
             return false;
         }
         const auto& checkpoint = slot.receive->checkpoint().binding;
+        const auto source = claim->lineage().source()->resource_history(
+            claim->lineage().original().context.session_id, slot.source_resource, error);
+        if (!source) return false;
         if (!source_resolved(checkpoint.file_resource) || !source_resolved(slot.receive->sidecar_resource())) {
             slot.error = "receive participant waits for independently resolved payload and sidecar";
             return false;
@@ -141,20 +219,25 @@ struct ControlCleanupFileTreeRecovery::Impl {
             if (child.native) hash(proof, child.native->evidence());
         }
         number(proof, slot.receive->acknowledged_checkpoints()); number(proof, slot.receive->final_digest_observed(), 1);
+        const auto preparation = participant_preparation(*source, slot.participant_resource, 3, "CTR2");
+        Bytes legacy{'C','T','R','E','3'}; number(legacy, slot.source_resource); hash(legacy, slot.receive->evidence());
+        for (const auto& child : slots) if (child.source_resource == checkpoint.file_resource || child.source_resource == slot.receive->sidecar_resource())
+            if (child.native) hash(legacy, child.native->evidence());
+        number(legacy, slot.receive->acknowledged_checkpoints()); number(legacy, slot.receive->final_digest_observed(), 1);
+        Bytes inherited_terminal;
+        if (!validate_predecessor_logical_terminal(slot.participant_resource, preparation, proof, legacy, 1,
+            &inherited_terminal, error)) return false;
         if (saved->disposition == ControlCleanupDisposition::Verified) {
-            Bytes legacy{'C','T','R','E','3'}; number(legacy, slot.source_resource); hash(legacy, slot.receive->evidence());
-            for (const auto& child : slots) if (child.source_resource == checkpoint.file_resource || child.source_resource == slot.receive->sidecar_resource())
-                if (child.native) hash(legacy, child.native->evidence());
-            number(legacy, slot.receive->acknowledged_checkpoints()); number(legacy, slot.receive->final_digest_observed(), 1);
             if (saved->retirement_evidence != proof && saved->retirement_evidence != legacy)
                 return fail(error, "verified receive participant terminal proof does not match its exact source, exit and native history");
             slot.terminal = true; slot.resolved = true; return true;
         }
         if (saved->disposition == ControlCleanupDisposition::Open &&
             !claim->journal()->retire(claim->owner().session_id, slot.participant_resource, error)) return false;
-        if (!claim->journal()->verify(claim->owner().session_id, slot.participant_resource, proof, error)) {
+        const auto terminal = inherited_terminal.empty() ? proof : inherited_terminal;
+        if (!claim->journal()->verify(claim->owner().session_id, slot.participant_resource, terminal, error)) {
             const auto after = current_resource(slot.participant_resource);
-            if (!after || after->disposition != ControlCleanupDisposition::Verified || after->retirement_evidence != proof) return false;
+            if (!after || after->disposition != ControlCleanupDisposition::Verified || after->retirement_evidence != terminal) return false;
         }
         slot.terminal = true; slot.resolved = true; return true;
     }
@@ -254,6 +337,9 @@ struct ControlCleanupFileTreeRecovery::Impl {
                     hash(proof, child_saved->retirement_evidence);
                 }
             }
+            Bytes inherited_terminal;
+            if (!validate_predecessor_logical_terminal(slot.participant_resource, preparation, proof, legacy, exits.size(),
+                &inherited_terminal, error)) return false;
             if (saved->disposition == ControlCleanupDisposition::Verified) {
                 if (saved->retirement_evidence != proof && saved->retirement_evidence != legacy)
                     return fail(error, "verified lifetime barrier participant proof conflicts with its exact exits and children");
@@ -261,9 +347,10 @@ struct ControlCleanupFileTreeRecovery::Impl {
             }
             if (saved->disposition == ControlCleanupDisposition::Open &&
                 !claim->journal()->retire(claim->owner().session_id, slot.participant_resource, error)) return false;
-            if (!claim->journal()->verify(claim->owner().session_id, slot.participant_resource, proof, error)) {
+            const auto terminal = inherited_terminal.empty() ? proof : inherited_terminal;
+            if (!claim->journal()->verify(claim->owner().session_id, slot.participant_resource, terminal, error)) {
                 const auto done = current_resource(slot.participant_resource);
-                if (!done || done->disposition != ControlCleanupDisposition::Verified || done->retirement_evidence != proof) return false;
+                if (!done || done->disposition != ControlCleanupDisposition::Verified || done->retirement_evidence != terminal) return false;
             }
             slot.terminal = true; slot.resolved = true; return true;
         }
@@ -297,19 +384,8 @@ struct ControlCleanupFileTreeRecovery::Impl {
         proof[3] = '3';
         hash(proof, source_key(*slot.logical_history, slot.type == Slot::Type::Borrow ? 5 : 4));
         for (const auto& child : slots) if (&child != &slot && child.native) hash(proof, child.native->evidence());
-        for (const auto* prior : claim->lineage().sessions()) {
-            if (prior->context.session_id == claim->owner().session_id) continue;
-            for (const auto& resource : prior->resources) {
-                if (resource.id != slot.participant_resource) continue;
-                if (resource.prepared != preparation) return fail(error, "predecessor logical participant preparation conflicts with the sealed source");
-                if (resource.disposition == ControlCleanupDisposition::Verified) {
-                    if (resource.retirement_evidence != proof && resource.retirement_evidence != legacy)
-                        return fail(error, "predecessor logical terminal proof conflicts with its exact source and child evidence");
-                } else if (resource.disposition == ControlCleanupDisposition::Abandoned || resource.effect_pending || resource.effect_sequence ||
-                    resource.disposition == ControlCleanupDisposition::Retiring)
-                    return fail(error, "predecessor logical participant has an unresolved or non-reusable terminal outcome");
-            }
-        }
+        if (!validate_predecessor_logical_terminal(slot.participant_resource, preparation, proof, legacy, 0,
+            nullptr, error)) return false;
         if (saved->disposition == ControlCleanupDisposition::Verified) {
             if (saved->retirement_evidence != proof && saved->retirement_evidence != legacy)
                 return fail(error, "verified borrow participant proof conflicts with its exact source and native children");

@@ -51,7 +51,13 @@ Windows Release 定向验证：重建 `chast-control-cleanup-receive-recovery-te
 
 parent-borrow participant 改用 `CBE3` proof，在原 `CLP1` preparation 和每个相关 child native proof 外加入从 sealed source records 重算的来源摘要。后继 claim 重新发现前代相同 participant ID 时，必须先验证 durable preparation 和 terminal proof 与当前 sealed lineage、child evidence 一致；冲突、Abandoned、Effect 或 Retiring 的前代 participant 阻止 successor 终态化。有效 proof 在 successor 代次重发为相同字节，不重复原生 Delete。只对精确匹配的旧 `CBE2` 证明保留兼容核验。
 
-新增跨 worker successor 回归：前一 worker 完成两个 receiver generation 的整棵 file tree 后退出，后继 worker从包含前代 claim 的 lineage 再次申领；验证所有 borrow `CBE3` proof 字节完全复用，file-tree recovery 完成，native Delete 数不增加。Windows Release 重建成功；`control_cleanup_adjudication` **1/1（44.85 秒）**、`control_cleanup_receive_history` 与 `control_cleanup_file_adjudication` **3/3（120.71 秒）**通过。批次为定向测试，不合并成全量验收。
+新增跨 worker successor 回归：前一 worker 完成两个 receiver generation 的整棵 file tree 后退出，后继 worker从包含前代 claim 的 lineage 再次申领；验证所有 borrow `CBE3` proof 字节完全复用，file-tree recovery 完成，native Delete 数不增加。Windows Release 重建成功；单独的 `control_cleanup_adjudication` **1/1（44.85 秒）**通过。另一个独立联测批次执行 `control_cleanup_receive_history`、`control_cleanup_adjudication`、`control_cleanup_file_adjudication` **3/3（120.71 秒）**通过；其中 adjudication 是在该批次内再次运行，不与前一批次合并计数或耗时。
+
+## Successor logical terminal validation
+
+后续审查发现 receive/barrier predecessor 终态也必须经过与 borrow 相同的来源核验。`CTRE4`/`CTE4` 含实际 producer-exit observation：successor 的 observer 身份和可观察退出状态集合会变化或扩展，因此不能要求重算后的完整字节与前代逐字节相同，也不能忽略前代终态。现在 successor 先核对稳定 preparation、source 与 child proof；对 `CTRE4` 校验原 receiver 身份、history、children 和允许的退出结局，对 `CTE4` 校验已有退出 session 是当前 lineage 的有序前缀、退出结局合法、其余来源/child proof 完全一致。通过后在新 claim 中复用前代 terminal proof 的原字节。`CTRE3`/`CTE3` 仅在精确内容匹配时兼容。
+
+新增真实 departed-worker 回归：验证前代 receive、barrier 和 borrow proof 可在 successor 中逐字节复用，且不重复 Delete；另外分别构造 receive/barrier preparation 冲突及 preparation 正确但 terminal proof 伪造的前代，后继必须保持 blocked/pending。Release `chast-control-cleanup-receive-recovery-test` 与 `chast-service` 构建成功，`--adjudication-tests` 全部通过；CTest `control_cleanup_file_adjudication` **1/1（69.72 秒）**通过。MSVC `LNK4098` 默认库冲突警告仍存在；本次未执行全量 CTest、Go/Flutter、真实 SYSTEM/SCM 或物理剪贴板验收。
 
 ## 已确认取消恢复
 
