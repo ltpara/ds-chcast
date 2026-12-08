@@ -31,9 +31,19 @@ cmake --build build/root --config Release --target chast-control-cleanup-receive
 
 CTest 最终结果：`control_cleanup_adjudication` 与 `control_cleanup_file_adjudication` **2/2 通过，80.10 秒**。构建保留工程已有的 MSVC `LNK4098` 默认库冲突警告；本轮没有新增编译错误。测试输出保存在本地 `test-temp/file-tree-recovery-full-final2-20261208.log`，该目录是本地证据，不作为提交内容。
 
+## 本轮续接：receiver 与 barrier 终态
+
+随后继续补齐原 receiver 和 lifetime barrier 的恢复终态。新的 `CTRE4` receiver proof 绑定原 receive/checkpoint history、原 producer 的精确 process-exit observation，以及 payload/sidecar 各自完成的 native participant proof；producer 仍存活、原调用来源不匹配、final digest 未确认、native effect 未知或 native participant 未完成时均不签发该 proof。旧 `CTRE3` 只在重新计算出的完整旧格式 proof 完全匹配时兼容读取。
+
+新的 `CTE4` barrier proof 绑定 canonical registration history、全部原 producer 的退出证据和每个 child/borrow participant 的独立 terminal proof。只要原 barrier 注册记录完整，恢复 worker 可在原 barrier 尚未写入 `CBT1` terminal 的崩溃窗口后，依据独立退出观察和所有 child proof 形成新的恢复 terminal；注册未完成、producer 观察不完整或任何子 participant 未终态时仍 pending。coordinator 顺序固定为 file/receive、directory、borrow、最后 barrier，避免 barrier 先于 borrow 检查而多轮等待。已存在的 receive、barrier 和 borrow Verified participant 都必须与从当前 sealed source 重算的精确 proof 一致。
+
+新增真实 Windows receiver fixture：原 worker 已确认完整 digest 并执行 publication，但在原 receiver/barrier 写入终态前直接退出；successor worker 观察原 producer 退出、核对实际 publication history，独立完成 payload/sidecar/目录 participant，再验证 receiver 和 barrier terminal。barrier 测试还覆盖原 barrier terminal 缺失、PID Absent/PID Reused，以及同一 claim 重建时的 exact proof 复用。
+
+Windows Release 构建 `chast-control-cleanup-receive-recovery-test` 与 `chast-service` 成功。后续定向 CTest 分批通过：`control_cleanup_adjudication` **1/1（29.18 秒）**；`control_cleanup_file_adjudication` **1/1（69.07 秒）**。两批不合并为全量验收。MSVC `LNK4098` 默认库冲突警告仍存在，没有新增编译错误。
+
 ## 尚未完成
 
-receiver participant 目前只能在已有 receive history、payload/sidecar participant 终态满足条件时建立独立 terminal proof，还没有接入真实接收、发布、剪贴板公开可见性和完整 receiver 生命周期。lifetime barrier 仍要求独立的原始退出证明，因此会安全地保持 pending。borrow 的完整 predecessor terminal proof 重用和最终 barrier verify 也未完成。
+receiver/barrier proof 目前覆盖已确认完整摘要和 native publication history 的恢复，不等同于真实剪贴板公开可见性、所有不同列表/代次、取消/撤权及后台发送路径的完整 receiver 生命周期验收。未知 native effect、效果确认丢失但无法重建的对象、外部占用和身份不明仍保持 blocked/unknown。borrow 的跨 successor predecessor terminal proof 复用、原 root 最终裁决/全部 session 退役/claim 关闭/归档压缩仍未完成。
 
 participant 全部完成后，原事务仍缺少最终 disposition、全部 session/producer 退役、recovery claim 关闭、unknown effect 最终协调、签名回执确认后的归档和压缩约束。输入、BlockInput、壁纸、电源、媒体、录制、helper、显示和连接等资源也没有接入同等完整的 participant recovery。
 
@@ -41,7 +51,7 @@ participant 全部完成后，原事务仍缺少最终 disposition、全部 sess
 
 ## 后续计划
 
-1. 接入真实 receiver/publication terminal proof 和独立 barrier exit proof，补确认丢失、未知效果和 successor 再次崩溃测试。
+1. 扩展 receiver/publication 的不同列表/代次、取消、撤权、后台调用与确认丢失场景，补未知效果和 successor 再次崩溃测试。
 2. 在所有 ClipboardStaging participant 终态成立后，实现原 root 的最终 disposition、participant/session 退役、claim 关闭及来源归档前的持久确认约束。
 3. 将同一恢复模型扩展到其他 Windows native resources，并为每类资源保留独立身份核对、Intent/Result/unknown effect 和 terminal proof。
 4. 在 Windows service worker 上完成 SYSTEM/SCM、跨 SID、重启、会话切换、容量和长时运行验收，再评估是否开放默认生产持久恢复入口。

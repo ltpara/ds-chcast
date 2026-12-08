@@ -122,13 +122,32 @@ struct ControlCleanupFileTreeRecovery::Impl {
         if (!prepare_logical(slot, error)) return false;
         const auto saved = current_resource(slot.participant_resource);
         if (!saved) return fail(error, "durable receive participant disappeared after preparation");
-        Bytes proof{'C','T','R','E','3'}; number(proof, slot.source_resource);
-        hash(proof, slot.receive->evidence());
-        for (const auto& child : slots) if (child.source_resource == checkpoint.file_resource || child.source_resource == slot.receive->sidecar_resource())
+        std::shared_ptr<const ControlCleanupProducerExit> original_exit;
+        for (const auto& exit : claim->producer_observation().exits()) if (exit && exit->original() == slot.receive->context()) {
+            if (original_exit) return fail(error, "receive recovery has duplicate original producer exit evidence");
+            original_exit = exit;
+        }
+        if (!original_exit || !original_exit->matches(slot.receive->context()) ||
+            (original_exit->outcome() != ControlCleanupProducerExit::Outcome::Exited &&
+             original_exit->outcome() != ControlCleanupProducerExit::Outcome::PidReused &&
+             original_exit->outcome() != ControlCleanupProducerExit::Outcome::Absent))
+            return fail(error, "receive recovery lacks an exact original producer exit observation");
+        Bytes proof{'C','T','R','E','4'}; number(proof, slot.source_resource);
+        text(proof, slot.receive->context().session_id); number(proof, slot.receive->context().process_id, 4);
+        number(proof, slot.receive->context().process_created); number(proof, static_cast<uint8_t>(original_exit->outcome()), 1);
+        hash(proof, slot.receive->evidence()); hash(proof, original_exit->evidence());
+        for (const auto& child : slots) if (child.source_resource == checkpoint.file_resource || child.source_resource == slot.receive->sidecar_resource()) {
+            number(proof, child.source_resource); number(proof, child.participant_resource);
             if (child.native) hash(proof, child.native->evidence());
+        }
         number(proof, slot.receive->acknowledged_checkpoints()); number(proof, slot.receive->final_digest_observed(), 1);
         if (saved->disposition == ControlCleanupDisposition::Verified) {
-            if (saved->retirement_evidence != proof) return fail(error, "verified receive participant terminal proof does not match its exact original history");
+            Bytes legacy{'C','T','R','E','3'}; number(legacy, slot.source_resource); hash(legacy, slot.receive->evidence());
+            for (const auto& child : slots) if (child.source_resource == checkpoint.file_resource || child.source_resource == slot.receive->sidecar_resource())
+                if (child.native) hash(legacy, child.native->evidence());
+            number(legacy, slot.receive->acknowledged_checkpoints()); number(legacy, slot.receive->final_digest_observed(), 1);
+            if (saved->retirement_evidence != proof && saved->retirement_evidence != legacy)
+                return fail(error, "verified receive participant terminal proof does not match its exact source, exit and native history");
             slot.terminal = true; slot.resolved = true; return true;
         }
         if (saved->disposition == ControlCleanupDisposition::Open &&
@@ -201,10 +220,6 @@ struct ControlCleanupFileTreeRecovery::Impl {
                 slot.error = "lifetime barrier waits for every ClipboardStaging participant";
                 return false;
             }
-            if (barrier->terminal().empty()) {
-                slot.error = "lifetime barrier has no original terminal observation proof";
-                return false;
-            }
             const auto preparation = participant_preparation(*slot.logical_history, slot.participant_resource, 4, "CBT2");
             auto saved = current_resource(slot.participant_resource);
             if (saved && saved->prepared != preparation) return fail(error, "barrier participant preparation changed");
@@ -215,18 +230,37 @@ struct ControlCleanupFileTreeRecovery::Impl {
                 saved = current_resource(slot.participant_resource);
             }
             if (!saved) return fail(error, "barrier participant preparation disappeared");
+            Bytes legacy{'C','T','E','3'}; number(legacy, slot.source_resource); hash(legacy, barrier->evidence()); hash(legacy, barrier->terminal());
+            for (const auto& exit : exits) hash(legacy, exit->evidence());
+            for (const auto& child : slots) if (&child != &slot && child.terminal) {
+                if (child.native) hash(legacy, child.native->evidence());
+                else if (child.receive) hash(legacy, child.receive->evidence());
+                else if (child.logical_history) hash(legacy, child.logical_history->resource().retirement_evidence);
+            }
+            Bytes proof{'C','T','E','4'}; number(proof, slot.source_resource); hash(proof, barrier->evidence()); hash(proof, barrier->terminal());
+            number(proof, exits.size(), 4);
+            for (const auto& exit : exits) {
+                text(proof, exit->original().session_id); number(proof, static_cast<uint8_t>(exit->outcome()), 1); hash(proof, exit->evidence());
+            }
+            for (const auto& child : slots) if (&child != &slot && child.terminal && child.resolved &&
+                (child.type == Slot::Type::File || child.type == Slot::Type::Directory ||
+                 child.type == Slot::Type::Receive || child.type == Slot::Type::Borrow)) {
+                number(proof, child.source_resource); number(proof, child.participant_resource);
+                if (child.native) hash(proof, child.native->evidence());
+                else {
+                    const auto child_saved = current_resource(child.participant_resource);
+                    if (!child_saved || child_saved->disposition != ControlCleanupDisposition::Verified || child_saved->retirement_evidence.empty())
+                        return fail(error, "lifetime barrier child participant lacks its exact durable terminal proof");
+                    hash(proof, child_saved->retirement_evidence);
+                }
+            }
             if (saved->disposition == ControlCleanupDisposition::Verified) {
+                if (saved->retirement_evidence != proof && saved->retirement_evidence != legacy)
+                    return fail(error, "verified lifetime barrier participant proof conflicts with its exact exits and children");
                 slot.terminal = true; slot.resolved = true; return true;
             }
             if (saved->disposition == ControlCleanupDisposition::Open &&
                 !claim->journal()->retire(claim->owner().session_id, slot.participant_resource, error)) return false;
-            Bytes proof{'C','T','E','3'}; number(proof, slot.source_resource); hash(proof, barrier->evidence()); hash(proof, barrier->terminal());
-            for (const auto& exit : exits) hash(proof, exit->evidence());
-            for (const auto& child : slots) if (&child != &slot && child.terminal) {
-                if (child.native) hash(proof, child.native->evidence());
-                else if (child.receive) hash(proof, child.receive->evidence());
-                else if (child.logical_history) hash(proof, child.logical_history->resource().retirement_evidence);
-            }
             if (!claim->journal()->verify(claim->owner().session_id, slot.participant_resource, proof, error)) {
                 const auto done = current_resource(slot.participant_resource);
                 if (!done || done->disposition != ControlCleanupDisposition::Verified || done->retirement_evidence != proof) return false;
@@ -256,15 +290,17 @@ struct ControlCleanupFileTreeRecovery::Impl {
             saved = current_resource(slot.participant_resource);
         }
         if (!saved) return fail(error, "logical participant preparation disappeared");
-        if (saved->disposition == ControlCleanupDisposition::Verified) {
-            slot.terminal = true; slot.resolved = true; return true;
-        }
-        if (saved->disposition == ControlCleanupDisposition::Open &&
-            !claim->journal()->retire(claim->owner().session_id, slot.participant_resource, error)) return false;
         Bytes proof{static_cast<uint8_t>('C'), static_cast<uint8_t>(slot.type == Slot::Type::Borrow ? 'B' : 'T'),
             static_cast<uint8_t>('E'), static_cast<uint8_t>('2')};
         number(proof, slot.source_resource); hash(proof, slot.logical_history->resource().prepared);
         for (const auto& child : slots) if (&child != &slot && child.native) hash(proof, child.native->evidence());
+        if (saved->disposition == ControlCleanupDisposition::Verified) {
+            if (saved->retirement_evidence != proof)
+                return fail(error, "verified borrow participant proof conflicts with its exact source and native children");
+            slot.terminal = true; slot.resolved = true; return true;
+        }
+        if (saved->disposition == ControlCleanupDisposition::Open &&
+            !claim->journal()->retire(claim->owner().session_id, slot.participant_resource, error)) return false;
         if (!claim->journal()->verify(claim->owner().session_id, slot.participant_resource, proof, error)) {
             const auto done = current_resource(slot.participant_resource);
             if (!done || done->disposition != ControlCleanupDisposition::Verified || done->retirement_evidence != proof) return false;
@@ -362,7 +398,8 @@ std::shared_ptr<ControlCleanupFileTreeRecovery> ControlCleanupFileTreeRecovery::
             if (slot.type == Impl::Slot::Type::File) return 1;
             if (slot.type == Impl::Slot::Type::Receive) return 2;
             if (slot.type == Impl::Slot::Type::Directory) return 3;
-            return 4;
+            if (slot.type == Impl::Slot::Type::Borrow) return 4;
+            return 5;
         };
         if (rank(a) != rank(b)) return rank(a) < rank(b);
         if (a.history && b.history && a.type == Impl::Slot::Type::Directory && b.type == Impl::Slot::Type::Directory)

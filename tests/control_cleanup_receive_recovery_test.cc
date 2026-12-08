@@ -562,6 +562,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-lineage") return produce_lineage(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-adjudication") return produce_adjudication(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-verified-receiver") return produce_adjudication_verified_receiver(argv[2]) ? 0 : 2;
+    if (argc == 3 && std::wstring(argv[1]) == L"--produce-open-final-receiver") return produce_adjudication_open_final_receiver(argv[2]) ? 0 : 2;
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-native-file") return produce_native_file(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-native-source") return produce_native_source(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 5 && std::wstring(argv[1]) == L"--produce-host") {
@@ -596,7 +597,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 2 && std::wstring(argv[1]) == L"--file-adjudication-tests") {
         native_file_disposition(); native_file_publication(); native_file_refusals(); native_file_confirmation_faults();
         native_file_preservation_and_absence(); native_file_cleanup_and_revocation_faults(); native_directory_disposition(); native_source_reconstruction();
-        native_file_tree_coordinator(); native_file_tree_successor_worker(); return failures ? 1 : 0;
+        native_file_tree_coordinator(); native_file_tree_successor_worker(); adjudication_open_receiver_recovery(); return failures ? 1 : 0;
     }
     if (argc == 2 && std::wstring(argv[1]) == L"--file-tree-tests") {
         native_file_tree_coordinator(); native_file_tree_successor_worker(); return failures ? 1 : 0;

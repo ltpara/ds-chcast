@@ -2,6 +2,8 @@
 
 日期：2026-12-08，按本轮 S04 接线进展更新。承接 [Windows 机器 producer 接线阶段](control-role-machine-producer-2026-12-07.md)。本文同时记录 broker v3 的协议边界和恢复裁决 claim 的 worker 接入；跨 SID 接管、资源 participant 实际恢复和真实服务验收仍未完成。
 
+本文的 participant 待办描述 claim 首次接线时的状态；后续完成的 ClipboardStaging/file tree participant 与 receiver/barrier terminal proof 见[文件树恢复记录](control-role-file-tree-recovery-2026-12-08.md)。当前执行顺序以[未完成工作清单](unfinished-work-2026-12-07.md)为准。
+
 ## 已完成
 
 服务控制协议的首次连接仍要求未绑定 `Poll`。worker 为当前调用方发放一次性 token，并把 token 绑定到调用方 logon SID、host ID、证书指纹、host runtime、worker session、worker PID 和创建时间。后续请求必须带当前 worker epoch、连续递增序号和同一组身份值。
@@ -41,7 +43,7 @@ Windows Release 目标 `chast-host-parity-test` 构建通过。完整 `host_pari
 
 ## 下一步
 
-1. 为 ClipboardStaging/file tree 实现一个完整恢复 participant：重建可信句柄和原 parent identity，保留 Intent/Result/unknown effect，验证 Close/Delete/Retire 与 participant 终态。
+1. 扩展已接入的 ClipboardStaging/file tree proof 至多列表/代次、取消/撤权、后台调用和 successor 再次崩溃场景。
 2. 在独立 SYSTEM 服务和交互用户环境运行 broker，验证 SCM 启动、worker 崩溃重启、服务重启、会话切换、writer lock、响应丢失和另一 SID 接管拒绝；当前协议测试仍是同一用户进程夹具。
 3. 逐项接入其他资源 participant，并形成原事务及全部恢复 participant 的最终状态；不能把 claim fence 当成实际清理完成。
 4. 增加持久幂等查询、设备签名回执、服务端确认、绑定和管理 UI，再评估是否开放默认生产恢复入口。

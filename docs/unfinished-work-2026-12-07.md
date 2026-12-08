@@ -2,7 +2,7 @@
 
 更新日期：2026-12-08。范围限定 Windows；分支 `codex/s04-recovery-receipts-2026-12-07`，本轮起始基于 `8bec9ca`。最新 broker 与恢复裁决接线见[受保护 broker 验证记录](control-role-broker-2026-12-08.md)，只读扫描阶段见[worker 恢复扫描记录](control-role-recovery-scan-2026-12-08.md)。
 
-代码修复继续推进。**S04 与 H02 整体尚未完成，默认生产持久恢复入口仍按启动角色和可信 producer 条件限制。**服务 worker 已完成机器 producer 的固定根 provisioning、factory 接线、只读恢复扫描，以及基于当前授权和完整 producer 退出证据发布原子 recovery claim 的 broker 接线。本轮又完成 ClipboardStaging/file tree participant coordinator 的阶段性交付和跨 worker successor fixture；receiver/barrier 最终证明、原事务终态、跨 SID 真实服务故障恢复、持久回执和 UI 仍未完成。本清单随本轮源码和文档一并提交；验证与同步状态以实际分支 Git 历史为准。本清单依据当前工作区、阶段测试日志及[总体功能台账](remaining-features-and-plan-2026-12-05.md)，不代表重新做过全仓或 RustDesk 对照审计。
+代码修复继续推进。**S04 与 H02 整体尚未完成，默认生产持久恢复入口仍按启动角色和可信 producer 条件限制。**服务 worker 已完成机器 producer 的固定根 provisioning、factory 接线、只读恢复扫描，以及基于当前授权和完整 producer 退出证据发布原子 recovery claim 的 broker 接线。本轮完成 ClipboardStaging/file tree participant coordinator，并补足已确认完整摘要/发布场景下 receiver 与 lifetime barrier 的独立恢复 terminal proof、borrow-before-barrier 次序及同 claim proof 重建。原事务终态、完整多列表生产接线、跨 SID 真实服务故障恢复、持久回执和 UI 仍未完成。本清单依据当前工作区、阶段测试日志及[总体功能台账](remaining-features-and-plan-2026-12-05.md)，不代表重新做过全仓或 RustDesk 对照审计。
 
 ## 最新已完成范围
 
@@ -14,7 +14,7 @@
 
 **文件处置成功或新 owner 的 AFE1 Verified，只证明该新 owner 的独立收尾，不能替代原事务的最终裁决、退役或归档。**
 
-2026-12-08 更新：CFO6 来源读取、文件/目录 native participant、ClipboardStaging participant discovery 和 successor claim 的阶段组件已经实现。coordinator 能从同一 sealed lineage 发现 payload、sidecar、目录、receiver、borrow 和 barrier；已确认的 predecessor terminal proof 可以在 successor worker 中重建，未确认 native effect 则继续 blocked/unknown。该阶段的 Windows Release 定向测试和 CTest 已通过。详细范围与限制见[ClipboardStaging/file tree participant recovery](control-role-file-tree-recovery-2026-12-08.md)。
+2026-12-08 更新：CFO6 来源读取、文件/目录 native participant、ClipboardStaging participant discovery 和 successor claim 的阶段组件已经实现。coordinator 能从同一 sealed lineage 发现 payload、sidecar、目录、receiver、borrow 和 barrier；已确认的 predecessor terminal proof 可以在 successor worker 中重建，未确认 native effect 则继续 blocked/unknown。续接修复后，完整摘要和实际发布已确认、但原 worker 在 receiver/barrier terminal 前退出的场景可由 successor 依据精确 producer exit 与 child proof 终态化；未完整登记或 unknown effect 仍保留 pending。Windows Release 定向测试 `control_cleanup_adjudication` **1/1（29.18 秒）**、`control_cleanup_file_adjudication` **1/1（69.07 秒）**分别通过，不合并成全量验收。详细范围与限制见[ClipboardStaging/file tree participant recovery](control-role-file-tree-recovery-2026-12-08.md)。
 
 ## 当前修复主线：S04
 
@@ -23,9 +23,9 @@
 | 顺序 | 未完成工作 | 下一交付与完成条件 |
 | --- | --- | --- |
 | 1 | CFO6 原 reader/source/hash/access 的生产闭环 | 来源重建和逐项关联组件已完成；仍需把真实发送/读取生命周期、确认丢失后的最终处置和原事务退役接入完整生产流程。不采用日志里的旧数值 HANDLE |
-| 2 | 原目录树、父子次序、借用与寿命屏障 | file tree participant coordinator 已覆盖 native 文件/目录、子到父顺序和 borrow/barrier discovery；仍需真实 receiver/barrier terminal proof、独立退出证明、逐列表退役和最终归档。身份不明、外部占用或残留对象必须保留明确状态 |
+| 2 | 原目录树、父子次序、借用与寿命屏障 | coordinator 已覆盖 native 文件/目录、子到父顺序及 borrow-before-barrier；已确认摘要/发布后的 receiver 与缺少原 barrier terminal 的 successor exit proof 已接线。仍需完整多列表/代次生产路径、borrow 跨 successor proof 复用、逐列表退役和最终归档。身份不明、外部占用或残留对象必须保留明确状态 |
 | 3 | 其余资源的持久恢复与最终裁决 | 继续覆盖输入/BlockInput、壁纸、电源、媒体、录制、helper、显示及连接等资源的原身份、实际效果与独立恢复义务。已有进程内清理结果和 producer 退出证据不能统一解释为系统状态已恢复 |
-| 4 | 完整 ClipboardStaging 与 HostServer 持久树 | participant coordinator 和 HostServer claim 后接线已完成阶段验证；仍需接入真实接收/发布、后台调用、取消、不同列表/生成号、实际发送路径和每个原列表的独立终态 |
+| 4 | 完整 ClipboardStaging 与 HostServer 持久树 | participant coordinator、HostServer claim 后接线和已确认完整摘要/发布场景的 receiver terminal proof 已完成阶段验证；仍需覆盖后台调用、取消/撤权、不同列表/生成号、实际发送路径和每个原列表的独立终态 |
 | 5 | 机器 producer、受限 broker 与边界覆盖 | 已完成 service worker 固定机器根、目录 provisioning、实际 identity factory、只读恢复扫描、完整 lineage/producer 退出重建、当前授权核验和原子 recovery claim；另有跨 worker successor fixture。仍需真实 SYSTEM/SCM、跨 SID 接管、broker 撤销/持久操作查询、长期运行、容量预留、日志增长及恢复再次崩溃验证 |
 | 6 | 未知原效果及异常恢复的整事务处置 | 现有代码已能保留无检查点、历史 CRQ2、申领 ACK 丢失和相关发布名称，但还需解决其全部资源义务及最终裁决。发布不确定时不能重复 Rename；旧备份或全部可信状态回退时需要明确协调路径 |
 | 7 | 原事务及全部恢复参加者的终态与退役 | 在逐资源实际证据成立后形成原 root 和全部恢复参加者的终态。原未知 API 结果保持可审计，不补造成功或 NotSubmitted；新协调资源完成不能替代旧事务完成 |
@@ -75,4 +75,4 @@
 
 跨平台完整客户端、官方 RustDesk 无修改协议兼容、远程打印、Switch Sides、软件 VP8/AV1、AV1 4:4:4、MaxMind 自动选路及 LDAP 组同步沿用原规划的条件或范围外状态；在线自动更新仍暂停，不列为本轮修复阻断项。
 
-后续顺序更新为：**S04 先完成 receiver/publication 与 lifetime barrier 的独立 terminal proof → 原事务最终 disposition、全部 participant/session 退役和归档约束 → 其他资源 participant → SYSTEM/SCM/跨 SID 真实服务验收 → 持久签名回执、服务端确认及绑定/UI → H02 精确重建和全部源事务归档 → C03 历史退出。**本轮 claim 已能启动 ClipboardStaging participant coordinator，但不能代替 receiver/barrier 终态、原事务最终处置或真实服务验收。其他产品事项按上述依赖及[总体规划](remaining-features-and-plan-2026-12-05.md)安排。
+后续顺序更新为：**S04 扩展 receiver 多列表/代次/取消等生产场景 → 原事务最终 disposition、全部 participant/session 退役和归档约束 → 其他资源 participant → SYSTEM/SCM/跨 SID 真实服务验收 → 持久签名回执、服务端确认及绑定/UI → H02 精确重建和全部源事务归档 → C03 历史退出。**已完成的 participant terminal proof 只覆盖其列明的阶段场景，不能替代原事务最终处置、完整产品路径或真实服务验收。其他产品事项按上述依赖及[总体规划](remaining-features-and-plan-2026-12-05.md)安排。
