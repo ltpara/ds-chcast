@@ -47,9 +47,15 @@ Windows Release 构建 `chast-control-cleanup-receive-recovery-test` 与 `chast-
 
 Windows Release 定向验证：重建 `chast-control-cleanup-receive-recovery-test` 成功；`control_cleanup_adjudication` **1/1（32.60 秒）**与 `control_cleanup_file_adjudication` **1/1（70.00 秒）**分别通过。此为两项独立定向结果，不是全量 CTest。构建仍有既有 MSVC `LNK4098` 警告。
 
+## 已确认取消恢复
+
+receiver history 现在可识别一种可安全终态化的取消：原 producer 已为 receiver 写入精确 Verified terminal、checkpoint/sidecar 链完整、没有 unresolved effect，且 payload 没有任何 Publish intent；digest 尚未确认或明确不匹配时，只能先由新 native participant 独立收尾实际 payload/sidecar，之后才产生 `CTRE4` receiver proof。成功回执绑定原 terminal/history、真实 producer exit 与两个 child proof。缺少原 receiver terminal、存在 Publish intent、unknown native effect、身份或权限不匹配仍拒绝完成；仅凭进程退出不把取消推断为成功。
+
+新增 Windows 回归覆盖已确认的半文件取消后 successor 删除实际未发布 partial 并终态化 receiver/barrier，以及 producer 在 receiver terminal 落盘前崩溃时保持 pending。恢复前还从同一 sealed journal 检查 ReceiveResume/Restart claim：若旧 receiver 已有后来代次，取消 proof 不得越过后继写入。最新 Release 构建 `chast-control-cleanup-receive-recovery-test` 成功；当前代码版本的 `control_cleanup_receive_restart` **1/1（117.47 秒）**通过；另一批 `control_cleanup_receive_history`、`control_cleanup_receive_publication`、`control_cleanup_adjudication`、`control_cleanup_file_adjudication` **4/4（159.08 秒）**通过。此前另一批 `control_cleanup_receive_recovery`、`control_cleanup_receive_resume`、`control_cleanup_receive_resume_history` 也通过，分别记录，不合并为全量验收。该阶段不覆盖撤权期间的真实 SYSTEM worker、HostServer 后台接收或所有多个剪贴板列表。
+
 ## 尚未完成
 
-receiver/barrier proof 目前覆盖已确认完整摘要和 native publication history 的恢复，不等同于真实剪贴板公开可见性、所有不同列表/代次、取消/撤权及后台发送路径的完整 receiver 生命周期验收。未知 native effect、效果确认丢失但无法重建的对象、外部占用和身份不明仍保持 blocked/unknown。borrow 的跨 successor predecessor terminal proof 复用、原 root 最终裁决/全部 session 退役/claim 关闭/归档压缩仍未完成。
+receiver/barrier proof 目前覆盖已确认完整摘要/native publication 和精确确认的未发布取消，不等同于真实剪贴板公开可见性、所有不同列表、撤权及后台发送路径的完整 receiver 生命周期验收。未知 native effect、效果确认丢失但无法重建的对象、外部占用和身份不明仍保持 blocked/unknown。borrow 的跨 successor predecessor terminal proof 复用、原 root 最终裁决/全部 session 退役/claim 关闭/归档压缩仍未完成。
 
 participant 全部完成后，原事务仍缺少最终 disposition、全部 session/producer 退役、recovery claim 关闭、unknown effect 最终协调、签名回执确认后的归档和压缩约束。输入、BlockInput、壁纸、电源、媒体、录制、helper、显示和连接等资源也没有接入同等完整的 participant recovery。
 

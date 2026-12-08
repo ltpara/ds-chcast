@@ -22,6 +22,34 @@ bool produce_adjudication_open_final_receiver(const std::filesystem::path& base)
         !receiver->receiver->finish(final, &error)) return false;
     ExitProcess(0);
 }
+bool produce_adjudication_cancelled_receiver(const std::filesystem::path& base) {
+    chast_test_receive::Fixture f({}, base / "producer");
+    auto receiver = f.receive(payload, 76, {}, {}, {}, true, true);
+    FileReceiveCheckpoint checkpoint; std::string error;
+    const size_t prefix = payload.size() / 2;
+    if (!receiver || !receiver->receiver || !receiver->receiver->checkpoint(checkpoint, &error) ||
+        !receiver->receiver->write(reinterpret_cast<const uint8_t*>(payload.data()), prefix, &error)) {
+        std::printf("cancelled receiver setup: %s\n", error.c_str()); return false;
+    }
+    (void)receiver->receiver->abort(false, &error);
+    receiver->journal->close_admission();
+    if (!chast_test_receive::wait_original([&] { return receiver->journal->poll(&error); })) {
+        std::printf("cancelled receiver terminal: %s\n", error.c_str()); return false;
+    }
+    ExitProcess(0);
+}
+bool produce_adjudication_cancelled_receiver_before_terminal(const std::filesystem::path& base) {
+    chast_test_receive::Fixture f({}, base / "producer");
+    auto receiver = f.receive(payload, 75, {}, {}, {}, true, true);
+    FileReceiveCheckpoint checkpoint; std::string error;
+    const size_t prefix = payload.size() / 2;
+    if (!receiver || !receiver->receiver || !receiver->receiver->checkpoint(checkpoint, &error) ||
+        !receiver->receiver->write(reinterpret_cast<const uint8_t*>(payload.data()), prefix, &error)) {
+        std::printf("unconfirmed cancellation setup: %s\n", error.c_str()); return false;
+    }
+    (void)receiver->receiver->abort(false, &error);
+    ExitProcess(0);
+}
 int produce_adjudication_multiple_final_receivers(const std::filesystem::path& base) {
     chast_test_receive::Fixture f({}, base / "producer");
     const auto first_payload = payload;
@@ -110,6 +138,16 @@ struct AdjudicationFixture {
     bool ready_open_final_receiver() {
         DWORD code = 99;
         return child.launch(L"--produce-open-final-receiver \"" + scratch.base.wstring() + L"\"") &&
+            WaitForSingleObject(child.value.hProcess, 15000) == WAIT_OBJECT_0 && GetExitCodeProcess(child.value.hProcess, &code) && !code && source();
+    }
+    bool ready_cancelled_receiver() {
+        DWORD code = 99;
+        return child.launch(L"--produce-cancelled-receiver \"" + scratch.base.wstring() + L"\"") &&
+            WaitForSingleObject(child.value.hProcess, 15000) == WAIT_OBJECT_0 && GetExitCodeProcess(child.value.hProcess, &code) && !code && source();
+    }
+    bool ready_cancelled_receiver_before_terminal() {
+        DWORD code = 99;
+        return child.launch(L"--produce-cancelled-receiver-before-terminal \"" + scratch.base.wstring() + L"\"") &&
             WaitForSingleObject(child.value.hProcess, 15000) == WAIT_OBJECT_0 && GetExitCodeProcess(child.value.hProcess, &code) && !code && source();
     }
     bool ready_multiple_final_receivers() {
@@ -519,6 +557,59 @@ void adjudication_multiple_receiver_generations() {
     }
     check(complete && state.complete && state.pending == 0 && both_terminal,
         "successor recovery settles each receiver generation independently before terminalizing their shared lifetime barrier");
+}
+void adjudication_cancelled_receiver_recovery() {
+    AdjudicationFixture f;
+    if (!f.ready_cancelled_receiver()) { std::printf("cancelled receiver source: %s\n", f.error.c_str()); check(false, "cancelled receiver reconstructs after its producer exit"); return; }
+    const auto& lineage = *f.request.producers->lineage();
+    std::shared_ptr<const ControlCleanupReceiveHistory> history;
+    for (const auto& resource : lineage.original().resources) if (resource.kind == ControlCleanupResourceKind::ClipboardStaging &&
+        resource.prepared.size() >= 4 && std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CRP2")) {
+        history = ControlCleanupReceiveHistory::read(f.request.journal, lineage.original().context.session_id, resource.id, 0, &f.error);
+        break;
+    }
+    const auto payload_history = history ? ControlCleanupFileHistory::read(f.request.producers->lineage(),
+        lineage.original().context.session_id, history->checkpoint().binding.file_resource, &f.error) : nullptr;
+    check(history && history->independently_terminalizable() && !history->final_digest_observed() && payload_history &&
+        !payload_history->publication_attempted(), "only an acknowledged non-publication cancellation qualifies for receiver terminal recovery");
+    if (!history || !payload_history || !history->independently_terminalizable()) return;
+    const auto claim = f.request.journal->claim_adjudication(*f.security, f.grant("cancelled-receiver-recovery"), now, &f.error);
+    std::string tree_error;
+    const auto tree = claim ? ControlCleanupFileTreeRecovery::allocate(claim, f.security, [] { return now; }, &tree_error) : nullptr;
+    const bool complete = tree && tree->reconcile(&tree_error);
+    const auto current = f.request.journal->sessions();
+    const auto successor = claim ? std::find_if(current.begin(), current.end(), [&](const auto& session) { return session.context == claim->owner(); }) : current.end();
+    const auto participant = ControlCleanupAdjudicationClaim::participant_resource_id(
+        lineage.original().context.session_id, history->checkpoint().binding.resource, 3);
+    const auto saved = successor == current.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
+        std::find_if(successor->resources.begin(), successor->resources.end(), [participant](const auto& resource) { return resource.id == participant; });
+    check(complete && tree->status().complete && successor != current.end() && saved != successor->resources.end() &&
+        saved->disposition == ControlCleanupDisposition::Verified && saved->retirement_evidence.size() > 4 &&
+        std::equal(saved->retirement_evidence.begin(), saved->retirement_evidence.begin() + 4, "CTRE4"),
+        "successor deletes only the confirmed unpublished partial and terminalizes its cancelled receiver");
+
+    AdjudicationFixture pending_fixture;
+    if (!pending_fixture.ready_cancelled_receiver_before_terminal()) {
+        check(false, "unconfirmed cancellation source reconstructs without a receiver terminal"); return;
+    }
+    const auto& pending_lineage = *pending_fixture.request.producers->lineage();
+    std::shared_ptr<const ControlCleanupReceiveHistory> pending_history;
+    for (const auto& resource : pending_lineage.original().resources) if (resource.kind == ControlCleanupResourceKind::ClipboardStaging &&
+        resource.prepared.size() >= 4 && std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CRP2")) {
+        pending_history = ControlCleanupReceiveHistory::read(pending_fixture.request.journal,
+            pending_lineage.original().context.session_id, resource.id, 0, &pending_fixture.error);
+        break;
+    }
+    const auto pending_claim = pending_fixture.request.journal->claim_adjudication(*pending_fixture.security,
+        pending_fixture.grant("unconfirmed-cancelled-receiver"), now, &pending_fixture.error);
+    std::string pending_error;
+    const auto pending_tree = pending_claim ? ControlCleanupFileTreeRecovery::allocate(
+        pending_claim, pending_fixture.security, [] { return now; }, &pending_error) : nullptr;
+    const bool pending_complete = pending_tree && pending_tree->reconcile(&pending_error);
+    const auto pending_state = pending_tree ? pending_tree->status() : ControlCleanupFileTreeRecoveryStatus{};
+    check(pending_history && !pending_history->independently_terminalizable() && !pending_complete &&
+        !pending_state.complete && pending_state.pending != 0,
+        "producer exit alone cannot promote an unconfirmed cancellation to a terminal receiver proof");
 }
 void adjudication_scope_replay() {
     AdjudicationFixture f; if (!f.ready(2)) { check(false, "semantic adjudication source opens"); return; }

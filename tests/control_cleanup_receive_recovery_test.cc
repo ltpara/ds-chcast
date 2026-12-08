@@ -564,6 +564,8 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-adjudication") return produce_adjudication(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-verified-receiver") return produce_adjudication_verified_receiver(argv[2]) ? 0 : 2;
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-open-final-receiver") return produce_adjudication_open_final_receiver(argv[2]) ? 0 : 2;
+    if (argc == 3 && std::wstring(argv[1]) == L"--produce-cancelled-receiver") return produce_adjudication_cancelled_receiver(argv[2]) ? 0 : 2;
+    if (argc == 3 && std::wstring(argv[1]) == L"--produce-cancelled-receiver-before-terminal") return produce_adjudication_cancelled_receiver_before_terminal(argv[2]) ? 0 : 2;
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-multiple-final-receivers") return produce_adjudication_multiple_final_receivers(argv[2]);
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-native-file") return produce_native_file(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-native-source") return produce_native_source(argv[2], _wtoi(argv[3])) ? 0 : 2;
@@ -591,7 +593,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 2 && std::wstring(argv[1]) == L"--adjudication-tests") {
         adjudication_authority(); adjudication_claims(); adjudication_faults_and_stale(); adjudication_departed_successors();
         adjudication_barrier_departed_producer_outcomes(); adjudication_verified_receiver_successor();
-        adjudication_multiple_receiver_generations(); adjudication_scope_replay(); return failures ? 1 : 0;
+        adjudication_multiple_receiver_generations(); adjudication_cancelled_receiver_recovery(); adjudication_scope_replay(); return failures ? 1 : 0;
     }
     if (argc == 2 && std::wstring(argv[1]) == L"--source-history-tests") {
         native_source_reconstruction(); return failures ? 1 : 0;

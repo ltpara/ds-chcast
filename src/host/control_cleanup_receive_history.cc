@@ -347,7 +347,8 @@ struct ControlCleanupReceiveHistory::Impl {
     DirectoryIdentity payload_identity, sidecar_identity;
     Bytes proof;
     uint64_t count = 0;
-    bool unresolved = false, final_digest = false, verified_terminal = false;
+    bool unresolved = false, final_digest = false, verified_terminal = false, discarded_terminal = false;
+    bool publication_attempted = false, recovery_alias_present = false;
 };
 ControlCleanupReceiveHistory::ControlCleanupReceiveHistory(std::shared_ptr<const Impl> p) : impl_(std::move(p)) {}
 std::shared_ptr<const ControlCleanupReceiveHistory> ControlCleanupReceiveHistory::read(
@@ -447,23 +448,37 @@ std::shared_ptr<const ControlCleanupReceiveHistory> ControlCleanupReceiveHistory
         p->unresolved = p->unresolved || h->resource().effect_pending;
         if (!journal->history_current(*h)) return reject("original checkpoint lineage advanced during reconstruction");
     }
-    if (logical.resource().disposition == ControlCleanupDisposition::Verified && p->final_digest &&
-        final_digest_matches && sidecar_ack && !p->unresolved) {
+    for (const auto& record : p->payload->records()) {
+        if (record.kind != Kind::Intent && record.kind != Kind::CleanupIntent && record.kind != Kind::NotSubmitted) continue;
+        FileObjectIntent native_intent;
+        if (!intent(record.data, native_intent)) return reject("original receive payload has a malformed native operation");
+        p->publication_attempted = p->publication_attempted || native_intent.api == FileObjectApi::Publish;
+    }
+    const auto snapshot = journal->store_history(error);
+    if (!snapshot || snapshot->sequence() != logical.sequence() || snapshot->head() != logical.head())
+        return reject("original receive tree advanced during reconstruction");
+    for (const auto& record : snapshot->records()) if (record.operation.claim &&
+        (record.operation.kind == Kind::ReceiveResumeClaim || record.operation.kind == Kind::ReceiveRestartClaim) &&
+        record.operation.claim->original_session == session && record.operation.claim->original_file == receive.file_resource)
+        p->recovery_alias_present = true;
+    if (logical.resource().disposition == ControlCleanupDisposition::Verified && sidecar_ack && !p->unresolved && p->count) {
         Bytes terminal{'C','R','T','1'}; hash(terminal, encoded);
-        number(terminal, 1, 1); number(terminal, 1, 1); hash(terminal, digest_intent);
-        number(terminal, 1, 1); number(terminal, 1, 1);
+        number(terminal, 1, 1); number(terminal, p->final_digest, 1); hash(terminal, p->final_digest ? digest_intent : Bytes{});
+        number(terminal, p->final_digest, 1); number(terminal, final_digest_matches, 1);
         if (receive.sidecar_required) {
             terminal[3] = '2'; number(terminal, 1, 1); number(terminal, 1, 1); hash(terminal, sidecar_proof);
         }
-        if (p->count) {
-            terminal[3] = '3'; number(terminal, p->count); hash(terminal, latest_checkpoint_result);
-            number(terminal, 1, 1); number(terminal, latest_checkpoint.ordinal); number(terminal, latest_checkpoint.offset);
-            number(terminal, latest_checkpoint.flush_sequence); terminal.insert(terminal.end(), latest_checkpoint.prefix_digest.begin(), latest_checkpoint.prefix_digest.end());
-        }
+        terminal[3] = '3'; number(terminal, p->count); hash(terminal, latest_checkpoint_result);
+        number(terminal, 1, 1); number(terminal, latest_checkpoint.ordinal); number(terminal, latest_checkpoint.offset);
+        number(terminal, latest_checkpoint.flush_sequence); terminal.insert(terminal.end(), latest_checkpoint.prefix_digest.begin(), latest_checkpoint.prefix_digest.end());
         number(terminal, 1, 1); number(terminal, 1, 1); number(terminal, 1, 1);
-        p->verified_terminal = terminal == logical.resource().retirement_evidence;
+        if (terminal == logical.resource().retirement_evidence) {
+            p->verified_terminal = p->final_digest && final_digest_matches;
+            p->discarded_terminal = !p->publication_attempted && !p->recovery_alias_present && (!p->final_digest || !final_digest_matches);
+        }
     }
-    if (!journal->history_current(logical) || !journal->history_current(*p->payload) || !journal->history_current(*p->sidecar))
+    if (!journal->history_current(*snapshot) || !journal->history_current(logical) ||
+        !journal->history_current(*p->payload) || !journal->history_current(*p->sidecar))
         return reject("original checkpoint chain advanced during reconstruction; read again at one chain point");
     return std::shared_ptr<const ControlCleanupReceiveHistory>(new const ControlCleanupReceiveHistory(std::move(p)));
 }
@@ -506,11 +521,13 @@ bool ControlCleanupReceiveHistory::original_data_open() const {
 }
 bool ControlCleanupReceiveHistory::independently_terminalizable() const {
     const auto disposition = impl_->logical->resource().disposition;
-    if (impl_->unresolved || !impl_->final_digest || impl_->logical->session_ended() || impl_->logical->resource().effect_pending) return false;
-    if (disposition == ControlCleanupDisposition::Open) return std::all_of(impl_->lineage.begin(), impl_->lineage.end(), [](const auto& h) {
+    if (impl_->unresolved || impl_->logical->session_ended() || impl_->logical->resource().effect_pending ||
+        impl_->payload->resource().disposition == ControlCleanupDisposition::Abandoned ||
+        impl_->sidecar->resource().disposition == ControlCleanupDisposition::Abandoned) return false;
+    if (disposition == ControlCleanupDisposition::Open) return impl_->final_digest && std::all_of(impl_->lineage.begin(), impl_->lineage.end(), [](const auto& h) {
         return !h->session_ended() && h->resource().disposition == ControlCleanupDisposition::Open && !h->resource().effect_pending;
     });
-    if (disposition != ControlCleanupDisposition::Verified || !impl_->verified_terminal) return false;
+    if (disposition != ControlCleanupDisposition::Verified || (!impl_->verified_terminal && !impl_->discarded_terminal)) return false;
     return std::all_of(impl_->lineage.begin(), impl_->lineage.end(), [](const auto& h) {
         return !h->session_ended() && h->resource().disposition != ControlCleanupDisposition::Abandoned &&
             !h->resource().effect_pending && (h->resource().disposition != ControlCleanupDisposition::Verified ||
