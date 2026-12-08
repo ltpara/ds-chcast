@@ -19,6 +19,7 @@
 #include "access_ticket_vector.h"
 #include "../src/host/file_send_source.h"
 #include <openssl/sha.h>
+#include <set>
 #include <type_traits>
 
 namespace {
@@ -563,6 +564,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-adjudication") return produce_adjudication(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-verified-receiver") return produce_adjudication_verified_receiver(argv[2]) ? 0 : 2;
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-open-final-receiver") return produce_adjudication_open_final_receiver(argv[2]) ? 0 : 2;
+    if (argc == 3 && std::wstring(argv[1]) == L"--produce-multiple-final-receivers") return produce_adjudication_multiple_final_receivers(argv[2]);
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-native-file") return produce_native_file(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-native-source") return produce_native_source(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 5 && std::wstring(argv[1]) == L"--produce-host") {
@@ -589,7 +591,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 2 && std::wstring(argv[1]) == L"--adjudication-tests") {
         adjudication_authority(); adjudication_claims(); adjudication_faults_and_stale(); adjudication_departed_successors();
         adjudication_barrier_departed_producer_outcomes(); adjudication_verified_receiver_successor();
-        adjudication_scope_replay(); return failures ? 1 : 0;
+        adjudication_multiple_receiver_generations(); adjudication_scope_replay(); return failures ? 1 : 0;
     }
     if (argc == 2 && std::wstring(argv[1]) == L"--source-history-tests") {
         native_source_reconstruction(); return failures ? 1 : 0;

@@ -41,6 +41,12 @@ CTest 最终结果：`control_cleanup_adjudication` 与 `control_cleanup_file_ad
 
 Windows Release 构建 `chast-control-cleanup-receive-recovery-test` 与 `chast-service` 成功。后续定向 CTest 分批通过：`control_cleanup_adjudication` **1/1（29.18 秒）**；`control_cleanup_file_adjudication` **1/1（69.07 秒）**。两批不合并为全量验收。MSVC `LNK4098` 默认库冲突警告仍存在，没有新增编译错误。
 
+## 多 receiver 代次回归
+
+后续增加同一 source lineage 内两个不同 transfer ID 与 staging generation 的 receiver 回归：第一个 receiver 完成 publication 并在原 producer 中确认 terminal，第二个已 publication 但 producer 在 receiver/barrier terminal 前退出。successor 必须从 sealed lineage 分别重建两段 history，证明恰有一个原 receiver 已 terminal，并在同一 claim 下为两代分别产生精确 `CTRE4` participant proof，随后以两份 child proof 终态化共享 lifetime barrier。该测试不模拟不同系统剪贴板列表，也不替代 HostServer 后台路径或真实公开可见性验收。
+
+Windows Release 定向验证：重建 `chast-control-cleanup-receive-recovery-test` 成功；`control_cleanup_adjudication` **1/1（32.60 秒）**与 `control_cleanup_file_adjudication` **1/1（70.00 秒）**分别通过。此为两项独立定向结果，不是全量 CTest。构建仍有既有 MSVC `LNK4098` 警告。
+
 ## 尚未完成
 
 receiver/barrier proof 目前覆盖已确认完整摘要和 native publication history 的恢复，不等同于真实剪贴板公开可见性、所有不同列表/代次、取消/撤权及后台发送路径的完整 receiver 生命周期验收。未知 native effect、效果确认丢失但无法重建的对象、外部占用和身份不明仍保持 blocked/unknown。borrow 的跨 successor predecessor terminal proof 复用、原 root 最终裁决/全部 session 退役/claim 关闭/归档压缩仍未完成。

@@ -22,6 +22,27 @@ bool produce_adjudication_open_final_receiver(const std::filesystem::path& base)
         !receiver->receiver->finish(final, &error)) return false;
     ExitProcess(0);
 }
+int produce_adjudication_multiple_final_receivers(const std::filesystem::path& base) {
+    chast_test_receive::Fixture f({}, base / "producer");
+    const auto first_payload = payload;
+    const std::string second_payload = "second transfer in a later staging generation";
+    auto first = f.receive(first_payload, 77, {}, {}, {}, true, true);
+    FileReceiveCheckpoint first_checkpoint; std::string error, first_final;
+    if (!first || !first->receiver || !first->receiver->checkpoint(first_checkpoint, &error) ||
+        !first->receiver->write(reinterpret_cast<const uint8_t*>(first_payload.data()), first_payload.size(), &error) ||
+        !first->receiver->finish(first_final, &error)) { std::printf("multi receiver first finish: %s\n", error.c_str()); return 10; }
+    first->journal->close_admission();
+    if (!chast_test_receive::wait_original([&] { return first->journal->poll(&error); })) {
+        std::printf("multi receiver first terminal: %s\n", error.c_str()); return 12;
+    }
+    f.generation = generate_control_cleanup_id();
+    auto second = f.receive(second_payload, 78, {}, {}, {}, true, true);
+    FileReceiveCheckpoint second_checkpoint; std::string second_final;
+    if (!second || !second->receiver || !second->receiver->checkpoint(second_checkpoint, &error) ||
+        !second->receiver->write(reinterpret_cast<const uint8_t*>(second_payload.data()), second_payload.size(), &error) ||
+        !second->receiver->finish(second_final, &error)) { std::printf("multi receiver second finish: %s\n", error.c_str()); return 13; }
+    ExitProcess(0);
+}
 struct AdjudicationFixture {
     Scratch scratch;
     Process child;
@@ -90,6 +111,13 @@ struct AdjudicationFixture {
         DWORD code = 99;
         return child.launch(L"--produce-open-final-receiver \"" + scratch.base.wstring() + L"\"") &&
             WaitForSingleObject(child.value.hProcess, 15000) == WAIT_OBJECT_0 && GetExitCodeProcess(child.value.hProcess, &code) && !code && source();
+    }
+    bool ready_multiple_final_receivers() {
+        DWORD code = 99;
+        if (!child.launch(L"--produce-multiple-final-receivers \"" + scratch.base.wstring() + L"\"") ||
+            WaitForSingleObject(child.value.hProcess, 15000) != WAIT_OBJECT_0 || !GetExitCodeProcess(child.value.hProcess, &code)) return false;
+        if (code) { std::printf("multiple receiver producer exit code: %lu\n", code); return false; }
+        return source();
     }
     Hello ticket(const ControlCleanupAdjudicationRequest& r, const std::string& id, uint32_t mask = permissions, bool legacy = false) {
         ControlCleanupReceiveRecoveryRequest input; input.owner = r.owner; return hello(input, id, mask, "alice", legacy);
@@ -443,6 +471,54 @@ void adjudication_open_receiver_recovery() {
         saved->retirement_evidence.size() > 4 && std::equal(saved->retirement_evidence.begin(), saved->retirement_evidence.begin() + 4, "CTRE4") &&
         std::search(saved->retirement_evidence.begin(), saved->retirement_evidence.end(), exit_digest.begin(), exit_digest.end()) != saved->retirement_evidence.end(),
         "new worker proves the actual receiver publication and terminal state using its exact original producer exit evidence");
+}
+void adjudication_multiple_receiver_generations() {
+    AdjudicationFixture f;
+    if (!f.ready_multiple_final_receivers()) { std::printf("multiple final receiver source: %s\n", f.error.c_str()); check(false, "multiple generation receiver source reconstructs after producer exit"); return; }
+    const auto& lineage = *f.request.producers->lineage();
+    std::vector<std::shared_ptr<const ControlCleanupReceiveHistory>> histories;
+    for (const auto& resource : lineage.original().resources) {
+        if (resource.kind != ControlCleanupResourceKind::ClipboardStaging || resource.prepared.size() < 4 ||
+            !std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CRP2")) continue;
+        const auto history = ControlCleanupReceiveHistory::read(f.request.journal, lineage.original().context.session_id, resource.id, 0, &f.error);
+        if (history) histories.push_back(history);
+    }
+    std::set<std::string> generations;
+    std::set<uint32_t> transfers;
+    size_t previously_terminal = 0;
+    for (const auto& history : histories) {
+        generations.insert(history->checkpoint().binding.offer.generation);
+        transfers.insert(history->checkpoint().binding.offer.transfer_id);
+        previously_terminal += history->independently_terminalizable() &&
+            std::any_of(lineage.original().resources.begin(), lineage.original().resources.end(), [&](const auto& resource) {
+                return resource.id == history->checkpoint().binding.resource && resource.disposition == ControlCleanupDisposition::Verified;
+            });
+        const auto payload_history = ControlCleanupFileHistory::read(f.request.producers->lineage(),
+            lineage.original().context.session_id, history->checkpoint().binding.file_resource, &f.error);
+        if (!payload_history || !payload_history->publication_attempted()) { histories.clear(); break; }
+    }
+    check(histories.size() == 2 && generations.size() == 2 && transfers.size() == 2 && previously_terminal == 1,
+        "same source lineage preserves separate transfer generations and one completed receiver beside one open receiver");
+    if (histories.size() != 2) return;
+    const auto claim = f.request.journal->claim_adjudication(*f.security, f.grant("multiple-receiver-generations"), now, &f.error);
+    std::string tree_error;
+    const auto tree = claim ? ControlCleanupFileTreeRecovery::allocate(claim, f.security, [] { return now; }, &tree_error) : nullptr;
+    const bool complete = tree && tree->reconcile(&tree_error);
+    const auto state = tree ? tree->status() : ControlCleanupFileTreeRecoveryStatus{};
+    const auto current = f.request.journal->sessions();
+    const auto successor = claim ? std::find_if(current.begin(), current.end(), [&](const auto& session) { return session.context == claim->owner(); }) : current.end();
+    bool both_terminal = successor != current.end();
+    for (const auto& history : histories) {
+        const auto participant = ControlCleanupAdjudicationClaim::participant_resource_id(
+            lineage.original().context.session_id, history->checkpoint().binding.resource, 3);
+        const auto saved = successor == current.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
+            std::find_if(successor->resources.begin(), successor->resources.end(), [participant](const auto& resource) { return resource.id == participant; });
+        both_terminal = both_terminal && saved != successor->resources.end() &&
+            saved->disposition == ControlCleanupDisposition::Verified && saved->retirement_evidence.size() > 4 &&
+            std::equal(saved->retirement_evidence.begin(), saved->retirement_evidence.begin() + 4, "CTRE4");
+    }
+    check(complete && state.complete && state.pending == 0 && both_terminal,
+        "successor recovery settles each receiver generation independently before terminalizing their shared lifetime barrier");
 }
 void adjudication_scope_replay() {
     AdjudicationFixture f; if (!f.ready(2)) { check(false, "semantic adjudication source opens"); return; }
