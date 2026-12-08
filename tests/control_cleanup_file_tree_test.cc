@@ -35,6 +35,8 @@ struct Fixture {
     std::shared_ptr<ControlCleanupAdmission> admission;
     std::shared_ptr<ControlCleanupBarrierJournal> barrier;
     std::shared_ptr<Lifetime> lifetime = std::make_shared<Lifetime>();
+    std::vector<std::shared_ptr<Lifetime>> lifetimes{lifetime};
+    std::vector<std::shared_ptr<ControlCleanupBarrierJournal>> barriers;
     std::vector<std::shared_ptr<ControlCleanupFileTree>> trees;
     std::vector<std::unique_ptr<FileReceiver>> receivers;
     std::vector<FileCleanupObservation> cleanups;
@@ -60,9 +62,23 @@ struct Fixture {
                 proof.insert(proof.end(), status.binding.object.begin(), status.binding.object.end()); }
             return CleanupBarrierProof{life->retired.load(), complete, std::move(proof)};
         }, barrier, &error);
+        if (barrier) barriers.push_back(barrier);
     }
-    std::shared_ptr<ControlCleanupFileTree> tree() {
-        std::string error; auto value = ControlCleanupFileTree::create(admission, resources, barrier, &error,
+    // A second clipboard list is a second original generation with its own
+    // lifetime observations; the first list keeps its own.
+    std::shared_ptr<ControlCleanupBarrierJournal> next_barrier(const std::shared_ptr<Lifetime>& life, uint64_t generation) {
+        std::shared_ptr<ControlCleanupBarrierJournal> created; std::string error; if (!admission || !life) return {};
+        if (!admission->prepare_cleanup_barrier(Kind::ClipboardStaging, generation, [life] {
+            std::vector<FileReceiveCallObservation> calls; { std::lock_guard lock(life->mutex); calls = life->calls; }
+            bool complete = life->retired && life->publication_drained; std::vector<uint8_t> proof{'O','T','L','1'};
+            for (const auto& call : calls) { const auto status = call.status(); complete &= status.complete();
+                proof.insert(proof.end(), status.binding.object.begin(), status.binding.object.end()); }
+            return CleanupBarrierProof{life->retired.load(), complete, std::move(proof)};
+        }, created, &error) || !created) { std::printf("     barrier: %s\n", error.c_str()); return {}; }
+        barriers.push_back(created); lifetimes.push_back(life); return created;
+    }
+    std::shared_ptr<ControlCleanupFileTree> tree(const std::shared_ptr<ControlCleanupBarrierJournal>& generation) {
+        std::string error; auto value = ControlCleanupFileTree::create(admission, resources, generation, &error,
             [this](const auto& intent) -> std::optional<DirectoryResult> {
                 if (intent.api == DirectoryApi::Create) ++creates;
                 return directory_api ? directory_api(intent) : std::optional<DirectoryResult>{};
@@ -71,20 +87,24 @@ struct Fixture {
             });
         trees.push_back(value); if (!value || !value->ready()) std::printf("     tree create: %s\n", error.c_str()); return value;
     }
+    std::shared_ptr<ControlCleanupFileTree> tree() { return tree(barrier); }
     FileReceiveOptions offer(const std::shared_ptr<ControlCleanupFileTree>& tree, uint32_t transfer = 51) {
         FileReceiveOptions options; if (!tree) return options;
         options.directory = tree->directory(); options.relative_path = "Documents/Reports"; options.name = "payload.bin"; options.transfer_id = transfer;
         const std::string bytes = "original tree receiver"; options.size = bytes.size(); SHA256(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), options.sha256.data()); return options;
     }
-    FileReceiver* receive(const std::shared_ptr<ControlCleanupFileTree>& tree, const FileReceiveOptions& options) {
-        if (!tree) return nullptr; std::string error; FileCleanupObservation cleanup;
+    FileReceiver* receive(const std::shared_ptr<ControlCleanupFileTree>& tree, const FileReceiveOptions& options,
+                          const std::shared_ptr<Lifetime>& generation = {}) {
+        if (!tree) return nullptr; const auto owner = generation ? generation : lifetime;
+        std::string error; FileCleanupObservation cleanup;
         auto receiver = tree->receive(options, &error, &cleanup); cleanups.push_back(cleanup);
         if (!receiver) { std::printf("     tree receive: %s\n", error.c_str()); return nullptr; }
-        { std::lock_guard lock(lifetime->mutex); lifetime->calls.push_back(receiver->observe_receive_calls()); }
+        { std::lock_guard lock(owner->mutex); owner->calls.push_back(receiver->observe_receive_calls()); }
         const auto original = receiver.get(); receivers.push_back(std::move(receiver)); return original;
     }
     void stop() {
-        lifetime->retired = true; if (!admission) return;
+        for (const auto& life : lifetimes) if (life) life->retired = true;
+        if (!admission) return;
         InputCleanupStatus input; input.thread_joined = true; QuicTransportCleanupStatus transport;
         transport.started = transport.permissions_closed = transport.connection_closed = transport.callbacks_drained = transport.streams_closed = true;
         admission->observe_cleanup(input, transport);
@@ -199,10 +219,83 @@ void held_directory_creation() {
     check(!created && f.finish() && f.admission->verified() && f.creates == 2,
         "the original held Create result retires after returning and cannot authorize a late descendant");
 }
+void replaced_generation_retirement() {
+    Fixture f;
+    auto replacement = std::make_shared<Lifetime>();
+    auto second_barrier = f.next_barrier(replacement, 91);
+    auto first = f.tree(), second = f.tree(second_barrier);
+    if (!first || !second || !first->ready() || !second->ready() || !second_barrier) { check(false, "replaced generation fixture roots create"); return; }
+    auto one = f.receive(first, f.offer(first, 55)), two = f.receive(second, f.offer(second, 56), replacement);
+    std::string published, replacement_published;
+    if (!finish_receiver(one, published) || !finish_receiver(two, replacement_published)) { check(false, "replaced generation fixture publishes both lists"); return; }
+    // The viewer replaces its clipboard list. Only the first generation stops
+    // being reachable; the original session and its second list keep running.
+    f.lifetime->retired = true; std::string error;
+    f.lifetime->publication_drained = false;
+    const bool retired = f.admission->retire_staging_tree(f.barrier, &error);
+    if (!retired) std::printf("     retire: %s\n", error.c_str());
+    const auto observation = f.admission->observe_staging_tree(f.barrier);
+    const auto pending = observation.status();
+    check(retired && pending.observed && !observation.complete() && !pending.calls_drained && !pending.worker_joined &&
+        std::filesystem::exists(path(published)) && std::filesystem::exists(path(first->directory())),
+        "a replaced list stays pending and preserves its tree until the publication callback drains");
+    const auto count = f.creates.load();
+    check(!first->ensure_directory("Late", &error) && f.creates == count,
+        "the retired generation refuses late table expansion without another native Create");
+    check(second->ensure_directory("Later", &error) && f.creates == count + 1,
+        "the online session still stages its replacement list while the earlier generation retires");
+    f.lifetime->publication_drained = true;
+    bool done = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
+    while (!done && std::chrono::steady_clock::now() < deadline) {
+        f.admission->retry(); done = observation.complete();
+        if (!done) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    check(done && !std::filesystem::exists(path(published)) && !std::filesystem::exists(path(first->directory())),
+        "the replaced generation deletes its own published payload and tree while the session stays online");
+    check(std::filesystem::exists(path(replacement_published)) && second->ready() && !second_barrier->verified(),
+        "the replacement generation keeps its payload and its own unverified lifetime barrier");
+    check(observation.status().disposition == FileCleanupDisposition::Removed && !f.admission->verified(),
+        "an early generation retirement reports a removed disposition and never publishes the owner's final one");
+    check(f.finish() && f.admission->verified() && !std::filesystem::exists(path(replacement_published)) &&
+        !std::filesystem::exists(path(second->directory())),
+        "the original session retires the replacement generation once both generations are actually gone");
+    const auto late_observation = f.admission->observe_staging_tree(f.barrier);
+    check(late_observation.status().complete() && late_observation.status().disposition == FileCleanupDisposition::Removed,
+        "a completed generation remains exactly observable after it leaves the active retry index");
+}
+void completed_generation_churn() {
+    Fixture f;
+    std::vector<FileCleanupObservation> terminal;
+    bool all_retired = true;
+    for (uint64_t i = 0; i != 16; ++i) {
+        auto life = std::make_shared<Lifetime>();
+        life->retired = true;
+        const auto barrier = f.next_barrier(life, 1000 + i);
+        const auto tree = f.tree(barrier);
+        if (!barrier || !tree || !tree->ready()) { all_retired = false; break; }
+        std::string error;
+        const bool began = f.admission->retire_staging_tree(barrier, &error);
+        const auto observation = f.admission->observe_staging_tree(barrier);
+        const bool done = began && wait([&] {
+            (void)f.admission->retry();
+            return observation.complete();
+        });
+        all_retired &= done && observation.status().disposition == FileCleanupDisposition::Removed &&
+            !std::filesystem::exists(path(tree->directory()));
+        terminal.push_back(observation);
+    }
+    check(all_retired && terminal.size() == 16 &&
+        std::all_of(terminal.begin(), terminal.end(), [](const auto& observation) {
+            return observation.status().complete() && observation.status().disposition == FileCleanupDisposition::Removed;
+        }), "repeated completed generations leave the active retry index while retaining each exact terminal observation");
+    check(f.finish() && f.admission->verified(),
+        "the bounded active-generation index does not prevent the original session from proving every generation");
+}
 }
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     actual_table(); foreign_paths(); invalid_requests();
     for (const auto point : {ControlCleanupWritePoint::Written, ControlCleanupWritePoint::Published}) creation_ack_loss(point);
-    generation_lifetime(); held_directory_creation(); return failures ? 1 : 0;
+    generation_lifetime(); held_directory_creation(); replaced_generation_retirement(); completed_generation_churn(); return failures ? 1 : 0;
 }

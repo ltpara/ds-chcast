@@ -83,6 +83,7 @@ bool produce_native_source(const std::filesystem::path& base, unsigned mode) {
 struct NativeAdjudicationFixture : AdjudicationFixture {
     std::shared_ptr<const ControlCleanupFileHistory> history;
     std::shared_ptr<ControlCleanupAdjudicationClaim> claim;
+    explicit NativeAdjudicationFixture(std::filesystem::path base = {}) : AdjudicationFixture(std::move(base)) {}
     bool ready_native(unsigned mode = 0, ControlCleanupJournalOptions options = {}, bool resumed = false) {
         if (resumed) {
             DWORD code = 99;
@@ -103,6 +104,20 @@ struct NativeAdjudicationFixture : AdjudicationFixture {
             WaitForSingleObject(child.value.hProcess, 15000) != WAIT_OBJECT_0 || !GetExitCodeProcess(child.value.hProcess, &code) || code || !source(std::move(options))) return false;
         history = ControlCleanupFileHistory::read(request.producers->lineage(), request.producers->lineage()->original().context.session_id, 4095, &error);
         const auto g = grant("native-plain-file"); claim = request.journal->claim_adjudication(*security, g, now, &error); return history && claim;
+    }
+    bool ready_source(unsigned mode) {
+        DWORD code = 99;
+        if (!child.launch(L"--produce-native-source \"" + scratch.base.wstring() + L"\" " + std::to_wstring(mode)) ||
+            WaitForSingleObject(child.value.hProcess, 15000) != WAIT_OBJECT_0 || !GetExitCodeProcess(child.value.hProcess, &code) || code || !source()) return false;
+        const auto lineage = request.producers->lineage();
+        uint64_t file = 0;
+        for (const auto& r : lineage->original().resources)
+            if (r.kind == ControlCleanupResourceKind::FileSource && r.prepared.size() >= 4 &&
+                std::equal(r.prepared.begin(), r.prepared.begin() + 4, "CFO6")) file = r.id;
+        history = ControlCleanupFileHistory::read(lineage, lineage->original().context.session_id, file, &error);
+        const auto g = grant("native-source-adjudication");
+        claim = request.journal->claim_adjudication(*security, g, now, &error);
+        return history && claim;
     }
     auto file() const { return std::filesystem::path(history->preparation().parent) / history->preparation().leaf; }
     size_t calls(uint8_t api) const {
@@ -340,6 +355,90 @@ void native_source_reconstruction() {
     }
 }
 
+bool produce_file_source_successor(const std::filesystem::path& base, unsigned mode) {
+    NativeAdjudicationFixture f(base);
+    if (!f.ready_source(mode)) { std::printf("CFO6 successor setup: %s\n", f.error.c_str()); return false; }
+    auto recovery = ControlCleanupFileSourceRecovery::allocate(f.claim, f.security, [] { return now; }, &f.error);
+    if (!recovery) { std::printf("CFO6 successor allocate: %s\n", f.error.c_str()); return false; }
+    const bool complete = recovery->reconcile(&f.error);
+    const auto status = recovery->status();
+    const bool unknown_read = mode == static_cast<unsigned>(NativeSourceCase::UnknownRead);
+    if (unknown_read) {
+        if (complete || status.unknown != 1 || status.pending != 1 || status.complete) {
+            std::printf("CFO6 unknown successor state: complete=%u unknown=%zu pending=%zu error=%s\n",
+                static_cast<unsigned>(complete), status.unknown, status.pending, f.error.c_str());
+            return false;
+        }
+    } else if (!complete || status.sources != 1 || status.unknown || status.pending || !status.complete) {
+        std::printf("CFO6 confirmed successor state: complete=%u unknown=%zu pending=%zu error=%s\n",
+            static_cast<unsigned>(complete), status.unknown, status.pending, f.error.c_str());
+        return false;
+    }
+    ExitProcess(0);
+}
+
+void native_source_successor_recovery() {
+    for (const auto mode : {static_cast<unsigned>(NativeSourceCase::Hashed),
+            static_cast<unsigned>(NativeSourceCase::UnknownRead)}) {
+        NativeAdjudicationFixture f;
+        const auto command = L"--produce-file-source-successor \"" + f.scratch.base.wstring() + L"\" " + std::to_wstring(mode);
+        DWORD code = 99;
+        if (!f.child.launch(command) || WaitForSingleObject(f.child.value.hProcess, 30000) != WAIT_OBJECT_0 ||
+            !GetExitCodeProcess(f.child.value.hProcess, &code) || code || !f.source()) {
+            std::printf("CFO6 successor worker setup: %s exit=%lu\n", f.error.c_str(), code);
+            check(false, "a departed CFO6 recovery worker leaves a durable source participant");
+            continue;
+        }
+        const auto lineage = f.request.producers->lineage();
+        uint64_t file = 0;
+        for (const auto& resource : lineage->original().resources)
+            if (resource.kind == ControlCleanupResourceKind::FileSource && resource.prepared.size() >= 4 &&
+                std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CFO6")) file = resource.id;
+        const auto history = ControlCleanupFileHistory::read(lineage, lineage->original().context.session_id, file, &f.error);
+        const auto grant = f.grant("native-source-second-successor");
+        const auto claim = grant ? f.request.journal->claim_adjudication(*f.security, grant, now, &f.error) : nullptr;
+        auto recovery = history && claim ? ControlCleanupFileSourceRecovery::allocate(claim, f.security, [] { return now; }, &f.error) : nullptr;
+        if (!recovery) {
+            std::printf("CFO6 second successor allocate: %s\n", f.error.c_str());
+            check(false, "a second worker reconstructs source recovery from the exact first-worker proof");
+            continue;
+        }
+        const auto before = f.request.journal->store_history(&f.error);
+        const auto native_calls = [&](const std::shared_ptr<const ControlCleanupJournalHistory>& snapshot) {
+            if (!snapshot) return SIZE_MAX;
+            return static_cast<size_t>(std::count_if(snapshot->records().begin(), snapshot->records().end(), [](const auto& record) {
+                return record.operation.data.size() >= 5 && std::equal(record.operation.data.begin(), record.operation.data.begin() + 4, "AFI1");
+            }));
+        };
+        const auto before_calls = native_calls(before);
+        const bool complete = recovery->reconcile(&f.error);
+        const auto status = recovery->status();
+        const auto after = f.request.journal->store_history(&f.error);
+        const bool unknown_read = mode == static_cast<unsigned>(NativeSourceCase::UnknownRead);
+        const auto current_sessions = f.request.journal->sessions();
+        const auto current = claim ? std::find_if(current_sessions.begin(), current_sessions.end(), [&](const auto& session) {
+            return session.context == claim->owner();
+        }) : current_sessions.end();
+        const auto original_id = history ? history->original().resource_id() : 0;
+        const auto participant_id = original_id ? ControlCleanupAdjudicationClaim::participant_resource_id(
+            lineage->original().context.session_id, original_id, 12) : 0;
+        const ControlCleanupResource* source_participant = nullptr;
+        if (current != current_sessions.end()) for (const auto& resource : current->resources)
+            if (resource.id == participant_id) source_participant = &resource;
+        const bool disposition_recorded = source_participant && source_participant->retirement_evidence.size() >= 4 &&
+            source_participant->disposition == (unknown_read ? ControlCleanupDisposition::Abandoned : ControlCleanupDisposition::Verified);
+        const bool passed = (unknown_read ? !complete && status.unknown == 1 && status.pending == 1 :
+                complete && status.complete && status.sources == 1) && disposition_recorded &&
+            before_calls != SIZE_MAX && native_calls(after) == before_calls;
+        if (!passed) std::printf("CFO6 successor result: mode=%u complete=%u current=%u sources=%zu inspected=%zu resolved=%zu cleaned=%zu unknown=%zu pending=%zu blocked=%zu calls=%zu/%zu error=%s\n",
+            mode, static_cast<unsigned>(complete), static_cast<unsigned>(status.source_current), status.sources, status.inspected,
+            status.resolved, status.cleaned, status.unknown, status.pending, status.blocked, before_calls, native_calls(after), status.error.c_str());
+        check(passed,
+            unknown_read ? "successor reuses an explicit unknown Read disposition without replaying any native source action" :
+                "successor reuses the confirmed CFO6 source proof without repeating native inspection or file operations");
+    }
+}
+
 void native_file_tree_coordinator() {
     AdjudicationFixture f;
     if (!f.ready()) { check(false, "ClipboardStaging tree source reconstructs for coordinator"); return; }
@@ -366,9 +465,59 @@ void native_file_tree_coordinator() {
     // another process-local owner or repeating Delete.
     error.clear();
     auto rebuilt = ControlCleanupFileTreeRecovery::allocate(claim, f.security, [] { return now; }, &error);
+    const bool rebuilt_complete = rebuilt && rebuilt->reconcile(&error);
     const auto rebuilt_status = rebuilt ? rebuilt->status() : ControlCleanupFileTreeRecoveryStatus{};
-    check(rebuilt && rebuilt_status.cleaned >= after.cleaned && rebuilt_status.pending >= 1,
+    const bool retained = rebuilt && rebuilt_status.cleaned >= after.cleaned && rebuilt_status.pending >= 1;
+    if (!retained) std::printf("tree rebuild status: allocated=%u complete=%u cleaned=%zu prior=%zu pending=%zu prior-pending=%zu error=%s\n",
+        static_cast<unsigned>(bool(rebuilt)), static_cast<unsigned>(rebuilt_complete),
+        rebuilt_status.cleaned, after.cleaned, rebuilt_status.pending, after.pending, error.c_str());
+    check(retained,
         "durable participant preparations rebuild terminal native state without duplicate ownership");
+}
+
+void adjudication_barrier_member_scoping() {
+    AdjudicationFixture f;
+    if (!f.ready_scoped_barriers()) {
+        std::printf("scoped barriers source: %s\n", f.error.c_str());
+        check(false, "two independent ClipboardStaging generations reconstruct from one exited producer");
+        return;
+    }
+    const auto& lineage = *f.request.producers->lineage();
+    uint64_t first_barrier = 0, second_barrier = 0;
+    for (const auto& resource : lineage.original().resources) {
+        if (resource.kind != ControlCleanupResourceKind::ClipboardStaging || resource.prepared.size() < 55 ||
+            !std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CBP1")) continue;
+        uint64_t generation = 0;
+        for (unsigned i = 0; i != 8; ++i) generation |= uint64_t(resource.prepared[46 + i]) << (8 * i);
+        if (generation == 77) first_barrier = resource.id;
+        if (generation == 88) second_barrier = resource.id;
+    }
+    const auto claim = f.request.journal->claim_adjudication(*f.security,
+        f.grant("barrier-member-generation-scope"), now, &f.error);
+    std::string error;
+    const auto tree = claim ? ControlCleanupFileTreeRecovery::allocate(claim, f.security, [] { return now; }, &error) : nullptr;
+    const bool complete = tree && tree->reconcile(&error);
+    const auto state = tree ? tree->status() : ControlCleanupFileTreeRecoveryStatus{};
+    const auto sessions = f.request.journal->sessions();
+    const auto successor = claim ? std::find_if(sessions.begin(), sessions.end(), [&](const auto& session) {
+        return session.context == claim->owner();
+    }) : sessions.end();
+    auto participant = [&](uint64_t source) -> const ControlCleanupResource* {
+        if (successor == sessions.end() || !source) return nullptr;
+        const auto id = ControlCleanupAdjudicationClaim::participant_resource_id(
+            lineage.original().context.session_id, source, 4);
+        const auto found = std::find_if(successor->resources.begin(), successor->resources.end(),
+            [id](const auto& resource) { return resource.id == id; });
+        return found == successor->resources.end() ? nullptr : &*found;
+    };
+    const auto* first = participant(first_barrier);
+    const auto* second = participant(second_barrier);
+    check(first_barrier && second_barrier && first_barrier != second_barrier && !complete && state.pending > 0 &&
+        second && second->disposition == ControlCleanupDisposition::Verified &&
+        second->retirement_evidence.size() >= 4 &&
+        std::equal(second->retirement_evidence.begin(), second->retirement_evidence.begin() + 4, "CTE6") &&
+        (!first || first->disposition != ControlCleanupDisposition::Verified),
+        "an empty second generation terminalizes from its exact barrier members while the first generation's unknown receiver stays pending");
 }
 
 void native_file_tree_successor_worker() {

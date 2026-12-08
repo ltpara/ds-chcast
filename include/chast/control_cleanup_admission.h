@@ -13,6 +13,8 @@
 #include "chast/control_cleanup_source.h"
 #include "chast/control_cleanup_recovery_lineage.h"
 #include "chast/control_cleanup_adjudication.h"
+#include "chast/control_cleanup_receipt.h"
+#include "chast/file_cleanup.h"
 #include "chast/host_security.h"
 #include "chast/quic.h"
 #include <atomic>
@@ -23,6 +25,7 @@
 namespace chast {
 
 class ControlCleanupFileTreeRecovery;
+class ControlCleanupFileSourceRecovery;
 
 struct ControlCleanupProof {
     bool observed = false;
@@ -76,6 +79,17 @@ public:
         const std::shared_ptr<ControlCleanupBarrierJournal>&, FileObjectObserver&, std::shared_ptr<ControlCleanupFileJournal>&,
         FileReceiveObserver&, std::shared_ptr<ControlCleanupReceiveJournal>&, std::string*, bool sidecar_required = false,
         FileObjectApiProvider sidecar_api = {}, const std::shared_ptr<ControlCleanupDirectoryJournal>& sidecar_parent = {});
+    // Retires one original clipboard staging generation without waiting for the
+    // whole session. Its directories, files and receivers stay owned here and
+    // each keeps its own durable terminal proof; the owner's final disposition,
+    // session retirement and archival are never published by this call. Sealing
+    // the generation's lifetime barrier is part of the retirement, so the
+    // caller must first publish whatever its barrier reader still observes.
+    bool retire_staging_tree(const std::shared_ptr<ControlCleanupBarrierJournal>&, std::string*);
+    // Aggregate observation of one retired generation. It stays incomplete
+    // until every directory, file and receiver of that barrier is verified, so
+    // a caller can keep driving retry() while the original session is online.
+    FileCleanupObservation observe_staging_tree(const std::shared_ptr<ControlCleanupBarrierJournal>&);
     Error retry();
     bool verified() const;
     const ControlCleanupContext& context() const;
@@ -104,6 +118,11 @@ public:
     // backend. A producer observation may report "not ready" when the exact
     // original process is still alive or its exit cannot be proved.
     ControlCleanupRecoveryStatus recovery_status() const;
+    // Builds stable, redacted host receipts from one validated journal point.
+    // The snapshots describe original obligations; they do not create or
+    // promote native cleanup evidence.
+    std::vector<ControlRoleReceiptSnapshot> control_role_receipts(
+        const std::string& reporting_runtime) const;
     // Reconstruct and atomically adjudicate one complete departed lineage.
     // The worker creates the owner context and retains all journal/security
     // capabilities; callers supply only the signed ticket proof and target.
@@ -116,6 +135,9 @@ public:
     // object; callers inspect its status instead of treating claim publication
     // as resource completion.
     std::shared_ptr<ControlCleanupFileTreeRecovery> recover_file_tree(
+        const std::shared_ptr<ControlCleanupAdjudicationClaim>&,
+        const std::shared_ptr<HostSecurity>&, std::function<int64_t()>, std::string* error);
+    std::shared_ptr<ControlCleanupFileSourceRecovery> recover_file_sources(
         const std::shared_ptr<ControlCleanupAdjudicationClaim>&,
         const std::shared_ptr<HostSecurity>&, std::function<int64_t()>, std::string* error);
 private:

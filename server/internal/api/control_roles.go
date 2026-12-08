@@ -23,6 +23,21 @@ type controlRoleRequest struct {
 	IfRevision  string               `json:"if_revision"`
 }
 
+type controlRoleBindingRequest struct {
+	RoleID         string `json:"role_id"`
+	UserID         string `json:"user_id"`
+	Username       string `json:"username"`
+	PeerID         string `json:"peer_id"`
+	IfRoleRevision string `json:"if_role_revision"`
+}
+
+type controlRoleGroupBindingRequest struct {
+	RoleID         string `json:"role_id"`
+	GroupID        string `json:"group_id"`
+	PeerID         string `json:"peer_id"`
+	IfRoleRevision string `json:"if_role_revision"`
+}
+
 func (request *controlRoleRequest) UnmarshalJSON(data []byte) error {
 	if len(data) > controlrole.MaxBytes {
 		return fmt.Errorf("%w: request too large", controlrole.ErrInvalid)
@@ -234,11 +249,111 @@ func (s *server) deleteControlRole(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *server) listControlRoleBindings(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.rolePrincipal(w, r, account.PermissionControlRolesRead); !ok {
+		return
+	}
+	bindings, err := s.cfg.Accounts.ControlRoleBindings(r.URL.Query().Get("user_id"), r.URL.Query().Get("peer_id"))
+	if err != nil {
+		s.writeControlRoleError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"bindings": bindings})
+}
+
+func (s *server) createControlRoleBinding(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.rolePrincipal(w, r, account.PermissionControlRolesWrite)
+	if !ok {
+		return
+	}
+	var request controlRoleBindingRequest
+	if err := decodeBody(w, r, &request); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	userID, username := strings.TrimSpace(request.UserID), strings.TrimSpace(request.Username)
+	if userID != "" && username != "" {
+		writeError(w, http.StatusBadRequest, "provide user_id or username, not both")
+		return
+	}
+	if userID == "" && username != "" {
+		var err error
+		userID, err = s.cfg.Accounts.UserIDByUsername(username)
+		if err != nil {
+			s.writeControlRoleError(w, err)
+			return
+		}
+	}
+	binding, err := s.cfg.Accounts.BindControlRoleBy(principal.Actor, request.RoleID, userID, request.PeerID, request.IfRoleRevision)
+	if err != nil {
+		s.writeControlRoleError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, binding)
+}
+
+func (s *server) deleteControlRoleBinding(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.rolePrincipal(w, r, account.PermissionControlRolesWrite)
+	if !ok {
+		return
+	}
+	ifRevision := r.URL.Query().Get("if_revision")
+	if err := s.cfg.Accounts.UnbindControlRoleBy(principal.Actor, r.PathValue("id"), ifRevision); err != nil {
+		s.writeControlRoleError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *server) listControlRoleGroupBindings(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.rolePrincipal(w, r, account.PermissionControlRolesRead); !ok {
+		return
+	}
+	bindings, err := s.cfg.Accounts.ControlRoleGroupBindings(r.URL.Query().Get("group_id"), r.URL.Query().Get("peer_id"))
+	if err != nil {
+		s.writeControlRoleError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"bindings": bindings})
+}
+
+func (s *server) createControlRoleGroupBinding(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.rolePrincipal(w, r, account.PermissionControlRolesWrite)
+	if !ok {
+		return
+	}
+	var request controlRoleGroupBindingRequest
+	if err := decodeBody(w, r, &request); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	binding, err := s.cfg.Accounts.BindControlRoleGroupBy(principal.Actor, request.RoleID, request.GroupID, request.PeerID, request.IfRoleRevision)
+	if err != nil {
+		s.writeControlRoleError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, binding)
+}
+
+func (s *server) deleteControlRoleGroupBinding(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.rolePrincipal(w, r, account.PermissionControlRolesWrite)
+	if !ok {
+		return
+	}
+	if err := s.cfg.Accounts.UnbindControlRoleGroupBy(principal.Actor, r.PathValue("id"), r.URL.Query().Get("if_revision")); err != nil {
+		s.writeControlRoleError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *server) writeControlRoleError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, account.ErrUnknownControlRole), errors.Is(err, account.ErrUnknownControlRoleBinding):
+	case errors.Is(err, account.ErrUnknownControlRole), errors.Is(err, account.ErrUnknownControlRoleBinding), errors.Is(err, account.ErrUnknownUser), errors.Is(err, account.ErrUnknownAccountGroup):
 		writeError(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, account.ErrControlRoleRevisionRequired), errors.Is(err, controlrole.ErrInvalid):
+	case errors.Is(err, account.ErrControlRoleRevisionRequired), errors.Is(err, account.ErrInvalidAccountGroupID), errors.Is(err, controlrole.ErrInvalid):
 		writeError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, account.ErrControlRoleRevisionConflict), errors.Is(err, account.ErrControlRoleExists), errors.Is(err, account.ErrControlRoleBindingExists), errors.Is(err, account.ErrControlRoleInUse), errors.Is(err, account.ErrControlRoleReceiptConflict):
 		writeError(w, http.StatusConflict, err.Error())

@@ -88,6 +88,7 @@ func runHost(args []string) error {
 	local := fs.String("local", "127.0.0.1:4433", "chast-host QUIC listener")
 	carrierAddr := fs.String("carrier", "", "chast-host TCP carrier listener (127.0.0.1:P+1); empty disables the relay's TCP fallback")
 	auditSpool := fs.String("audit-spool", "", "chast-host JSONL audit spool; the agent signs and forwards it")
+	controlRoleReceiptSpool := fs.String("control-role-receipt-spool", "", "directory of immutable native control-role receipt snapshots to sign and forward")
 	recordingQueue := fs.String("recording-queue", "", "directory of durable host MP4 upload task manifests")
 	uploadRecordings := fs.Bool("upload-recordings", false, "explicitly upload host recordings; disabled by default")
 	policyState := fs.String("policy-state", "", "machine file that caches the server device policy; shared with chast-host as its managed marker")
@@ -192,6 +193,7 @@ func runHost(args []string) error {
 		LocalAddr:                 *local,
 		CarrierAddr:               *carrierAddr,
 		AuditSpool:                *auditSpool,
+		ControlRoleReceiptSpool:   *controlRoleReceiptSpool,
 		RecordingQueue:            *recordingQueue,
 		UploadRecordings:          *uploadRecordings,
 		PolicyState:               *policyState,

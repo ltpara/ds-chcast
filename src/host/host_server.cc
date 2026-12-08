@@ -2171,7 +2171,10 @@ bool HostServer::request_cleanup_adjudication(const std::string& original_sessio
     if (!claim) return false;
     const auto recovery = cleanup_coordinator_->recover_file_tree(
         claim, security_, [] { return unix_now(); }, error);
-    return static_cast<bool>(recovery);
+    if (!recovery) return false;
+    const auto sources = cleanup_coordinator_->recover_file_sources(
+        claim, security_, [] { return unix_now(); }, error);
+    return static_cast<bool>(sources);
 }
 
 size_t HostServer::durable_cleanup_retained() const {
@@ -2185,6 +2188,11 @@ ControlCleanupRecoveryStatus HostServer::durable_cleanup_recovery_status() const
         return result;
     }
     return cleanup_coordinator_->recovery_status();
+}
+
+std::vector<ControlRoleReceiptSnapshot> HostServer::durable_control_role_receipts() const {
+    return cleanup_coordinator_ ? cleanup_coordinator_->control_role_receipts(runtime_id_)
+                                : std::vector<ControlRoleReceiptSnapshot>{};
 }
 
 void HostServer::record_block_input_cleanup(bool pending) {
@@ -2276,6 +2284,11 @@ template<class Observation> auto cleanup_reader(std::vector<Observation> observa
         return ControlCleanupProof{true, complete, std::move(evidence.bytes)};
     };
 }
+FileCleanupObservation completed_file_cleanup_snapshot(FileCleanupStatus status) {
+    auto result = std::make_shared<detail::FileCleanupResult>();
+    result->status = std::move(status);
+    return FileCleanupObservation(std::move(result));
+}
 }
 void HostServer::attach_cleanup_proofs(const std::shared_ptr<QuicClientAdmission>& base,
         std::function<ControlCleanupProof()> wallpaper, std::function<ControlCleanupProof()> power) {
@@ -2287,9 +2300,10 @@ void HostServer::attach_cleanup_proofs(const std::shared_ptr<QuicClientAdmission
     cancel_clipboard_work();
     cancel_and_record_clipboard_files();
     admission->attach_resource_proof(Kind::Clipboard,
-        [clipboard = session_clipboard_cancellations_, files = session_clipboard_file_cancellations_] {
+        [clipboard = session_clipboard_cancellations_, files = session_clipboard_file_cancellations_,
+         clipboard_count = session_clipboard_cancellation_count_, file_count = session_clipboard_file_cancellation_count_] {
             CleanupEvidence evidence;
-            evidence.number(clipboard.size()); evidence.number(files.size());
+            evidence.number(clipboard_count); evidence.number(file_count);
             bool complete = true;
             for (const auto& cancellation : clipboard) { const bool done = cancellation.complete(); complete &= done; evidence.flags({done}); }
             for (const auto& cancellation : files) { const bool done = cancellation.complete(); complete &= done; evidence.flags({done}); }
@@ -3116,6 +3130,8 @@ bool HostServer::serve_current_session(HostServerStats& stats, bool rotate_token
     // Scope histories belong to this admission, independently of UI pruning.
     session_clipboard_cancellations_.clear();
     session_clipboard_file_cancellations_.clear();
+    session_clipboard_cancellation_count_ = 0;
+    session_clipboard_file_cancellation_count_ = 0;
     const SessionMode mode = session_->requested_mode();
     const bool power_requested = settings_.keep_awake;
     const bool wallpaper_requested = settings_.remove_wallpaper && mode == SessionMode::Desktop;
@@ -3469,6 +3485,11 @@ bool HostServer::serve_current_session(HostServerStats& stats, bool rotate_token
         refresh_security_config();
         log("the one-time token was spent; a new token is ready");
     }
+    // The channel's cancellation cutoff and request IDs belong to this
+    // connection. Do not carry them into a sequential viewer whose clipboard
+    // sequence starts over; its own cancellation token retains any old
+    // in-flight backend through the channel's shared worker state.
+    clipboard_channel_.reset();
     disconnect_requested_ = false;
     return ok;
 }
@@ -8334,8 +8355,37 @@ void HostServer::reset_clipboard_incoming(bool remove_directory) {
         if (clipboard_incoming_.durable_barrier) clipboard_incoming_.durable_barrier->seal();
         observations.insert(observations.end(), clipboard_incoming_.durable_receivers.begin(),
             clipboard_incoming_.durable_receivers.end());
+        // A replaced list no longer backs the host clipboard, so its tree is
+        // retired here instead of waiting for the session to end. The original
+        // owner keeps the durable records; only this generation is closed.
+        if (clipboard_incoming_.durable_barrier) {
+            const auto admission = session_
+                ? std::dynamic_pointer_cast<ControlCleanupAdmission>(session_->client_admission()) : nullptr;
+            std::string retire_error;
+            if (admission) {
+                // retire_staging_tree registers its generation before starting
+                // each durable retirement. Even if one begin_retirement write
+                // fails, keep the aggregate observation queued so retry() can
+                // reconcile and continue the partially started generation.
+                (void)admission->retire_staging_tree(clipboard_incoming_.durable_barrier, &retire_error);
+                const auto tree = admission->observe_staging_tree(clipboard_incoming_.durable_barrier);
+                if (tree.status().observed) observations.push_back(tree);
+            }
+            if (!retire_error.empty()) {
+                log("clipboard staging tree retirement: " + retire_error);
+            }
+        }
         for (const auto& observation : observations) {
             if (observation.status().observed) session_clipboard_staging_cleanup_.push_back(observation);
+        }
+        // Preserve every generation's exact terminal status for the original
+        // session proof and final stats, while dropping completed observations'
+        // closures over the admission, journals and native owner graph. The
+        // source journal's resource/record quotas bound the remaining snapshot
+        // list; unresolved generations stay live and retryable.
+        for (auto& observation : session_clipboard_staging_cleanup_) {
+            auto status = observation.status();
+            if (status.complete()) observation = completed_file_cleanup_snapshot(std::move(status));
         }
         if (cleanup_connection_id_) {
             std::lock_guard lock(cleanup_ledger_->mutex);
@@ -10593,7 +10643,12 @@ ClipboardWorker::Cancellation HostServer::cancel_clipboard_work() {
     ClipboardWorker::Cancellation cancellation;
     if (clipboard_worker_) {
         cancellation = clipboard_worker_->CancelAndObserve();
-        if (cleanup_coordinator_) session_clipboard_cancellations_.push_back(cancellation);
+        if (cleanup_coordinator_) {
+            ++session_clipboard_cancellation_count_;
+            if (session_clipboard_cancellations_.empty()) session_clipboard_cancellations_.push_back(cancellation);
+            else session_clipboard_cancellations_.front() = cancellation;
+            if (session_clipboard_cancellations_.size() > 1) session_clipboard_cancellations_.resize(1);
+        }
         if (cleanup_connection_id_) {
             std::lock_guard lock(cleanup_ledger_->mutex);
             cleanup_ledger_->prune_locked();
@@ -10620,16 +10675,29 @@ ClipboardWorker::Cancellation HostServer::cancel_clipboard_work() {
 void HostServer::cancel_and_record_clipboard_files() {
     if (!clipboard_channel_) return;
     const auto cancellation = clipboard_channel_->CancelAndObserve();
-    if (cleanup_coordinator_) session_clipboard_file_cancellations_.push_back(cancellation);
-    if (!cleanup_connection_id_ || cancellation.complete()) return;
+    if (cleanup_coordinator_) {
+        ++session_clipboard_file_cancellation_count_;
+        if (session_clipboard_file_cancellations_.empty()) session_clipboard_file_cancellations_.push_back(cancellation);
+        else session_clipboard_file_cancellations_.front() = cancellation;
+        if (session_clipboard_file_cancellations_.size() > 1) session_clipboard_file_cancellations_.resize(1);
+    }
+    if (!cleanup_connection_id_) return;
     std::lock_guard lock(cleanup_ledger_->mutex);
     cleanup_ledger_->prune_locked();
+    if (cancellation.complete()) {
+        const auto found = cleanup_ledger_->entries.find(cleanup_connection_id_);
+        if (found != cleanup_ledger_->entries.end()) {
+            found->second.clipboard_files.clear();
+            found->second.resource.clipboard_files_pending = false;
+            if (found->second.complete()) cleanup_ledger_->entries.erase(found);
+        }
+        return;
+    }
     auto& entry = cleanup_ledger_->entries[cleanup_connection_id_];
     entry.resource.connection_id = cleanup_connection_id_;
     entry.resource.subject = pending_security_.ticket_subject;
     entry.resource.control_role_revision = pending_security_.ticket_control_role_revision;
-    std::erase_if(entry.clipboard_files, [](const auto& old) { return old.complete(); });
-    entry.clipboard_files.push_back(cancellation);
+    entry.clipboard_files.assign(1, cancellation);
     entry.resource.clipboard_files_pending = true;
 }
 
@@ -10782,7 +10850,9 @@ void HostServer::take_clipboard_result(ClipboardWorker::Result& result, bool& ha
         ++stats.clipboard_write_failures;
         if (++clipboard_write_attempts_ >= 10) {
             clipboard_write_pending_ = false;
-            log("clipboard: write failed after 10 attempts");
+            log(result.snapshot.error.empty()
+                ? "clipboard: write failed after 10 attempts"
+                : "clipboard: write failed after 10 attempts: " + result.snapshot.error);
             if (pending_virtual_files_ && clipboard_channel_) { clipboard_channel_->CancelRemote(); pending_virtual_files_.reset(); }
             if (clipboard_write_is_files_) reset_clipboard_incoming(true);
         }

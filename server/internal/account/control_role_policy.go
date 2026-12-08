@@ -126,6 +126,11 @@ func applyControlRolePolicies(db *sql.DB) error {
 	if err := applyControlRoleRecovery(db); err != nil {
 		return err
 	}
+	// Policy materialization consults group bindings from this schema onward.
+	// Migration 38 repeats the idempotent creation for databases already at v37.
+	if err := applyControlRoleGroupBindings(db); err != nil {
+		return err
+	}
 	for _, statement := range []string{
 		`CREATE TABLE IF NOT EXISTS control_role_subjects (
 			user_id TEXT NOT NULL, peer_id TEXT NOT NULL, revision TEXT NOT NULL,
@@ -419,10 +424,7 @@ func renewControlRoleSubjectEpochsTx(tx *sql.Tx, userID string) error {
 
 func controlRolePolicyScope(userID, peerID, epoch string, bindings []ControlRoleBinding,
 	roles []ControlRole, admission DeviceAdmission, missing, banned bool) (ControlRolePolicyScope, error) {
-	bound := make([]string, 0, len(bindings))
-	for _, binding := range bindings {
-		bound = append(bound, binding.RoleID)
-	}
+	bound := uniqueControlRoleIDs(bindings)
 	limits := controlrole.Limits{Host: controlrole.KnownMask, Consent: controlrole.KnownMask}
 	ceiling := admission.PermissionCeiling & controlrole.KnownMask
 	if admission.PermissionCeilingSet {
@@ -520,7 +522,7 @@ func refreshControlRolePoliciesTx(tx *sql.Tx, nowMS int64) (map[string]uint64, e
 	if err != nil {
 		return nil, err
 	}
-	bindings, err := readControlRoleBindings(tx, "", "")
+	bindings, err := readEffectiveControlRoleBindings(tx, "", "")
 	if err != nil {
 		return nil, err
 	}

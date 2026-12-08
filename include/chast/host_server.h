@@ -64,6 +64,7 @@
 #include "chast/protocol.h"
 #include "chast/quic.h"
 #include "chast/control_cleanup_admission.h"
+#include "chast/control_cleanup_receipt.h"
 
 namespace chast {
 
@@ -720,6 +721,7 @@ public:
         const ClientHello&, const HostSecurity::TicketRequest&, std::string* error);
     size_t durable_cleanup_retained() const;
     ControlCleanupRecoveryStatus durable_cleanup_recovery_status() const;
+    std::vector<ControlRoleReceiptSnapshot> durable_control_role_receipts() const;
     // All ID-based actions fail for a departed connection. They never choose
     // another viewer, including a subsequent viewer on a sequential listener.
     bool set_permissions(uint64_t connection_id, PermissionMask permissions);
@@ -1017,6 +1019,8 @@ private:
     std::shared_ptr<ControlCleanupCoordinator> cleanup_coordinator_;
     std::vector<ClipboardWorker::Cancellation> session_clipboard_cancellations_;
     std::vector<ClipboardFileChannel::Cancellation> session_clipboard_file_cancellations_;
+    uint64_t session_clipboard_cancellation_count_ = 0;
+    uint64_t session_clipboard_file_cancellation_count_ = 0;
     // The policy outlives listener reopens so lockouts and the temporary
     // password survive a reconnect; a new HostServer replaces it. Viewer
     // workers share their parent's policy, which is thread-safe.

@@ -97,6 +97,14 @@
     roleWriteBusy: false,
     roleConflict: false,
     roleAction: null,
+    controlRoles: [],
+    controlRoleBindings: [],
+    controlRoleGroupBindings: [],
+    controlRoleReceipts: [],
+    controlRoleEditing: null,
+    controlRolesLoading: false,
+    controlRolesBusy: false,
+    controlRoleEpoch: 0,
   };
 
   class ApiError extends Error {
@@ -970,6 +978,7 @@
     recordings: 'recordings.read',
     audit: 'audit.read',
     server: 'ops.read',
+    'control-roles': 'control_roles.read',
   };
 
   function tabVisible(tab) {
@@ -1023,6 +1032,7 @@
       else applyAccountLoginDevicePermissions();
     }
     applyRoleControlPermissions();
+    applyControlRolePermissions();
 
     if (!visibility[state.tab]) {
       const fallback = firstVisibleTab();
@@ -1099,6 +1109,7 @@
     state.groupEditing = null;
     resetRoleConsole();
     clearRolePanels();
+    resetControlRoleConsole();
     state.policies = [];
     state.policiesLoaded = false;
     state.policyEditing = null;
@@ -1124,6 +1135,7 @@
     clear($('policy-assignment-rows'));
     clear($('token-rows'));
     clear($('audit-group'));
+    clearControlRolePanels();
     const dialog = $('device-dialog');
     if (dialog.open) dialog.close();
     const policyDialog = $('policy-dialog');
@@ -1174,6 +1186,8 @@
           loadGroups(true).catch(() => {});
         } else if (state.tab === 'roles') {
           loadRoles(true).catch(() => {});
+        } else if (state.tab === 'control-roles') {
+          loadControlRoles(true).catch(() => {});
         }
       } catch { /* retry on the next tick */ } finally { running = false; }
     }, REFRESH_MS);
@@ -1205,6 +1219,7 @@
     else if (tab === 'audit') loadAudit(true).catch(reportError);
     else if (tab === 'server') loadServerPanel().catch(reportError);
     else if (tab === 'roles') loadRoles().catch(reportError);
+    else if (tab === 'control-roles') loadControlRoles().catch(reportError);
   }
 
   function updateTabSelection(tab) {
@@ -3315,6 +3330,311 @@
     }
   }
 
+  function resetControlRoleConsole() {
+    state.controlRoleEpoch++;
+    state.controlRoles = [];
+    state.controlRoleBindings = [];
+    state.controlRoleGroupBindings = [];
+    state.controlRoleReceipts = [];
+    state.controlRoleEditing = null;
+    state.controlRolesLoading = false;
+    state.controlRolesBusy = false;
+  }
+
+  function clearControlRolePanels() {
+    clear($('control-role-rows'));
+    clear($('control-role-binding-rows'));
+    clear($('control-role-receipt-rows'));
+    clear($('control-role-binding-role'));
+    $('control-role-empty').classList.add('hidden');
+    $('control-role-binding-empty').classList.add('hidden');
+    $('control-role-receipt-empty').classList.add('hidden');
+    $('control-role-note').textContent = '';
+    $('control-role-form').reset();
+    $('control-role-id').readOnly = false;
+    $('control-role-settings').value = '{}';
+    $('control-role-editor-title').textContent = '新建远控角色';
+    $('control-role-save').textContent = '创建角色';
+    $('control-role-binding-form').reset();
+    syncControlRoleBindingKind();
+  }
+
+  function applyControlRolePermissions() {
+    const canRead = canPermission('control_roles.read');
+    const canWrite = canPermission('control_roles.write') && !state.controlRolesBusy;
+    $('control-role-refresh').disabled = !canRead || state.controlRolesLoading;
+    $('control-role-form').querySelectorAll('input,textarea,button').forEach((node) => { node.disabled = !canWrite; });
+    $('control-role-binding-form').querySelectorAll('input,select,button').forEach((node) => { node.disabled = !canWrite; });
+    $('control-role-rows').querySelectorAll('button').forEach((node) => { node.disabled = !canWrite; });
+    $('control-role-binding-rows').querySelectorAll('button').forEach((node) => { node.disabled = !canWrite; });
+    $('control-role-receipt-query').disabled = !canRead;
+  }
+
+  async function loadControlRoles(silent) {
+    if (state.controlRolesLoading || !canPermission('control_roles.read')) return false;
+    const epoch = state.controlRoleEpoch;
+    state.controlRolesLoading = true;
+    applyControlRolePermissions();
+    try {
+      const [roleData, bindingData, groupBindingData] = await Promise.all([
+        api('/v1/control-roles'),
+        api('/v1/control-role-bindings'),
+        api('/v1/control-role-group-bindings'),
+      ]);
+      if (epoch !== state.controlRoleEpoch) return false;
+      state.controlRoles = Array.isArray(roleData && roleData.roles) ? roleData.roles : [];
+      state.controlRoleBindings = Array.isArray(bindingData && bindingData.bindings) ? bindingData.bindings : [];
+      state.controlRoleGroupBindings = Array.isArray(groupBindingData && groupBindingData.bindings) ? groupBindingData.bindings : [];
+      renderControlRoles();
+      renderControlRoleBindings();
+      return true;
+    } catch (err) {
+      if (epoch === state.controlRoleEpoch && !silent) throw err;
+      return false;
+    } finally {
+      if (epoch === state.controlRoleEpoch) {
+        state.controlRolesLoading = false;
+        applyControlRolePermissions();
+      }
+    }
+  }
+
+  async function refreshControlRoles() {
+    if (await loadControlRoles()) toast('远控角色已刷新');
+  }
+
+  function renderControlRoles() {
+    const body = $('control-role-rows');
+    clear(body);
+    state.controlRoles.forEach((role) => {
+      const row = document.createElement('tr');
+      const id = cell(role.id);
+      id.className = 'mono';
+      row.appendChild(id);
+      row.appendChild(cell(role.name));
+      row.appendChild(cell(role.parent_id || '—'));
+      const settings = Object.entries(role.settings || {}).sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, value]) => key + '=' + value).join(', ') || '继承全部';
+      row.appendChild(cell(settings));
+      row.appendChild(cell(fmtTime(role.updated_at)));
+      const actions = el('div', 'actions-wrap');
+      const edit = button('编辑', 'small');
+      edit.addEventListener('click', () => editControlRole(role));
+      actions.appendChild(edit);
+      const remove = button('删除', 'small danger');
+      remove.addEventListener('click', () => deleteControlRole(role).catch(reportError));
+      actions.appendChild(remove);
+      row.appendChild(cell(actions));
+      body.appendChild(row);
+    });
+    $('control-role-empty').classList.toggle('hidden', state.controlRoles.length > 0);
+    $('control-role-note').textContent = '已加载 ' + state.controlRoles.length + ' 个能力角色、' +
+      state.controlRoleBindings.length + ' 条账号绑定、' + state.controlRoleGroupBindings.length + ' 条账号组绑定。设备回执单独按设备查询。';
+    const select = $('control-role-binding-role');
+    const previous = select.value;
+    clear(select);
+    state.controlRoles.forEach((role) => {
+      const option = document.createElement('option');
+      option.value = role.id;
+      option.textContent = role.name + ' · ' + role.id;
+      select.appendChild(option);
+    });
+    if (state.controlRoles.some((role) => role.id === previous)) select.value = previous;
+  }
+
+  function renderControlRoleBindings() {
+    const body = $('control-role-binding-rows');
+    clear(body);
+    const bindings = [
+      ...state.controlRoleBindings.map((binding) => ({...binding, binding_kind: 'user', subject_name: binding.username || binding.user_id})),
+      ...state.controlRoleGroupBindings.map((binding) => ({...binding, binding_kind: 'group', subject_name: (binding.group_name || binding.group_id) + ' · ' + binding.group_id})),
+    ];
+    bindings.forEach((binding) => {
+      const row = document.createElement('tr');
+      row.appendChild(cell(binding.binding_kind === 'group' ? '账号组' : '单个账号'));
+      row.appendChild(cell(binding.subject_name));
+      const role = state.controlRoles.find((item) => item.id === binding.role_id);
+      row.appendChild(cell(role ? role.name + ' · ' + role.id : binding.role_id));
+      row.appendChild(cell(binding.peer_id));
+      row.appendChild(cell(binding.revision));
+      row.appendChild(cell(fmtTime(binding.created_at)));
+      const remove = button('解除', 'small danger');
+      remove.addEventListener('click', () => unbindControlRole(binding).catch(reportError));
+      row.appendChild(cell(remove));
+      body.appendChild(row);
+    });
+    $('control-role-binding-empty').classList.toggle('hidden', bindings.length > 0);
+  }
+
+  function editControlRole(role) {
+    state.controlRoleEditing = role;
+    $('control-role-id').value = role.id;
+    $('control-role-id').readOnly = true;
+    $('control-role-name').value = role.name || '';
+    $('control-role-description').value = role.description || '';
+    $('control-role-parent').value = role.parent_id || '';
+    $('control-role-settings').value = JSON.stringify(role.settings || {}, null, 2);
+    $('control-role-editor-title').textContent = '编辑远控角色 · ' + role.id;
+    $('control-role-save').textContent = '保存角色';
+    $('control-role-name').focus({preventScroll: true});
+  }
+
+  function resetControlRoleEditor() {
+    state.controlRoleEditing = null;
+    $('control-role-form').reset();
+    $('control-role-id').readOnly = false;
+    $('control-role-settings').value = '{}';
+    $('control-role-editor-title').textContent = '新建远控角色';
+    $('control-role-save').textContent = '创建角色';
+    $('control-role-id').focus({preventScroll: true});
+  }
+
+  async function withControlRoleWrite(action) {
+    if (!canPermission('control_roles.write') || state.controlRolesBusy) return;
+    const auth = state.auth;
+    const epoch = state.controlRoleEpoch;
+    state.controlRolesBusy = true;
+    applyControlRolePermissions();
+    try {
+      await action();
+      if (state.auth !== auth || state.controlRoleEpoch !== epoch) return;
+      await refreshConsolePermissions();
+      if (state.auth !== auth || state.controlRoleEpoch !== epoch) return;
+      state.controlRolesLoading = false;
+      await loadControlRoles();
+    } finally {
+      if (state.auth === auth && state.controlRoleEpoch === epoch) {
+        state.controlRolesBusy = false;
+        applyControlRolePermissions();
+      }
+    }
+  }
+
+  async function saveControlRole() {
+    const editing = state.controlRoleEditing;
+    let settings;
+    try {
+      settings = JSON.parse($('control-role-settings').value || '{}');
+    } catch {
+      toast('能力设置必须是有效 JSON', true);
+      return;
+    }
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
+      toast('能力设置必须是 JSON 对象', true);
+      return;
+    }
+    const body = {
+      id: $('control-role-id').value.trim(),
+      name: $('control-role-name').value.trim(),
+      description: $('control-role-description').value.trim(),
+      parent_id: $('control-role-parent').value.trim(),
+      settings,
+      ...(editing ? {if_revision: editing.revision} : {}),
+    };
+    await withControlRoleWrite(async () => {
+      await api(editing ? '/v1/control-roles/' + encodeURIComponent(editing.id) : '/v1/control-roles', {
+        method: editing ? 'PUT' : 'POST', body,
+      });
+      toast(editing ? '远控角色已更新' : '远控角色已创建');
+      resetControlRoleEditor();
+    });
+  }
+
+  async function deleteControlRole(role) {
+    if (!window.confirm('删除远控角色“' + (role.name || role.id) + '”？存在子角色或绑定时服务端会拒绝。')) return;
+    await withControlRoleWrite(async () => {
+      await api('/v1/control-roles/' + encodeURIComponent(role.id) + '?if_revision=' + encodeURIComponent(role.revision), {method: 'DELETE'});
+      toast('远控角色已删除');
+      if (state.controlRoleEditing && state.controlRoleEditing.id === role.id) resetControlRoleEditor();
+    });
+  }
+
+  async function createControlRoleBinding() {
+    const role = state.controlRoles.find((item) => item.id === $('control-role-binding-role').value);
+    if (!role) {
+      toast('请先创建并选择远控角色', true);
+      return;
+    }
+    const peerID = $('control-role-binding-peer').value.trim();
+    const bindingKind = $('control-role-binding-kind').value;
+    await withControlRoleWrite(async () => {
+      if (bindingKind === 'group') {
+        const groupID = $('control-role-binding-group').value.trim();
+        await api('/v1/control-role-group-bindings', {method: 'POST', body: {
+          group_id: groupID, peer_id: peerID, role_id: role.id, if_role_revision: role.revision,
+        }});
+      } else {
+        const username = $('control-role-binding-username').value.trim();
+        await api('/v1/control-role-bindings', {method: 'POST', body: {
+          username, peer_id: peerID, role_id: role.id, if_role_revision: role.revision,
+        }});
+      }
+      $('control-role-binding-form').reset();
+      syncControlRoleBindingKind();
+      toast('远控角色已绑定');
+    });
+  }
+
+  async function unbindControlRole(binding) {
+    if (!window.confirm('解除' + (binding.group_id ? '账号组 ' + (binding.group_name || binding.group_id) : '账号 ' + (binding.username || binding.user_id)) + ' 在设备 ' + binding.peer_id + ' 上的角色绑定？')) return;
+    await withControlRoleWrite(async () => {
+      const path = binding.group_id ? '/v1/control-role-group-bindings/' : '/v1/control-role-bindings/';
+      await api(path + encodeURIComponent(binding.id) + '?if_revision=' + encodeURIComponent(binding.revision), {method: 'DELETE'});
+      toast('远控角色绑定已解除');
+    });
+  }
+
+  function syncControlRoleBindingKind() {
+    const group = $('control-role-binding-kind').value === 'group';
+    $('control-role-binding-user-label').classList.toggle('hidden', group);
+    $('control-role-binding-group-label').classList.toggle('hidden', !group);
+    $('control-role-binding-username').required = !group;
+    $('control-role-binding-group').required = group;
+  }
+
+  async function loadControlRoleReceipts() {
+    if (!canPermission('control_roles.read')) return;
+    const peerID = $('control-role-receipt-peer').value.trim();
+    if (!peerID) return;
+    const params = new URLSearchParams({peer_id: peerID, limit: '100'});
+    const subject = $('control-role-receipt-subject').value.trim();
+    if (subject) params.set('subject', subject);
+    const data = await api('/v1/control-role-receipts?' + params.toString());
+    state.controlRoleReceipts = Array.isArray(data && data.receipts) ? data.receipts : [];
+    renderControlRoleReceipts();
+  }
+
+  function renderControlRoleReceipts() {
+    const body = $('control-role-receipt-rows');
+    clear(body);
+    state.controlRoleReceipts.forEach((receipt) => {
+      const row = document.createElement('tr');
+      row.appendChild(cell(fmtTime(receipt.reported_at_ms)));
+      row.appendChild(cell(receipt.subject));
+      row.appendChild(cell('serial ' + receipt.policy_serial + ' · ' + String(receipt.revision || '').slice(0, 12)));
+      const status = receipt.state === 'complete' ? pill('清理完成', 'ok')
+        : receipt.state === 'cleanup_pending' ? pill('清理待完成', 'warn')
+          : pill(receipt.state || '未知', 'bad');
+      const statusBox = el('div', 'stack');
+      statusBox.appendChild(status);
+      statusBox.appendChild(receipt.current ? pill('当前策略版本', 'ok') : pill('历史或待核对版本', 'warn'));
+      row.appendChild(cell(statusBox));
+      const verified = (receipt.resources || []).filter((resource) => resource.state === 'verified').length;
+      const details = document.createElement('details');
+      const summary = document.createElement('summary');
+      summary.textContent = verified + '/' + (receipt.resources || []).length + ' 项已确认';
+      details.appendChild(summary);
+      const pre = document.createElement('pre');
+      pre.textContent = JSON.stringify(receipt.resources || [], null, 2);
+      details.appendChild(pre);
+      row.appendChild(cell(details));
+      row.appendChild(cell(refCell(receipt.source_head || '')));
+      row.appendChild(cell(refCell(receipt.digest || '')));
+      body.appendChild(row);
+    });
+    $('control-role-receipt-empty').classList.toggle('hidden', state.controlRoleReceipts.length > 0);
+  }
+
   async function refreshRoles() {
     try {
       if (await loadRoles()) toast('已刷新');
@@ -5186,6 +5506,22 @@
     $('role-action-dialog').addEventListener('cancel', (event) => {
       event.preventDefault();
       if (!state.roleWriteBusy) closeRoleAction();
+    });
+
+    $('control-role-refresh').addEventListener('click', (event) => withButton(event.currentTarget, refreshControlRoles));
+    $('control-role-form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      saveControlRole().catch(reportError);
+    });
+    $('control-role-reset').addEventListener('click', resetControlRoleEditor);
+    $('control-role-binding-form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      createControlRoleBinding().catch(reportError);
+    });
+    $('control-role-binding-kind').addEventListener('change', syncControlRoleBindingKind);
+    $('control-role-receipt-form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      loadControlRoleReceipts().catch(reportError);
     });
 
     $('group-create').addEventListener('submit', (event) => {

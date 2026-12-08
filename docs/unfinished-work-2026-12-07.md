@@ -1,8 +1,14 @@
 # 未完成工作与继续推进顺序
 
-更新日期：2026-12-08。范围限定 Windows；分支 `codex/s04-recovery-receipts-2026-12-07`，本轮起始基于 `8bec9ca`。最新 broker 与恢复裁决接线见[受保护 broker 验证记录](control-role-broker-2026-12-08.md)，只读扫描阶段见[worker 恢复扫描记录](control-role-recovery-scan-2026-12-08.md)。
+更新日期：2026-12-09。范围限定 Windows；分支 `codex/s04-recovery-receipts-2026-12-07`，本轮起始基于 `8bec9ca`。最新 broker 与恢复裁决接线见[受保护 broker 验证记录](control-role-broker-2026-12-08.md)，只读扫描阶段见[worker 恢复扫描记录](control-role-recovery-scan-2026-12-08.md)。
 
-代码修复继续推进。**S04 与 H02 整体尚未完成，默认生产持久恢复入口仍按启动角色和可信 producer 条件限制。**服务 worker 已完成机器 producer 的固定根 provisioning、factory 接线、只读恢复扫描，以及基于当前授权和完整 producer 退出证据发布原子 recovery claim 的 broker 接线。本轮完成 ClipboardStaging/file tree participant coordinator，并补足已确认完整摘要/发布场景下 receiver 与 lifetime barrier 的独立恢复 terminal proof、borrow-before-barrier 次序及同 claim proof 重建。原事务终态、完整多列表生产接线、跨 SID 真实服务故障恢复、持久回执和 UI 仍未完成。本清单依据当前工作区、阶段测试日志及[总体功能台账](remaining-features-and-plan-2026-12-05.md)，不代表重新做过全仓或 RustDesk 对照审计。
+代码修复继续推进。**S04 与 H02 整体尚未完成，默认生产持久恢复入口仍按启动角色和可信 producer 条件限制。**服务 worker 已完成机器 producer 的固定根 provisioning、factory 接线、只读恢复扫描，以及基于当前授权和完整 producer 退出证据发布原子 recovery claim 的 broker 接线。ClipboardStaging/file tree coordinator 已补足已确认摘要/发布场景下 receiver 与 lifetime barrier 的独立恢复 proof、borrow-before-barrier 次序及 successor 重建；CFO6 来源恢复也新增了跨 successor proof 复用和未知 `Read` 保持 pending 的阶段验证。原事务终态、其他资源恢复、跨 SID 真实服务故障恢复、确认后的 journal 归档及完整 UI/真实环境验收仍未完成；设备回执上报确认、管理台和 Flutter 状态入口已有实现。本清单依据当前工作区、阶段测试日志及[总体功能台账](remaining-features-and-plan-2026-12-05.md)，不代表重新做过全仓或 RustDesk 对照审计。
+
+**2026-12-09 本轮恢复推进：**修复 worker coordinator 将带签名尾部的 ticket 直接交给 envelope decoder、从而拒绝真实签名 v2 ticket 的问题；签名完整字节仍交给 HostSecurity 验证。原事务协调器现在在 file-tree 与 CFO6 source 两阶段均 complete 后尝试原子 finalization。新增 `CNP1/CNE1` 退出 participant：仅认可精确 `CIP1/CIP2/CSP1` 格式、effect sequence/intent/result 全为零且原 producer 的 `CPE1` 退出观察精确匹配的资源；有任何未决 Input intent 的来源保持原样并阻止结案。Release `chast-service` 与恢复测试构建成功；CTest `control_cleanup_adjudication`、`control_cleanup_file_adjudication` **2/2（198.66 秒）**通过，覆盖 finalization 日志重放和未知 Input 结果保留。该结果只关闭这组受支持的无副作用/树/source 场景，其他 native resource、真实 SYSTEM/SCM 与跨 SID、签名回执/服务端确认/归档及 UI 仍未完成。
+
+**2026-12-09 回执链路补充：**主机生成的规范快照由设备密钥签名并由 agent 离线重试；agent 现在核验服务端响应回显的回执摘要和完整来源身份，只有匹配的持久确认才消费本地快照。测试覆盖离线、伪造/不匹配 200 响应、正确确认及幂等重放。Windows publisher 配额现在包含遗留 `.tmp` 在内的全部常规文件，防止崩溃 staging 绕过 4,096 文件/64 MiB 上限。Go agent/tunnel 全包测试及 Windows Release 恢复测试构建、`--adjudication-tests`、`git diff --check` 均通过。journal 确认后的归档/压缩、跨 SID SYSTEM/SCM 实机验收、其他资源恢复和完整 UI/真实环境验收仍待完成；账号自助回执读取和管理台回执历史已有入口。protected-directory publisher 写入未在当前非提升测试令牌下冒充验收。
+
+**2026-12-08 继续推进：**恢复 barrier 现在依据原 `CBI1` 登记构造逐代 `CTE6` proof，parent borrow 用 `CBE4` 只绑定原 `CLP1` 指定的 child；新增“第一代 receiver 未决、第二代含子目录仍独立终态”的真实 producer 退出回归。Release 定向 `control_cleanup_file_adjudication` **1/1（85.70 秒）**、`control_cleanup_adjudication` **1/1（75.19 秒）**及 `control_cleanup_file_tree` **1/1（33.44 秒）**通过，`chast-service` 重建成功。participant/source root 的最终 disposition、其他资源、真实 SYSTEM/SCM、跨 SID、签名回执/服务端/UI 与真实剪贴板路径仍未完成。
 
 ## 2026-12-08 暂停交接
 
@@ -10,13 +16,27 @@
 
 当前正在处理可信准入下的剪贴板文件列表。HostServer 配置文件列表路径写入回调时，每个列表使用独立的持久目录树和寿命屏障。补上撤权分支和定长屏障证据后，Windows Release 重建通过，主机定向回归 **2/2** 通过，覆盖单列表的 QUIC 上传、路径发布和会话结束后清理。[实现与验证记录](control-role-file-tree-recovery-2026-12-08.md#hostserver-暂存树接线与验证)
 
-晚间从同一会话内列表替换、撤权和后台发布时的逐列表收尾继续。当前原 owner 的清理重试以会话进入退役为条件，需要验证会话仍在线时旧列表的目录和句柄能否独立清理。随后推进原事务最终 disposition、所有参加者退役和签名回执确认后的归档。
+晚间继续验证同一会话内列表替换、撤权和后台发布时的逐列表收尾。逐代次退役已接入 HostServer，并新增持久 QUIC 回归覆盖撤权及回调仍运行时替换列表；当前会话保持在线，旧树等原 callback 退出后才删除。恢复阶段多代 barrier 成员归属已在后续 fixture 中核实；本轮又为完成代次释放活动 retry/backend 引用，并在 HostServer 中保留精确只读终态快照。默认 journal 对全机资源/记录数分别有 4,096/65,536 的硬上限；有限配额和连续 16 代回归已核验，生产长期容量和归档策略仍待设计。
+
+**2026-12-08 补充：列表替换的逐代次退役已实现并验证。**`ControlCleanupAdmission::retire_staging_tree()` 按寿命屏障独立退役一代暂存树，`retry()` 增加代次驱动路径且不发布 owner 的最终处置，两条路径由 `drive_mutex` 串行化。HostServer 在替换列表时即退役上一代，聚合观察进入既有每秒重试队列，未完成代次数限制仍有效。第一代的 payload 与整棵树在会话仍在线时删除，第二代保留自己的 payload 和未验证屏障。持久 HostServer 回归覆盖发布 callback 阻塞期间接收下一代、callback 返回后才删除旧树、在线撤权和恢复权限后的新列表；`generation_status()` 也不再在 barrier 未终态时谎报调用已排空。本轮新增完成代次的 retry-index/backend 释放和精确终态快照，并验证 16 代连续在线退役及 journal 达到资源上限后的失败关闭。最新 Windows Release 定向 `control_cleanup_file_tree` **1/1（38.94 秒）**、`control_cleanup_journal` **1/1（2.19 秒）**和 `control_cleanup_clipboard_tree_host` **1/1（10.35 秒）**通过。受控 journal 的硬上限不替代生产长期容量/归档设计；HostServer 持久恢复与默认原生 OLE sink 尚未端到端联测。另有生产 `VirtualClipboard` 私有 station OLE 验收，见[后续验证记录](control-role-file-tree-recovery-2026-12-08.md#2026-12-09-默认虚拟文件-generation-取消回归)。
+
+**2026-12-08 补充：受控虚拟文件 generation 取消路径已验证。**`ClipboardFileChannel` 和 QUIC 现在按最高已取消 generation 清理旧待读请求/迟到响应，并在取消观察中等待实际运行的本地 backend read 结束。新增持久 HostServer/QUIC 回归覆盖 generation 1 的延迟读取、generation 2 替换、旧读取消、迟到旧响应忽略和新代读取成功；该虚拟路径不建立本地 staging tree。Release 构建五个相关目标成功，定向 CTest `display_subscriptions`、`control_cleanup_journal`、`control_cleanup_file_tree`、`control_cleanup_admission`、`control_cleanup_clipboard_tree_host`、`control_cleanup_clipboard_virtual_host`、`clipboard_async` 通过；更新代码后的最新整组复验为 **7/7（114.07 秒）**。真实 HostServer+journal+原生 OLE sink 端到端和第三方应用互通仍未验收，详见[验证记录](control-role-file-tree-recovery-2026-12-08.md#2026-12-09-默认虚拟文件-generation-取消回归)。
+
+**2026-12-09 补充：顺序连接剪贴板隔离及原生组件回归。**HostServer 在每个 viewer 连接收尾后释放其 `ClipboardFileChannel`，未结束的 backend 仍按原观察 token 等待；下一 viewer 从 generation 1 开始时不会继承旧连接的取消 cutoff。新增同一顺序监听器双 viewer QUIC 回归，旧 generation 2 退役后第二个 viewer 的 generation 1 仍能读取正确字节。另分批通过 `clipboard_staging`、`clipboard_write`、`clipboard_oledata`（3/3）、clipboard listener/registration/startup 与 viewer clipboard files 往返（5/5）；随后 `control_cleanup_clipboard_virtual_host` **1/1（3.23 秒）**通过。之后 `clipboard_oledata` 扩展并通过 **1/1**，覆盖生产 native `IDataObject` 的 descriptor、惰性 `IStream`、seek 和 cancel；`viewer_clipboard_native` **1/1（0.68 秒）**在私有 window station 通过 `VirtualClipboard::Publish`、`OleGetClipboard` 与延迟流读取。真实第三方应用互通及 HostServer 持久恢复与默认原生 sink 的端到端组合仍待验收。S04 的原事务最终处置、其他资源恢复、SYSTEM/SCM 跨 SID、签名回执与 UI 仍未完成。
+
+**2026-12-09 补充：HostServer 默认 OLE sink 持久会话联测。**新增私有 window station 上的 `control_cleanup_clipboard_ole_host`，使用真实 loopback QUIC、生产 `ClipboardWorker` 默认 `VirtualClipboard` sink、`OleGetClipboard`、`IDataObject` descriptor 和延迟 `IStream`；覆盖 generation 1 在读取中被 generation 2 替换、取消旧 stream、忽略迟到响应、读取新 generation 准确字节，以及 viewer 退出后持久 session journal Verified。该流式虚拟文件路径不建立 ClipboardStaging tree；path-based staging 持久 fixture 仍使用受控 publication callback，第三方应用互通仍待验收。默认 OLE sink 现保留桌面/COM/OLE 发布失败原因，HostServer 重试耗尽日志输出该原因。联测构建 `chast-host-control-test`、`chast-clipboard-oledata-test`、`chast-viewer-probe` 成功；OLE Host 与虚拟 Host 各 **3/3**，`clipboard_oledata` 修复 detached reader 的堆对象生命周期后 **8/8**，`viewer_clipboard_native` **3/3** 通过。`git diff --check` 通过；没有运行完整 CTest allowlist、Go/Flutter 全量或真实 SYSTEM/SCM。详细范围见[HostServer + OLE 联测记录](control-role-file-tree-recovery-2026-12-08.md#2026-12-09-hostserver-持久会话与默认-ole-sink-联测)。
+
+**2026-12-09 补充：路径式 ClipboardStaging 与系统 CF_HDROP 联测。**新增 `control_cleanup_clipboard_staging_host`，覆盖真实 loopback HostServer/QUIC 上传、持久暂存目录及 payload participant、Windows 系统 CF_HDROP 发布，并通过剪贴板返回的宽字符路径用 `CreateFileW`/`ReadFile` 核对准确上传字节。测试使用受控 publisher callback 调用生产 `write_clipboard_files`，清空系统剪贴板后再等待原 producer/暂存树收尾，并确认所有 ClipboardStaging participants 独立 Verified。原 `std::ifstream` 打开断言未通过；改用 Windows 原生路径 API 后成功，失败时保留 Win32 错误码和文件属性诊断。Release `chast-host-control-test` 构建成功；`control_cleanup_file_adjudication`、`control_cleanup_source_host`、`control_cleanup_clipboard_staging_host` **3/3（115.26 秒）**通过，`git diff --check` 通过。第三方应用互通、外部程序长期占用、真实 SYSTEM/SCM/跨 SID、原事务最终处置和服务端归档仍待验证。
+
+**2026-12-09 补充：CFO6 原文件读取丢失确认后的原 owner 闭环。**强化 `control_cleanup_source_host` 对持久 source fixture 的断言：真实 HostServer/QUIC 文件传输中注入 native `Read` 结果日志确认丢失后，同一原 owner 使用缓存结果协调，不重放 Read；随后关闭原句柄、终态化 FileSource participants，销毁 HostServer 后 journal 仍为 `Ended + Verified`，且所有 effect 均已结算。Release `chast-host-control-test` 构建成功，CTest `control_cleanup_source_host` **1/1（15.27 秒）**通过。该证据覆盖活着的原 coordinator 在 service/host 关闭前完成对账，不覆盖原 worker 在对账前崩溃后的 successor recovery、未知 native effect 的完整跨资源处置或设备/服务端签名回执。
+
+**2026-12-09 补充：CFO6 successor 来源恢复。**新增 `ControlCleanupFileSourceRecovery`，从 sealed lineage 重建来源组，使用新 worker 的实际 owner 核验/关闭文件，并按稳定 participant ID 保存 native 与逻辑来源 terminal proof。两个连续 successor worker 可逐前代证明恢复；第二个 worker不重复 `AFI1` 检查/文件操作。已确认来源进入 `Verified`；含未知 `Read` 效果的来源保留 `Abandoned`/pending，不重放读取或伪造结果。Release 构建恢复测试与 `chast-service` 成功，专项 `--source-successor-tests` 两场景通过；`control_cleanup_file_adjudication` 与 `control_cleanup_source_host` **2/2（112.79 秒）**通过。完整 source namespace/effect 全局裁决、原事务最终处置、签名回执/服务端确认和真实服务验收仍待，详见[CFO6 successor 恢复记录](control-role-file-source-recovery-2026-12-09.md)。
 
 ## 最新已完成范围
 
 原文件来源读取、完整父目录身份核查、记录过的恢复发布名称核对、新实际文件 owner 的暂存文件处置与独立句柄清理已有实现。已发布 Temporary 和普通 Source 保留，替换、多链接或身份不明对象拒绝删除；日志确认丢失由原实际 owner 协调，Delete 确认后再次核对权限。全部原来源会话的资源、上下文、End 和未知效果保持不变。
 
-本阶段 Release 主机与相关测试构建成功。四项定向测试 **4/4（86.66 秒）**通过；强化全部来源不变断言后的十一项联动 **11/11（334.25 秒）**通过，无失败或跳过。两批结果独立记录，不能合并为当前全量验收。安全测试 allowlist 当前为 132 项，本阶段未运行全量 allowlist 或 Go/Flutter 全量。
+本阶段 Release 主机与相关测试构建成功。四项定向测试 **4/4（86.66 秒）**通过；强化全部来源不变断言后的十一项联动 **11/11（334.25 秒）**通过，无失败或跳过。两批结果独立记录，不能合并为当前全量验收。安全测试 allowlist 当前为 134 项，本阶段未运行全量 allowlist 或 Go/Flutter 全量。
 
 阶段细节见[原生文件裁决记录](control-role-native-file-adjudication-2026-12-07.md)。证据保存在仓库本地 `test-temp/review-61760d8-20261207/native-file-adjudication/`，包括独立构建日志、测试日志、输入快照和最终工作区清单。`test-temp` 为本地证据目录，随 Git 提交文档不代表这些文件也已上传。
 
@@ -30,15 +50,15 @@
 
 | 顺序 | 未完成工作 | 下一交付与完成条件 |
 | --- | --- | --- |
-| 1 | CFO6 原 reader/source/hash/access 的生产闭环 | 来源重建和逐项关联组件已完成；仍需把真实发送/读取生命周期、确认丢失后的最终处置和原事务退役接入完整生产流程。不采用日志里的旧数值 HANDLE |
-| 2 | 原目录树、父子次序、借用与寿命屏障 | coordinator 已覆盖 native 文件/目录、子到父顺序及 borrow-before-barrier；已确认摘要/发布后的 receiver、缺少原 barrier terminal 的 successor exit proof，以及 borrow `CBE3` proof 的跨 successor 字节复用已完成受控阶段验证。仍需完整多列表生产路径、逐列表退役和最终归档。身份不明、外部占用或残留对象必须保留明确状态 |
+| 1 | CFO6 原 reader/source/hash/access 的生产闭环 | 真实 HostServer/QUIC 生命周期、offset resume、原 owner 的确认丢失对账及两个连续 successor 的阶段恢复已有 fixture；第二个 successor 复用前代 proof，不重复 native 文件操作。未知 `Read` 保持 `Abandoned`/pending。原事务最终化协议现已落地，但未知 `Read` 仍会阻止它；仍待 source namespace/effect 全局裁决、所有来源资源的最终 disposition，以及签名回执/服务端确认后的完整闭环。不采用日志里的旧数值 HANDLE |
+| 2 | 原目录树、父子次序、借用与寿命屏障 | coordinator 已覆盖 native 文件/目录、子到父顺序及 borrow-before-barrier；已确认摘要/发布后的 receiver、缺少原 barrier terminal 的 successor exit proof，以及 borrow `CBE3` proof 的跨 successor 字节复用已完成受控阶段验证。2026-12-08 新增按精确 `CBI1` generation 成员重建的 `CTE6` barrier proof 和只绑定精确 child 的 `CBE4` proof；独立 generation 可在另一代 receiver 未决时终态化，并有 root/subdirectory fixture。逐列表在线退役已有持久 HostServer fixture，完成代次现在释放 retry/backend 引用且保留精确终态快照；16 代回归与 4,096 resource/65,536 record 硬配额拒绝已验证。生产长期运行容量、服务端归档设计和原事务最终处置仍未完成。身份不明、外部占用或残留对象必须保留明确状态 |
 | 3 | 其余资源的持久恢复与最终裁决 | 继续覆盖输入/BlockInput、壁纸、电源、媒体、录制、helper、显示及连接等资源的原身份、实际效果与独立恢复义务。已有进程内清理结果和 producer 退出证据不能统一解释为系统状态已恢复 |
-| 4 | 完整 ClipboardStaging 与 HostServer 持久树 | 恢复 participant、双 transfer generation 和已确认取消已有阶段验证。可信 HostServer 文件列表接收已接入持久树并通过单列表回归。待验证多列表替换、撤权和后台调用期间的独立退役，补齐默认原生虚拟文件及实际发送路径。未确认效果保持 pending |
+| 4 | 完整 ClipboardStaging 与 HostServer 持久树 | 恢复 participant、双 transfer generation、已确认取消和按精确登记成员隔离的多代 barrier 已有阶段验证。可信 HostServer 文件列表接收已接入持久树；持久 fixture 已覆盖同会话列表替换、callback 运行时替换、在线撤权及恢复后续传；受控虚拟文件 QUIC 读取覆盖旧 generation 取消、迟到响应忽略和新 generation 成功。私有 window station 的 loopback 联测覆盖 HostServer 持久 session journal + 默认原生 `VirtualClipboard`/`IDataObject` OLE sink；新增 path-based fixture 覆盖持久 staging、真实系统 CF_HDROP 发布和通过剪贴板宽字符路径读回上传字节。仍待第三方应用互通、外部程序长期占用文件、服务端长期日志容量/归档策略和完整原事务最终处置。未确认效果保持 pending |
 | 5 | 机器 producer、受限 broker 与边界覆盖 | 已完成 service worker 固定机器根、目录 provisioning、实际 identity factory、只读恢复扫描、完整 lineage/producer 退出重建、当前授权核验和原子 recovery claim；另有跨 worker successor fixture。仍需真实 SYSTEM/SCM、跨 SID 接管、broker 撤销/持久操作查询、长期运行、容量预留、日志增长及恢复再次崩溃验证 |
-| 6 | 未知原效果及异常恢复的整事务处置 | 现有代码已能保留无检查点、历史 CRQ2、申领 ACK 丢失和相关发布名称，但还需解决其全部资源义务及最终裁决。发布不确定时不能重复 Rename；旧备份或全部可信状态回退时需要明确协调路径 |
-| 7 | 原事务及全部恢复参加者的终态与退役 | 在逐资源实际证据成立后形成原 root 和全部恢复参加者的终态。原未知 API 结果保持可审计，不补造成功或 NotSubmitted；新协调资源完成不能替代旧事务完成 |
-| 8 | 设备签名回执与服务端持久确认 | 回执绑定 subject、revision、serial、主机及来源状态，覆盖重复、迟到、离线和仍有待清理项；服务端完成验签、持久化及幂等确认。签名回执和服务端确认均成立后，才可归档或压缩来源事务 |
-| 9 | 绑定激活、求值来源与管理台/客户端 UI | 接入账号组绑定、可信能力与已验证回执，区分策略已投递、已应用、待清理和已完成。完成偏好/UI、兼容失败处理及完整实际链路后，才评估开放默认生产入口 |
+| 6 | 未知原效果及异常恢复的整事务处置 | 现有代码已能保留无检查点、历史 CRQ2、申领 ACK 丢失和相关发布名称；`AdjudicationFinalize` 会拒绝未知或未证明的资源。仍需解决全部资源义务及最终裁决。发布不确定时不能重复 Rename；旧备份或全部可信状态回退时需要明确协调路径 |
+| 7 | 原事务及全部恢复参加者的终态与退役 | `AdjudicationFinalize` 已持久化 `CJF1` 全 lineage 证明，并通过重放验证；`CJR1` 将特定源资源绑定到独立终态 participant。协调器仅在 file-tree 与 CFO6 来源恢复都 complete 后自动尝试原事务结案。精确 `CIP1/CIP2`、匹配资源类型的 `CSP1` 若 effect sequence/intent/result 全为零，可由 `CNP1/CNE1` participant 绑定精确 producer exit 结算；任何已提交或结果未知的 Input intent 仍保持原样并阻断结案。仍需补齐其他 native resource proof、完整事务端到端归档及服务端确认后的压缩闭环；未知 API 结果不能补造成功或 NotSubmitted |
+| 8 | 设备签名回执与服务端持久确认 | 服务端验签、持久化和按序幂等 endpoint、主机规范快照、设备签名、断网重试及匹配回执摘要/来源身份后的确认消费已实现；管理台新增按设备/subject 查询最近确认回执、当前策略匹配状态及资源明细。仍缺服务端确认与原 journal 的原子关联、确认后的受控归档/压缩及 SYSTEM publisher 文件 ACL 实机验收 |
+| 9 | 绑定激活、求值来源与管理台/客户端 UI | 指定账号×设备及账号组×设备绑定、账号组成员变化时同事务更新 subject 历史和主机策略、绑定 CRUD API 与管理台角色/绑定/回执页已实现；Flutter 已提供仅针对当前登录账号的设备回执状态读取与展示。账号组 binding 使用独立 v38 schema，成员加入/移除和组删除时均刷新完整策略，策略刷新失败会回滚整项变更。仍缺管理台真实浏览器端到端操作验收，以及 UI/回执与原 journal 归档闭环的联测。 |
 
 ## 随后推进：H02 与历史异常
 
@@ -75,7 +95,7 @@
 - 真实电源行为、物理键盘/IME/触控板、触摸/笔、异常桌面、剪贴板/OLE 与应用互通。
 - 当前版本的 WASAPI、真实音频/麦克风、语音可懂度、AEC/降噪及物理设备变化。
 - S01/S02/S03 管理主干的完整当前链路，S06 邀请/邮箱验证/设备登记及丢失设备恢复的真实 SMTP/部署浏览器验收。
-- 本阶段未运行的 132 项完整安全 allowlist 和 Go/Flutter 全量；后续按实际改动范围补验证，保留独立输入与失败批次。
+- 本阶段未运行的 134 项完整安全 allowlist 和 Go/Flutter 全量；后续按实际改动范围补验证，保留独立输入与失败批次。
 
 ## 交付状态与范围约定
 

@@ -87,6 +87,7 @@ enum class ControlCleanupWritePoint { Staged, Written, Flushed, Published, LockS
 enum class ControlCleanupRecordKind : uint8_t {
     Begin = 1, Prepare, Intent, Result, Retire, Verify, Abandon, End,
     PrepareCleanup, ReserveCleanup, CleanupIntent, NotSubmitted, ReceiveRecoveryClaim, ReceiveResumeClaim, ReceiveRestartClaim, AdjudicationClaim,
+    AdjudicationFinalize,
 };
 // Copied only from a fully replayed claim frame. This is read-only evidence;
 // it cannot construct a recovery grant or a native file owner.
@@ -264,6 +265,7 @@ private:
     friend class ControlCleanupReceiveResumeClaim;
     friend class ControlCleanupAdjudicationClaim;
     bool adjudication_claim_current(const ControlCleanupAdjudicationClaim&) const;
+    bool finalize_adjudication_claim(ControlCleanupAdjudicationClaim&, HostSecurity&, int64_t, std::string*);
     bool receive_claim_current(const ControlCleanupReceiveRecoveryClaim&) const;
     bool receive_resume_claim_current(const ControlCleanupReceiveResumeClaim&) const;
     struct Impl;

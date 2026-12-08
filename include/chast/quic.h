@@ -1173,7 +1173,9 @@ public:
     Error send_clipboard_file_data(const ClipboardFileData& response);
     bool take_clipboard_file_read(ClipboardFileRead& request);
     bool take_clipboard_file_data(ClipboardFileData& response);
-    void cancel_clipboard_file_reads(uint64_t generation);
+    // Discard pending remote-file reads and responses from this generation or
+    // any older clipboard generation. Clipboard sequence numbers are monotonic.
+    void cancel_clipboard_file_reads_through(uint64_t generation);
 
     // ----- session chat (both roles, protocol v24) -----
 

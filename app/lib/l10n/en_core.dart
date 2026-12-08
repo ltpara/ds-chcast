@@ -69,6 +69,7 @@ const Map<String, String> kEnglishCore = <String, String>{
   '连接服务超时': 'The connection service timed out',
   '连接服务返回 HTTP {p61}': 'The connection service returned HTTP {p61}',
   '连接服务返回了无效 JSON': 'The connection service returned invalid JSON',
+  '设备 ID 或账号凭据为空': 'The device ID or account credential is empty',
   '连接服务返回了无效数据': 'The connection service returned invalid data',
   '查看端策略回执上下文无效': 'Invalid viewer strategy receipt context',
   '查看端策略回执无效': 'Invalid viewer strategy receipt',

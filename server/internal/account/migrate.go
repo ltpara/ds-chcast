@@ -11,7 +11,7 @@ import (
 // databases created before schema_migrations existed are upgraded by the
 // baseline migration, which stays idempotent so a crash between applying it
 // and recording the version is harmless.
-const accountSchemaVersion = 37
+const accountSchemaVersion = 38
 
 var accountMigrations = []schemamig.Migration{
 	{Version: 1, Name: "baseline", Apply: applyAccountBaseline},
@@ -51,6 +51,7 @@ var accountMigrations = []schemamig.Migration{
 	{Version: 35, Name: "durable control role subjects and host policies", Apply: applyControlRolePolicies},
 	{Version: 36, Name: "control role rollback recovery isolation", Apply: applyControlRoleRecovery},
 	{Version: 37, Name: "signed native control role receipts", Apply: applyControlRoleReceipts},
+	{Version: 38, Name: "account group control role bindings", Apply: applyControlRoleGroupBindings},
 }
 
 func applyAlarmEvents(db *sql.DB) error {

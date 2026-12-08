@@ -1,6 +1,7 @@
 #include "chast/clipboard_channel.h"
 #include "chast/quic.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -78,6 +79,7 @@ private:
 struct ClipboardFileChannel::State {
     struct Job { ClipboardFileRead request; std::shared_ptr<ClipboardVirtualFiles> source; uint64_t serial; };
     struct Done { ClipboardFileData response; std::shared_ptr<ClipboardVirtualFiles> source; };
+    struct RetiredRemote { uint64_t serial; std::weak_ptr<Remote> remote; };
     std::mutex mutex;
     std::condition_variable cv;
     std::deque<Job> jobs;
@@ -86,6 +88,8 @@ struct ClipboardFileChannel::State {
     uint64_t next_serial = 0;
     uint64_t active_serial = 0;
     uint64_t cancelled_through = 0;
+    uint64_t next_retired_remote = 0;
+    std::vector<RetiredRemote> retired_remotes;
 };
 
 ClipboardFileChannel::ClipboardFileChannel() : state_(std::make_shared<State>()) {
@@ -132,30 +136,53 @@ void ClipboardFileChannel::ClearLocal() {
     state_->jobs.clear(); state_->results.clear();
 }
 void ClipboardFileChannel::CancelRemote() {
-    std::erase_if(cancelled_remotes_, [](const auto& weak) {
-        const auto old = weak.lock(); return !old || !old->ReadsPending();
-    });
+    {
+        std::lock_guard lock(state_->mutex);
+        std::erase_if(state_->retired_remotes, [](const auto& item) {
+            const auto old = item.remote.lock(); return !old || !old->ReadsPending();
+        });
+    }
     if (remote_) {
-        remote_->Cancel(); forget_generation_ = remote_->generation;
-        if (remote_->ReadsPending()) cancelled_remotes_.push_back(remote_);
+        const auto retired = remote_;
+        retired->Cancel();
+        if (retired->generation > forget_through_generation_)
+            forget_through_generation_ = retired->generation;
+        if (retired->ReadsPending()) {
+            std::lock_guard lock(state_->mutex);
+            // A cancelled read may finish between the first check and this
+            // lock. Keep only genuinely pending readers in the monotonic set.
+            if (retired->ReadsPending()) {
+                const uint64_t serial = ++state_->next_retired_remote;
+                state_->retired_remotes.push_back({serial, retired});
+            }
+        }
     }
     remote_.reset();
 }
 ClipboardFileChannel::Cancellation ClipboardFileChannel::CancelAndObserve() {
     ClearLocal();
     CancelRemote();
-    auto remotes = std::move(cancelled_remotes_);
-    cancelled_remotes_.clear();
-    uint64_t through;
-    { std::lock_guard lock(state_->mutex); through = state_->cancelled_through; }
+    uint64_t local_through = 0;
+    uint64_t remote_through = 0;
+    {
+        std::lock_guard lock(state_->mutex);
+        local_through = state_->next_serial;
+        remote_through = state_->next_retired_remote;
+    }
     Cancellation result;
-    result.pending_ = [state = std::weak_ptr<State>(state_), remotes = std::move(remotes), through] {
-        for (const auto& weak : remotes)
-            if (auto old = weak.lock(); old && old->ReadsPending()) return true;
+    result.pending_ = [state = std::weak_ptr<State>(state_), local_through, remote_through] {
         const auto current = state.lock();
         if (!current) return false;
         std::lock_guard lock(current->mutex);
-        return current->active_serial != 0 && current->active_serial <= through;
+        std::erase_if(current->retired_remotes, [](const auto& item) {
+            const auto old = item.remote.lock(); return !old || !old->ReadsPending();
+        });
+        if (current->active_serial && current->active_serial <= local_through) return true;
+        return std::any_of(current->retired_remotes.begin(), current->retired_remotes.end(),
+            [remote_through](const auto& item) {
+                const auto old = item.remote.lock();
+                return item.serial <= remote_through && old && old->ReadsPending();
+            });
     };
     return result;
 }
@@ -170,7 +197,10 @@ std::shared_ptr<ClipboardVirtualFiles> ClipboardFileChannel::Receive(uint64_t ge
 void ClipboardFileChannel::Poll(QuicSession& session, bool sending, bool receiving) {
     if (!sending) ClearLocal();
     if (!receiving || (remote_ && !remote_->Active())) CancelRemote();
-    if (forget_generation_) { session.cancel_clipboard_file_reads(forget_generation_); forget_generation_ = 0; }
+    if (forget_through_generation_) {
+        session.cancel_clipboard_file_reads_through(forget_through_generation_);
+        forget_through_generation_ = 0;
+    }
     ClipboardFileData response;
     while (session.take_clipboard_file_data(response)) if (remote_) remote_->Complete(std::move(response));
     if (remote_) {

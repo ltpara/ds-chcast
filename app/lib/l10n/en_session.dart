@@ -808,4 +808,20 @@ const Map<String, String> kEnglishSession = <String, String>{
   '会随本次连接记录写入服务器审计，可跳过。':
       'Stored with this connection record in the server audit; you can skip it.',
   '提交': 'Submit',
+  '远控清理状态': 'Remote control cleanup status',
+  '远控清理状态暂时不可用：{error}':
+      'Remote control cleanup status is temporarily unavailable: {error}',
+  '设备尚未上报远控角色状态。': 'The device has not reported a remote control role status.',
+  '设备回报：清理已完成': 'Device report: cleanup complete',
+  '设备回报：有 {count} 项资源待清理':
+      'Device report: {count} resources still need cleanup',
+  '设备回报：会话仍在或尚无清理结果':
+      'Device report: session is active or has no cleanup result yet',
+  '当前策略版本匹配': 'Receipt matches the current policy version',
+  '回执对应的是旧策略版本': 'Receipt is for an older policy version',
+  '资源状态：{verified}/{total} 已确认': 'Resource status: {verified}/{total} verified',
+  '回执序号：{sequence}，策略序号：{serial}':
+      'Receipt sequence: {sequence}; policy serial: {serial}',
+  '这是设备最近的签名回执；不代表原始 journal 已归档。':
+      'This is the device’s latest signed receipt; it does not mean the original journal was archived.',
 };

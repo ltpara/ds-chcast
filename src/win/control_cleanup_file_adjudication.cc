@@ -390,9 +390,23 @@ bool ControlCleanupFileAdjudication::cleanup(std::string* e) {
     if (impl_->cleaned) return true; impl_->retiring = true;
     const bool done = impl_->finish(e); impl_->error = done || !e ? "" : *e;
     if (done) {
+        if (impl_->resolved) {
+            const uint8_t role = impl_->history->directory() ? 2 : 1;
+            const auto& source = impl_->history->original();
+            const bool stable_participant = impl_->resource == ControlCleanupAdjudicationClaim::participant_resource_id(
+                source.context().session_id, source.resource_id(), role);
+            if (stable_participant) (void)impl_->claim->record_resolved_resource(source.context().session_id,
+                source.resource_id(), impl_->resource, source.context().session_id, source.resource_id(), role, nullptr);
+            ControlCleanupAdjudicationClaim::ResolvedResource resolved;
+            resolved.participant_session = impl_->claim->owner().session_id; resolved.participant_resource = impl_->resource;
+            resolved.binding_session = source.context().session_id; resolved.binding_resource = source.resource_id();
+            resolved.role = role; resolved.proof = impl_->proof;
+            std::lock_guard resources(impl_->claim->resources_mutex_);
+            impl_->claim->resolved_resources_.emplace(
+                std::make_pair(source.context().session_id, source.resource_id()), std::move(resolved));
+        }
         { std::lock_guard resources(impl_->claim->resources_mutex_);
           const auto original = std::make_pair(impl_->history->original().context().session_id, impl_->history->original().resource_id());
-          if (impl_->resolved) impl_->claim->resolved_resources_.emplace(original, impl_->proof);
           impl_->claim->files_.erase(original); }
         impl_->retained.reset();
     }

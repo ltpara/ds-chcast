@@ -38,6 +38,98 @@ func TestPostgresControlRoleStoreLifecycleAndIsolation(t *testing.T) {
 	testControlRoleStoreLifecycle(t, store)
 }
 
+func TestControlRoleAccountGroupBindingsFollowMembership(t *testing.T) {
+	testControlRoleAccountGroupBindingsFollowMembership(t, controlRoleTestStore(t))
+}
+
+func TestPostgresControlRoleAccountGroupBindingsFollowMembership(t *testing.T) {
+	store, err := OpenPostgres(pgtest.Schema(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	testControlRoleAccountGroupBindingsFollowMembership(t, store)
+}
+
+func testControlRoleAccountGroupBindingsFollowMembership(t *testing.T, store *Store) {
+	t.Helper()
+	alice, err := store.CreateUser("alice", "correct horse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob, err := store.CreateUser("bob", "battery staple")
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := store.CreateGroup("operators", "Operators", "", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddGroupMember(group.ID, alice.Username, RoleReadonly); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetDevicePolicy("eastbox", DevicePolicyOpen, 0, nil, nil, "root"); err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateControlRole("restricted", "Restricted", "", "", controlrole.Settings{"input": controlrole.Disable})
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := store.BindControlRoleGroupBy("operator", role.ID, group.ID, "eastbox", role.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := store.ControlRoleGroupBindings(group.ID, "eastbox"); err != nil || len(rows) != 1 || rows[0].ID != binding.ID {
+		t.Fatalf("group binding list: %+v %v", rows, err)
+	}
+	limits := controlrole.Limits{Host: controlrole.KnownMask, Consent: controlrole.KnownMask}
+	checkBound := func(userID string, want bool) ControlRoleSnapshot {
+		t.Helper()
+		snapshot, err := store.ResolveControlRoles(userID, "eastbox", 0, limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (len(snapshot.Bindings) != 0) != want || (snapshot.Result.Decisions[0].State == controlrole.Disable) != want {
+			t.Fatalf("group binding state for %s: %+v", userID, snapshot)
+		}
+		return snapshot
+	}
+	aliceBefore := checkBound(alice.ID, true)
+	checkBound(bob.ID, false)
+	if _, err := store.AddGroupMember(group.ID, bob.Username, RoleReadonly); err != nil {
+		t.Fatal(err)
+	}
+	bobJoined := checkBound(bob.ID, true)
+	policy, err := store.ControlRoleHostPolicy("eastbox")
+	if err != nil || policy == nil {
+		t.Fatalf("read materialized policy after member add: %+v %v", policy, err)
+	}
+	foundBob := false
+	for _, scope := range policy.Scopes {
+		foundBob = foundBob || scope.Subject == bob.ID && scope.Revision == bobJoined.Revision
+	}
+	if !foundBob || bobJoined.Revision == "" || aliceBefore.Revision == "" {
+		t.Fatalf("new member did not receive an atomic current host scope: %+v", policy.Scopes)
+	}
+	if err := store.RemoveGroupMember(group.ID, bob.Username); err != nil {
+		t.Fatal(err)
+	}
+	bobRemoved := checkBound(bob.ID, false)
+	if bobRemoved.Revision == bobJoined.Revision {
+		t.Fatal("removed group member retained the prior role revision")
+	}
+	if _, err := store.DeleteAccountGroupWithRevocations(group.ID); err != nil {
+		t.Fatal(err)
+	}
+	checkBound(alice.ID, false)
+	if rows, err := store.ControlRoleGroupBindings("", "eastbox"); err != nil || len(rows) != 0 {
+		t.Fatalf("deleted group retained bindings: %+v %v", rows, err)
+	}
+	if known, err := store.KnownControlRoleSubject(alice.ID, "eastbox"); err != nil || !known {
+		t.Fatalf("group deletion lost subject tombstone history: %v %v", known, err)
+	}
+}
+
 func testControlRoleStoreLifecycle(t *testing.T, store *Store) {
 	t.Helper()
 	alice, err := store.CreateUser("alice", "correct horse")

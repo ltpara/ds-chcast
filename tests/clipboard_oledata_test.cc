@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <memory>
 #include <string>
 #include <thread>
@@ -158,10 +159,18 @@ public:
         bool directory = false;
         uint32_t seconds = 0;
     };
-    explicit FakeDataObject(std::vector<File> files, bool seekable = true)
-        : files_(std::move(files)), seekable_(seekable) {}
+    explicit FakeDataObject(std::vector<File> files, bool seekable = true,
+                            std::shared_ptr<std::atomic<bool>> released = {})
+        : files_(std::move(files)), seekable_(seekable), released_(std::move(released)) {}
+    ~FakeDataObject() {
+        if (released_) released_->store(true);
+    }
     ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
-    ULONG STDMETHODCALLTYPE Release() override { return --refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG refs = --refs_;
+        if (refs == 0) delete this;
+        return refs;
+    }
     ULONG refs() const { return refs_.load(); }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
         if (!out) return E_POINTER;
@@ -242,6 +251,7 @@ public:
 private:
     std::vector<File> files_;
     const bool seekable_;
+    std::shared_ptr<std::atomic<bool>> released_;
     std::atomic<ULONG> refs_{1};
 };
 
@@ -311,17 +321,98 @@ std::shared_ptr<chast::ClipboardVirtualFiles> make_source(FakeDataObject& object
     if (!chast::parse_ole_file_descriptors(bytes.data(), bytes.size(), entries, version, error)) {
         return {};
     }
-    object.AddRef();
     return chast::make_ole_clipboard_files(&object, entries, version, error);
 }
 
-void read_checks(bool seekable) {
-    FakeDataObject object({{L"notes.txt", {'h', 'e', 'l', 'l', 'o', ' ', 'w', 'o', 'r', 'l', 'd'}},
-                           {L"empty.bin", {}},
-                           {L"folder", {}, true}},
-                          seekable);
+class PublishedFiles final : public chast::ClipboardVirtualFiles {
+public:
+    const std::vector<chast::ClipboardFileEntry>& entries() const override { return entries_; }
+    bool Active() const override { return active.load(); }
+    bool Read(size_t index, uint64_t offset, uint32_t length,
+              std::vector<uint8_t>& bytes, std::string*) override {
+        ++reads;
+        if (!Active() || index != 0 || offset > content_.size() ||
+            length > content_.size() - static_cast<size_t>(offset)) return false;
+        bytes.assign(content_.begin() + static_cast<size_t>(offset),
+                     content_.begin() + static_cast<size_t>(offset + length));
+        return true;
+    }
+    void Cancel() override { active = false; }
+    std::atomic<bool> active{true};
+    std::atomic<unsigned> reads{0};
+private:
+    std::vector<chast::ClipboardFileEntry> entries_{{"notes.txt", 11, {}, false}};
+    const std::string content_ = "hello world";
+};
+
+void published_data_object_checks() {
     std::string error;
-    auto files = make_source(object, &error);
+    auto files = std::make_shared<PublishedFiles>();
+    IDataObject* object = chast::make_virtual_file_data_object(files, &error);
+    check(object != nullptr, "a remote file offer creates the production Windows IDataObject");
+    if (!object) return;
+
+    FORMATETC descriptor_format_etc{descriptor_format(), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+    STGMEDIUM descriptor_medium{};
+    const HRESULT descriptor_result = object->GetData(&descriptor_format_etc, &descriptor_medium);
+    bool descriptor_ok = SUCCEEDED(descriptor_result) && descriptor_medium.tymed == TYMED_HGLOBAL &&
+        descriptor_medium.hGlobal != nullptr;
+    if (descriptor_medium.tymed == TYMED_HGLOBAL && descriptor_medium.hGlobal) {
+        const auto* group = static_cast<const FILEGROUPDESCRIPTORW*>(GlobalLock(descriptor_medium.hGlobal));
+        descriptor_ok = descriptor_ok && group && group->cItems == 1 && std::wcscmp(group->fgd[0].cFileName, L"notes.txt") == 0 &&
+            (group->fgd[0].dwFlags & FD_FILESIZE) && group->fgd[0].nFileSizeLow == 11;
+        if (group) GlobalUnlock(descriptor_medium.hGlobal);
+    }
+    if (descriptor_medium.tymed != TYMED_NULL) ReleaseStgMedium(&descriptor_medium);
+    check(descriptor_ok && files->reads.load() == 0,
+        "the descriptor exposes the exact name and size without eagerly reading file bytes");
+
+    FORMATETC contents_format_etc{contents_format(), nullptr, DVASPECT_CONTENT, 0, TYMED_ISTREAM};
+    STGMEDIUM contents_medium{};
+    const HRESULT contents_result = object->GetData(&contents_format_etc, &contents_medium);
+    bool stream_ok = SUCCEEDED(contents_result) && contents_medium.tymed == TYMED_ISTREAM && contents_medium.pstm;
+    if (stream_ok) {
+        char whole[11]{};
+        ULONG got = 0;
+        stream_ok = SUCCEEDED(contents_medium.pstm->Read(whole, sizeof(whole), &got)) &&
+            got == sizeof(whole) && std::string(whole, sizeof(whole)) == "hello world";
+        LARGE_INTEGER offset{}; offset.QuadPart = 6;
+        if (stream_ok) stream_ok = SUCCEEDED(contents_medium.pstm->Seek(offset, STREAM_SEEK_SET, nullptr));
+        char tail[5]{}; got = 0;
+        if (stream_ok) stream_ok = SUCCEEDED(contents_medium.pstm->Read(tail, sizeof(tail), &got)) &&
+            got == sizeof(tail) && std::string(tail, sizeof(tail)) == "world";
+        ReleaseStgMedium(&contents_medium);
+    }
+    check(stream_ok && files->reads.load() >= 2,
+        "the produced IStream lazily reads exact byte ranges and supports seeking");
+
+    STGMEDIUM cancelled_medium{};
+    const HRESULT held_stream_result = object->GetData(&contents_format_etc, &cancelled_medium);
+    bool cancelled = SUCCEEDED(held_stream_result) &&
+        cancelled_medium.tymed == TYMED_ISTREAM && cancelled_medium.pstm;
+    files->Cancel();
+    if (cancelled) {
+        char byte = 0; ULONG got = 0;
+        cancelled = cancelled_medium.pstm->Read(&byte, 1, &got) == STG_E_REVERTED && got == 0;
+    }
+    if (cancelled_medium.tymed != TYMED_NULL) ReleaseStgMedium(&cancelled_medium);
+    check(cancelled, "cancelling a published offer makes its delayed IStream fail immediately");
+    object->Release();
+}
+
+void read_checks(bool seekable) {
+    auto released = std::make_shared<std::atomic<bool>>(false);
+    auto* object = new FakeDataObject({{L"notes.txt", {'h', 'e', 'l', 'l', 'o', ' ', 'w', 'o', 'r', 'l', 'd'}},
+                                       {L"empty.bin", {}},
+                                       {L"folder", {}, true}},
+                                      seekable, released);
+    std::string error;
+    auto files = make_source(*object, &error);
+    // The GIT/reader thread owns the remaining COM references after the
+    // creator releases its reference. The fixture waits for their release
+    // before the process exits so a detached test reader cannot touch a dead
+    // stack-backed IDataObject during CRT teardown.
+    object->Release();
     check(files != nullptr, "the data object becomes a delayed source");
     if (!files) return;
     check(files->entries().size() == 3 && files->entries()[0].size == 11,
@@ -339,6 +430,11 @@ void read_checks(bool seekable) {
     files->Cancel();
     check(!files->Active() && !files->Read(0, 0, 1, bytes, &error),
           "cancelled reads fail without waiting");
+    files.reset();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!released->load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    check(released->load(), "the detached OLE reader releases its COM source before fixture teardown");
 }
 
 }  // namespace
@@ -346,6 +442,7 @@ void read_checks(bool seekable) {
 int main() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     parse_checks();
+    published_data_object_checks();
     read_checks(true);
     read_checks(false);
     {

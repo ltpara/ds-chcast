@@ -120,6 +120,78 @@ func TestControlRoleHTTPPermissionsAreIndependentAndUnscoped(t *testing.T) {
 	testControlRoleHTTPPermissionsAreIndependentAndUnscoped(t, testutil.Start(t))
 }
 
+func TestControlRoleBindingHTTPManagementAndPermissions(t *testing.T) {
+	s := testutil.Start(t)
+	if _, err := s.Accounts.CreateUser("root", "correct horse"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Accounts.CreateUser("alice", "correct horse"); err != nil {
+		t.Fatal(err)
+	}
+	root := login(t, s.URL, "root", "correct horse").Token
+	if _, err := s.Accounts.SetDevicePolicy("managed-box", account.DevicePolicyOpen, 0, nil, nil, "root"); err != nil {
+		t.Fatal(err)
+	}
+	status, body := request(t, http.MethodPost, s.URL+"/v1/control-roles", `{"id":"binding-role","name":"Binding role","settings":{"input":"disable"}}`, root)
+	if status != http.StatusCreated {
+		t.Fatalf("create role: %d %s", status, body)
+	}
+	var role account.ControlRole
+	if err := json.Unmarshal(body, &role); err != nil {
+		t.Fatal(err)
+	}
+	status, body = request(t, http.MethodPost, s.URL+"/v1/control-role-bindings", mustJSON(t, map[string]any{
+		"role_id": role.ID, "username": "alice", "peer_id": "managed-box", "if_role_revision": role.Revision,
+	}), root)
+	if status != http.StatusCreated {
+		t.Fatalf("create binding by username: %d %s", status, body)
+	}
+	var binding account.ControlRoleBinding
+	if err := json.Unmarshal(body, &binding); err != nil {
+		t.Fatal(err)
+	}
+	if binding.UserID == "" || binding.Username != "alice" || binding.PeerID != "managed-box" {
+		t.Fatalf("unexpected binding: %+v", binding)
+	}
+	status, body = request(t, http.MethodGet, s.URL+"/v1/control-role-bindings?peer_id=managed-box", "", root)
+	if status != http.StatusOK || !strings.Contains(string(body), binding.ID) {
+		t.Fatalf("list bindings: %d %s", status, body)
+	}
+	if status, body = request(t, http.MethodDelete, s.URL+"/v1/control-role-bindings/"+binding.ID+"?if_revision=stale", "", root); status != http.StatusConflict {
+		t.Fatalf("stale unbind: %d %s", status, body)
+	}
+	if status, body = request(t, http.MethodDelete, s.URL+"/v1/control-role-bindings/"+binding.ID+"?if_revision="+binding.Revision, "", root); status != http.StatusNoContent {
+		t.Fatalf("unbind: %d %s", status, body)
+	}
+	if status, body = request(t, http.MethodGet, s.URL+"/v1/control-role-bindings", "", root); status != http.StatusOK || strings.Contains(string(body), binding.ID) {
+		t.Fatalf("binding remained after unbind: %d %s", status, body)
+	}
+	group, err := s.Accounts.CreateGroup("control-operators", "Control operators", "", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Accounts.AddGroupMember(group.ID, "alice", account.RoleReadonly); err != nil {
+		t.Fatal(err)
+	}
+	status, body = request(t, http.MethodPost, s.URL+"/v1/control-role-group-bindings", mustJSON(t, map[string]any{
+		"role_id": role.ID, "group_id": group.ID, "peer_id": "managed-box", "if_role_revision": role.Revision,
+	}), root)
+	if status != http.StatusCreated {
+		t.Fatalf("create account group binding: %d %s", status, body)
+	}
+	var groupBinding account.ControlRoleGroupBinding
+	if err := json.Unmarshal(body, &groupBinding); err != nil {
+		t.Fatal(err)
+	}
+	status, body = request(t, http.MethodGet, s.URL+"/v1/control-role-group-bindings?peer_id=managed-box", "", root)
+	if status != http.StatusOK || !strings.Contains(string(body), groupBinding.ID) {
+		t.Fatalf("list account group bindings: %d %s", status, body)
+	}
+	if status, body = request(t, http.MethodDelete, s.URL+"/v1/control-role-group-bindings/"+groupBinding.ID+"?if_revision="+groupBinding.Revision, "", root); status != http.StatusNoContent {
+		t.Fatalf("remove account group binding: %d %s", status, body)
+	}
+}
+
 func TestPostgresControlRoleHTTPPermissionsAreIndependentAndUnscoped(t *testing.T) {
 	testControlRoleHTTPPermissionsAreIndependentAndUnscoped(t, testutil.StartWith(t, testutil.Options{PostgresDSN: pgtest.Schema(t)}))
 }
@@ -158,6 +230,44 @@ func testControlRoleHTTPPermissionsAreIndependentAndUnscoped(t *testing.T, s *te
 	}
 	if status, body := request(t, http.MethodPost, s.URL+"/v1/control-roles", `{"id":"written","name":"Written"}`, writer); status != http.StatusCreated {
 		t.Fatalf("control writer: %d %s", status, body)
+	}
+	if _, err := s.Accounts.SetDevicePolicy("managed-box", account.DevicePolicyOpen, 0, nil, nil, "root"); err != nil {
+		t.Fatal(err)
+	}
+	controlRole, err := s.Accounts.CreateControlRole("bound-role", "Bound role", "", "", controlrole.Settings{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindingBody := mustJSON(t, map[string]any{"username": "ordinary", "peer_id": "managed-box", "role_id": controlRole.ID, "if_role_revision": controlRole.Revision})
+	status, body := request(t, http.MethodPost, s.URL+"/v1/control-role-bindings", bindingBody, writer)
+	if status != http.StatusCreated {
+		t.Fatalf("control writer could not manage bindings: %d %s", status, body)
+	}
+	var binding account.ControlRoleBinding
+	if err := json.Unmarshal(body, &binding); err != nil {
+		t.Fatal(err)
+	}
+	if status, body = request(t, http.MethodGet, s.URL+"/v1/control-role-bindings", "", reader); status != http.StatusOK {
+		t.Fatalf("control reader could not list bindings: %d %s", status, body)
+	}
+	for _, token := range []string{writer, manager, ordinary} {
+		if status, body = request(t, http.MethodGet, s.URL+"/v1/control-role-bindings", "", token); status != http.StatusForbidden {
+			t.Fatalf("binding read crossed permission boundary: %d %s", status, body)
+		}
+	}
+	if status, body = request(t, http.MethodGet, s.URL+"/v1/control-role-receipts?peer_id=managed-box", "", reader); status != http.StatusOK {
+		t.Fatalf("control reader could not query receipts: %d %s", status, body)
+	}
+	for _, token := range []string{manager, ordinary, writer} {
+		if status, body = request(t, http.MethodGet, s.URL+"/v1/control-role-receipts?peer_id=managed-box", "", token); status != http.StatusForbidden {
+			t.Fatalf("receipt read crossed permission boundary: %d %s", status, body)
+		}
+	}
+	if status, body = request(t, http.MethodDelete, s.URL+"/v1/control-role-bindings/"+binding.ID+"?if_revision="+binding.Revision, "", reader); status != http.StatusForbidden {
+		t.Fatalf("control reader could unbind: %d %s", status, body)
+	}
+	if status, body = request(t, http.MethodDelete, s.URL+"/v1/control-role-bindings/"+binding.ID+"?if_revision="+binding.Revision, "", writer); status != http.StatusNoContent {
+		t.Fatalf("control writer could not unbind: %d %s", status, body)
 	}
 	if status, body := request(t, http.MethodPost, s.URL+"/v1/admin-roles", `{"id":"escalation","name":"Escalation","permissions":["accounts.write"]}`, writer); status != http.StatusForbidden {
 		t.Fatalf("control write granted Admin Role authority: %d %s", status, body)

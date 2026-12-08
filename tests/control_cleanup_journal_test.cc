@@ -133,6 +133,9 @@ void test_state_machine_and_bounds() {
     auto b = bounded.open(options); if (!b) { check(false, "bounded journal opened"); return; }
     check(b->begin(bounded.context, &error) && b->prepare(bounded.context.session_id, 1, ControlCleanupResourceKind::Input, {}, &error),
         "bounded journal preserves three slots to settle the admitted session/resource");
+    check(!b->prepare(bounded.context.session_id, 2, ControlCleanupResourceKind::ClipboardStaging, {1}, &error) &&
+        b->sequence() == 2 && b->sessions()[0].resources.size() == 1,
+        "the configured resource bound refuses another staging generation without growing retained state");
     check(!b->effect_intent(bounded.context.session_id, 1, 1, {1}, &error) && b->sequence() == 2,
         "journal refuses OS effect before it consumes reserved retirement capacity");
     check(b->retire(bounded.context.session_id, 1, &error) && b->verify(bounded.context.session_id, 1, {1}, &error) &&

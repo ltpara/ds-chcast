@@ -36,9 +36,8 @@ private:
     std::shared_ptr<State> state_;
     std::shared_ptr<ClipboardVirtualFiles> local_;
     std::shared_ptr<Remote> remote_;
-    std::vector<std::weak_ptr<Remote>> cancelled_remotes_;
     uint64_t local_generation_ = 0;
-    uint64_t forget_generation_ = 0;
+    uint64_t forget_through_generation_ = 0;
     uint32_t next_request_ = 1;
 };
 }

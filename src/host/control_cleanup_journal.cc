@@ -8,6 +8,7 @@
 #include "chast/control_cleanup_adjudication.h"
 #include "chast/host_security.h"
 #include "win/machine_state_file_store.h"
+#include <openssl/sha.h>
 #include <windows.h>
 #include <sddl.h>
 #include <algorithm>
@@ -82,7 +83,7 @@ bool valid_context(const ControlCleanupContext& c) {
         c.connection_id && c.process_id && c.process_created && text_ok(c.subject, 128, true) &&
         (c.subject.empty() ? !revision && c.policy_serial == 0 : c.policy_serial != 0);
 }
-void number(Bytes& b, uint64_t n, size_t width) {
+void number(Bytes& b, uint64_t n, size_t width = 8) {
     for (size_t i = 0; i != width; ++i) b.push_back(static_cast<uint8_t>(n >> (8 * i)));
 }
 void blob(Bytes& b, const Bytes& v) { number(b, v.size(), 4); b.insert(b.end(), v.begin(), v.end()); }
@@ -149,6 +150,9 @@ Bytes encode(const Event& e) {
         number(b, e.source_sessions.size(), 4); for (const auto& id : e.source_sessions) string(b, id);
         return b;
     }
+    if (e.op == Op::AdjudicationFinalize) {
+        string(b, e.session); blob(b, e.data); return b;
+    }
     if (claim_op(e.op)) {
         context(b, e.begin); string(b, e.session); number(b, e.resource, 8); number(b, e.original_file, 8);
         number(b, e.original_sidecar, 8); number(b, e.claim_resource, 8); number(b, e.expected_sequence, 8);
@@ -168,7 +172,7 @@ Bytes encode(const Event& e) {
 }
 bool decode(const Bytes& b, Event& e) {
     Reader r{b}; e.op = static_cast<Op>(r.number(1));
-    if (e.op < Op::Begin || e.op > Op::AdjudicationClaim) return false;
+    if (e.op < Op::Begin || e.op > Op::AdjudicationFinalize) return false;
     if (e.op == Op::Begin) e.begin = r.context();
     else if (e.op == Op::AdjudicationClaim) {
         e.begin = r.context(); e.session = r.string(32); e.predecessor = r.string(32);
@@ -177,6 +181,9 @@ bool decode(const Bytes& b, Event& e) {
         e.credits = r.number(8); e.data = r.blob(kMaxPayload); const auto count = r.number(4);
         if (!count || count > 1024) return false;
         for (size_t n = 0; n < count; ++n) e.source_sessions.push_back(r.string(32));
+    }
+    else if (e.op == Op::AdjudicationFinalize) {
+        e.session = r.string(32); e.data = r.blob(kMaxPayload);
     }
     else if (claim_op(e.op)) {
         e.begin = r.context(); e.session = r.string(32); e.resource = r.number(8); e.original_file = r.number(8);
@@ -199,6 +206,255 @@ bool decode(const Bytes& b, Event& e) {
     return r.good && r.at == b.size() && encode(e) == b;
 }
 using Sessions = std::map<std::string, ControlCleanupSession>;
+struct ResolutionCertificate {
+    std::string source_session, participant_session, binding_session;
+    uint64_t source_resource = 0, participant_resource = 0, binding_resource = 0;
+    uint8_t role = 0;
+    Digest participant_digest{};
+};
+Bytes encode_resolution_certificate(const ResolutionCertificate& certificate) {
+    Bytes data{'C','J','R','1'};
+    string(data, certificate.source_session); number(data, certificate.source_resource, 8);
+    string(data, certificate.participant_session); number(data, certificate.participant_resource, 8);
+    string(data, certificate.binding_session); number(data, certificate.binding_resource, 8);
+    number(data, certificate.role, 1); data.insert(data.end(), certificate.participant_digest.begin(), certificate.participant_digest.end());
+    return data;
+}
+bool decode_resolution_certificate(const Bytes& data, ResolutionCertificate& certificate) {
+    if (data.size() < 4 || !std::equal(data.begin(), data.begin() + 4, "CJR1")) return false;
+    Reader r{data}; (void)r.bytes(4);
+    certificate.source_session = r.string(32); certificate.source_resource = r.number(8);
+    certificate.participant_session = r.string(32); certificate.participant_resource = r.number(8);
+    certificate.binding_session = r.string(32); certificate.binding_resource = r.number(8);
+    certificate.role = static_cast<uint8_t>(r.number(1));
+    const auto digest = r.bytes(32);
+    if (r.good) std::copy(digest.begin(), digest.end(), certificate.participant_digest.begin());
+    return r.good && r.at == data.size() && encode_resolution_certificate(certificate) == data &&
+        hex(certificate.source_session, 32) && hex(certificate.participant_session, 32) &&
+        hex(certificate.binding_session, 32) && certificate.source_resource && certificate.participant_resource &&
+        certificate.binding_resource && certificate.role;
+}
+Bytes certificate_resource_state(const ControlCleanupResource& resource) {
+    Bytes state{'C','J','S','1'}; number(state, resource.id); number(state, static_cast<uint8_t>(resource.kind), 1);
+    number(state, static_cast<uint8_t>(resource.disposition), 1); number(state, resource.effect_pending, 1);
+    number(state, resource.effect_not_submitted, 1); number(state, resource.effect_sequence);
+    number(state, resource.cleanup_records_remaining); blob(state, resource.prepared); blob(state, resource.effect_intent);
+    blob(state, resource.effect_result); blob(state, resource.retirement_evidence); string(state, resource.recovery_session);
+    return state;
+}
+bool valid_exit_observation(const Bytes& evidence, const ControlCleanupContext& original) {
+    if (evidence.size() != 45 || !std::equal(evidence.begin(), evidence.begin() + 4, "CPE1") ||
+        evidence[4] < 1 || evidence[4] > 3) return false;
+    Reader r{evidence}; (void)r.bytes(5);
+    const auto pid = static_cast<uint32_t>(r.number(4)); const auto created = r.number(8);
+    const auto session = static_cast<uint32_t>(r.number(4)); const auto status = static_cast<uint32_t>(r.number(4));
+    const auto queried_created = r.number(8), queried_exited = r.number(8);
+    const auto wait = static_cast<uint32_t>(r.number(4));
+    if (!r.good || r.at != evidence.size() || pid != original.process_id || created != original.process_created ||
+        session != original.os_session_id) return false;
+    if (evidence[4] == 1) return status == 0 && queried_created == original.process_created && queried_exited && wait == 0;
+    if (evidence[4] == 2) return status == 0 && queried_created && queried_created != original.process_created && wait == UINT32_MAX;
+    return status == UINT32_C(0xc000000b) && !queried_created && !queried_exited && wait == UINT32_MAX;
+}
+bool application_resource_kind(ControlCleanupResourceKind kind) {
+    switch (kind) {
+    case ControlCleanupResourceKind::BlockInput: case ControlCleanupResourceKind::Clipboard:
+    case ControlCleanupResourceKind::ClipboardStaging: case ControlCleanupResourceKind::Media:
+    case ControlCleanupResourceKind::FileReceive: case ControlCleanupResourceKind::FileSource:
+    case ControlCleanupResourceKind::Recording: case ControlCleanupResourceKind::Elevation:
+    case ControlCleanupResourceKind::Display: case ControlCleanupResourceKind::Wallpaper:
+    case ControlCleanupResourceKind::Power: return true;
+    default: return false;
+    }
+}
+bool adjudication_finalization_proof(const Sessions& all, const std::string& claimant,
+    Bytes& proof, std::string* error) {
+    proof.clear();
+    const auto owner = all.find(claimant);
+    if (owner == all.end() || owner->second.ended || !owner->second.adjudication_session.empty() ||
+        owner->second.recovery_root.empty())
+        return fail(error, "finalization needs the active whole-transaction adjudication owner");
+    const auto root = owner->second.recovery_root;
+    const auto original = all.find(root);
+    if (original == all.end() || original->second.adjudication_session != claimant || !original->second.recovery_root.empty())
+        return fail(error, "finalization source root is absent or fenced by another adjudicator");
+    const auto claim_resource = std::find_if(owner->second.resources.begin(), owner->second.resources.end(),
+        [](const auto& resource) { return resource.id == ControlCleanupAdjudicationClaim::resource_id; });
+    if (claim_resource == owner->second.resources.end() || claim_resource->prepared.size() < 4 ||
+        !std::equal(claim_resource->prepared.begin(), claim_resource->prepared.begin() + 4, "CJA1") ||
+        claim_resource->disposition != ControlCleanupDisposition::Open || claim_resource->effect_pending ||
+        claim_resource->effect_sequence || claim_resource->effect_not_submitted ||
+        !claim_resource->effect_intent.empty() || !claim_resource->effect_result.empty() ||
+        !claim_resource->retirement_evidence.empty())
+        return fail(error, "finalization has no untouched current adjudication claim participant");
+
+    std::vector<const ControlCleanupSession*> scope;
+    for (const auto& [id, session] : all) {
+        if (id != root && session.recovery_root != root) continue;
+        if (session.context.store != original->second.context.store || session.context.subject != original->second.context.subject ||
+            (id == claimant ? !session.adjudication_session.empty() : session.adjudication_session != claimant))
+            return fail(error, "finalization lineage has an omitted, foreign or differently fenced session");
+        scope.push_back(&session);
+    }
+    if (scope.empty() || std::none_of(scope.begin(), scope.end(), [claimant](const auto* session) {
+            return session->context.session_id == claimant;
+        })) return fail(error, "finalization lineage omits its current adjudication participant");
+    for (const auto& [id, session] : all) if (session.adjudication_session == claimant &&
+        std::none_of(scope.begin(), scope.end(), [&](const auto* item) { return item->context.session_id == id; }))
+        return fail(error, "finalization fence includes a session outside the sealed transaction lineage");
+
+    std::map<std::pair<std::string, uint64_t>, bool> resolutions;
+    for (const auto* session : scope) for (const auto& resource : session->resources) {
+        if (!resource.prepared.empty() && resource.prepared.size() >= 4 &&
+            std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CJR1")) {
+            ResolutionCertificate certificate;
+            if (resource.disposition != ControlCleanupDisposition::Verified || resource.effect_pending ||
+                resource.prepared != resource.retirement_evidence || !decode_resolution_certificate(resource.prepared, certificate) ||
+                resource.id != ControlCleanupAdjudicationClaim::participant_resource_id(
+                    certificate.source_session, certificate.source_resource, 13))
+                return fail(error, "source resolution certificate is malformed or not independently terminal");
+            const auto source_session = all.find(certificate.source_session);
+            const auto binding_session = all.find(certificate.binding_session);
+            const auto participant_session = all.find(certificate.participant_session);
+            if (source_session == all.end() || binding_session == all.end() || participant_session == all.end() ||
+                std::none_of(scope.begin(), scope.end(), [&](const auto* item) { return item->context.session_id == certificate.source_session; }) ||
+                std::none_of(scope.begin(), scope.end(), [&](const auto* item) { return item->context.session_id == certificate.binding_session; }) ||
+                std::none_of(scope.begin(), scope.end(), [&](const auto* item) { return item->context.session_id == certificate.participant_session; }))
+                return fail(error, "source resolution certificate points outside the adjudicated lineage");
+            const auto source = std::find_if(source_session->second.resources.begin(), source_session->second.resources.end(),
+                [&](const auto& item) { return item.id == certificate.source_resource; });
+            const auto binding = std::find_if(binding_session->second.resources.begin(), binding_session->second.resources.end(),
+                [&](const auto& item) { return item.id == certificate.binding_resource; });
+            const auto participant = std::find_if(participant_session->second.resources.begin(), participant_session->second.resources.end(),
+                [&](const auto& item) { return item.id == certificate.participant_resource; });
+            if (source == source_session->second.resources.end() || binding == binding_session->second.resources.end() ||
+                participant == participant_session->second.resources.end() || source->disposition == ControlCleanupDisposition::Abandoned ||
+                participant->disposition != ControlCleanupDisposition::Verified || participant->effect_pending ||
+                participant->retirement_evidence.empty() || participant->kind != source->kind ||
+                ControlCleanupAdjudicationClaim::participant_resource_id(certificate.binding_session,
+                    certificate.binding_resource, certificate.role) != certificate.participant_resource)
+                return fail(error, "source resolution certificate does not match its exact terminal participant and source binding");
+            Digest participant_digest{};
+            SHA256(participant->retirement_evidence.data(), participant->retirement_evidence.size(), participant_digest.data());
+            if (participant_digest != certificate.participant_digest)
+                return fail(error, "source resolution certificate participant proof digest changed");
+            const auto has_tag = [](const Bytes& bytes, const char* value) {
+                return bytes.size() >= 4 && std::equal(bytes.begin(), bytes.begin() + 4, value);
+            };
+            const bool no_effect_source = !source->effect_pending && !source->effect_not_submitted && !source->effect_sequence &&
+                source->effect_intent.empty() && source->effect_result.empty() && source->retirement_evidence.empty() &&
+                source->disposition != ControlCleanupDisposition::Verified && source->disposition != ControlCleanupDisposition::Abandoned;
+            const bool input_placeholder = source->kind == ControlCleanupResourceKind::Input &&
+                (source->prepared == Bytes{'C','I','P','1'} || source->prepared == Bytes{'C','I','P','2'});
+            const bool application_placeholder = application_resource_kind(source->kind) && source->prepared.size() == 5 &&
+                std::equal(source->prepared.begin(), source->prepared.begin() + 4, "CSP1") &&
+                source->prepared[4] == static_cast<uint8_t>(source->kind);
+            if (certificate.role == 14) {
+                Reader transport{participant->prepared}; (void)transport.bytes(4);
+                const auto source_id = transport.string(32); const auto source_resource_id = transport.number(8);
+                const auto source_digest = transport.bytes(32); const auto exit = transport.blob(128);
+                Bytes actual_source_digest{};
+                const auto source_state = certificate_resource_state(*source);
+                Digest calculated{}; SHA256(source_state.data(), source_state.size(), calculated.data());
+                actual_source_digest.assign(calculated.begin(), calculated.end());
+                Bytes expected_terminal{'C','T','E','1'}; Digest preparation_digest{};
+                SHA256(participant->prepared.data(), participant->prepared.size(), preparation_digest.data());
+                expected_terminal.insert(expected_terminal.end(), preparation_digest.begin(), preparation_digest.end());
+                if (!std::equal(participant->prepared.begin(), participant->prepared.begin() + 4, "CTP1") ||
+                    !transport.good || transport.at != participant->prepared.size() || source_id != certificate.source_session ||
+                    source_resource_id != certificate.source_resource || source_digest != actual_source_digest ||
+                    !valid_exit_observation(exit, source_session->second.context) ||
+                    participant->retirement_evidence != expected_terminal || certificate.binding_session != certificate.source_session ||
+                    certificate.binding_resource != certificate.source_resource || !has_tag(source->prepared, "CTS1"))
+                    return fail(error, "transport exit certificate does not match the exact source process and released owner");
+            }
+            if (certificate.role == 15) {
+                Reader never_submitted{participant->prepared}; (void)never_submitted.bytes(4);
+                const auto source_id = never_submitted.string(32); const auto source_resource_id = never_submitted.number(8);
+                const auto source_digest = never_submitted.bytes(32); const auto exit = never_submitted.blob(128);
+                const auto source_state = certificate_resource_state(*source);
+                Digest calculated{}; SHA256(source_state.data(), source_state.size(), calculated.data());
+                Bytes expected_preparation{'C','N','P','1'}; string(expected_preparation, certificate.source_session);
+                number(expected_preparation, certificate.source_resource);
+                expected_preparation.insert(expected_preparation.end(), calculated.begin(), calculated.end());
+                number(expected_preparation, exit.size(), 4); expected_preparation.insert(expected_preparation.end(), exit.begin(), exit.end());
+                Digest preparation_digest{}; SHA256(participant->prepared.data(), participant->prepared.size(), preparation_digest.data());
+                Bytes expected_terminal{'C','N','E','1'}; expected_terminal.insert(expected_terminal.end(), preparation_digest.begin(), preparation_digest.end());
+                if (!never_submitted.good || never_submitted.at != participant->prepared.size() ||
+                    !std::equal(participant->prepared.begin(), participant->prepared.begin() + 4, "CNP1") ||
+                    source_id != certificate.source_session || source_resource_id != certificate.source_resource ||
+                    source_digest != Bytes(calculated.begin(), calculated.end()) || !valid_exit_observation(exit, source_session->second.context) ||
+                    participant->prepared != expected_preparation || participant->retirement_evidence != expected_terminal ||
+                    certificate.binding_session != certificate.source_session || certificate.binding_resource != certificate.source_resource ||
+                    !no_effect_source || (!input_placeholder && !application_placeholder))
+                    return fail(error, "never-submitted certificate does not match an untouched supported source and exact producer exit");
+            }
+            const bool source_role_matches = certificate.role == 1 ?
+                    source->kind == ControlCleanupResourceKind::ClipboardStaging &&
+                        (has_tag(source->prepared, "CFO4") || has_tag(source->prepared, "CFO5")) :
+                certificate.role == 2 ? source->kind == ControlCleanupResourceKind::ClipboardStaging &&
+                    source->prepared.size() >= 4 && std::equal(source->prepared.begin(), source->prepared.begin() + 3, "CDA") :
+                certificate.role == 3 ? source->kind == ControlCleanupResourceKind::ClipboardStaging && has_tag(source->prepared, "CRP2") :
+                certificate.role == 4 ? source->kind == ControlCleanupResourceKind::ClipboardStaging && has_tag(source->prepared, "CBP1") :
+                certificate.role == 5 ? source->kind == ControlCleanupResourceKind::ClipboardStaging && has_tag(source->prepared, "CLP1") :
+                certificate.role == 12 ? source->kind == ControlCleanupResourceKind::FileSource &&
+                    binding->kind == ControlCleanupResourceKind::FileSource && has_tag(binding->prepared, "CFO6") :
+                certificate.role == 14 ? source->kind == ControlCleanupResourceKind::Transport &&
+                    binding->kind == ControlCleanupResourceKind::Transport && has_tag(source->prepared, "CTS1") :
+                certificate.role == 15 ? (input_placeholder || application_placeholder) && no_effect_source : false;
+            if (!source_role_matches) return fail(error, "source resolution certificate role does not match its exact resource preparation");
+            resolutions[{certificate.source_session, certificate.source_resource}] = true;
+        }
+    }
+    for (const auto* session : scope) {
+        for (const auto& resource : session->resources) {
+            const bool prior_adjudication_claim = session->context.session_id != root &&
+                resource.id == ControlCleanupAdjudicationClaim::resource_id && resource.prepared.size() >= 4 &&
+                std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CJA1");
+            if (resource.disposition == ControlCleanupDisposition::Verified) {
+                if (resource.effect_pending || resource.retirement_evidence.empty())
+                    return fail(error, "verified finalization participant retains an unresolved effect or empty proof");
+                continue;
+            }
+            const bool current_adjudication_claim = session->context.session_id == claimant &&
+                resource.id == ControlCleanupAdjudicationClaim::resource_id && resource.prepared.size() >= 4 &&
+                std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CJA1");
+            if (prior_adjudication_claim || current_adjudication_claim) {
+                if (resource.disposition != ControlCleanupDisposition::Open || resource.effect_pending || resource.effect_sequence ||
+                    resource.effect_not_submitted || !resource.effect_intent.empty() || !resource.effect_result.empty() ||
+                    !resource.retirement_evidence.empty())
+                    return fail(error, "an earlier adjudication claim has an unresolved non-claim effect");
+                continue;
+            }
+            if (resource.disposition == ControlCleanupDisposition::Abandoned ||
+                !resolutions.contains({session->context.session_id, resource.id}))
+                return fail(error, "finalization is blocked by an unknown or uncertified source resource " +
+                    session->context.session_id + ":" + std::to_string(resource.id) + " tag=" +
+                    std::string(resource.prepared.begin(), resource.prepared.begin() + std::min<size_t>(4, resource.prepared.size())));
+        }
+    }
+
+    Bytes inventory{'C','J','I','1'}; string(inventory, root); string(inventory, claimant); number(inventory, scope.size(), 4);
+    for (const auto* session : scope) {
+        context(inventory, session->context); number(inventory, session->ended, 1);
+        string(inventory, session->recovery_root); string(inventory, session->adjudication_session);
+        std::vector<const ControlCleanupResource*> resources;
+        for (const auto& resource : session->resources) resources.push_back(&resource);
+        std::sort(resources.begin(), resources.end(), [](const auto* left, const auto* right) { return left->id < right->id; });
+        number(inventory, resources.size(), 4);
+        for (const auto* resource : resources) {
+            number(inventory, resource->id); number(inventory, static_cast<uint8_t>(resource->kind), 1);
+            number(inventory, static_cast<uint8_t>(resource->disposition), 1); number(inventory, resource->effect_pending, 1);
+            number(inventory, resource->effect_not_submitted, 1); number(inventory, resource->effect_sequence);
+            number(inventory, resource->cleanup_records_remaining); blob(inventory, resource->prepared);
+            blob(inventory, resource->effect_intent); blob(inventory, resource->effect_result);
+            blob(inventory, resource->retirement_evidence); string(inventory, resource->recovery_session);
+        }
+    }
+    Digest digest{}; SHA256(inventory.data(), inventory.size(), digest.data());
+    proof = {'C','J','F','1'}; proof.insert(proof.end(), digest.begin(), digest.end());
+    return true;
+}
 size_t settlement_records(const Sessions& all) {
     size_t count = 0;
     for (const auto& [id, session] : all) {
@@ -254,6 +510,27 @@ bool apply(Sessions& all, const ControlCleanupStoreIdentity& expected,
         if (!apply(all, expected, limits, prepare, error)) return false;
         all.at(e.begin.session_id).recovery_root = e.session;
         for (const auto& id : scope) all.at(id).adjudication_session = e.begin.session_id;
+        return true;
+    }
+    if (e.op == Op::AdjudicationFinalize) {
+        Bytes expected_proof;
+        if (e.resource || !adjudication_finalization_proof(all, e.session, expected_proof, error) || e.data != expected_proof)
+            return fail(error, "finalization proof does not match the complete resolved adjudication lineage");
+        const auto owner = all.find(e.session);
+        if (owner == all.end()) return fail(error, "finalization owner disappeared");
+        const auto root = owner->second.recovery_root;
+        for (auto& [id, session] : all) {
+            if (id != root && session.recovery_root != root) continue;
+            for (auto& resource : session.resources) {
+                if (resource.disposition == ControlCleanupDisposition::Verified) continue;
+                resource.disposition = ControlCleanupDisposition::Verified;
+                resource.effect_pending = false;
+                resource.cleanup_records_remaining = 0;
+                resource.retirement_evidence = expected_proof;
+            }
+            session.ended = true;
+            session.adjudication_session.clear();
+        }
         return true;
     }
     if (!s.adjudication_session.empty()) return fail(error, "source session is fenced by its whole-transaction adjudicator");
@@ -1020,7 +1297,7 @@ std::shared_ptr<ControlCleanupAdjudicationClaim> ControlCleanupJournal::claim_ad
     Event e; e.op = Op::AdjudicationClaim; e.begin = grant->owner(); e.session = grant->lineage().original().context.session_id;
     e.predecessor = grant->lineage().original().adjudication_session; e.claim_resource = claim->resource_id;
     e.expected_sequence = grant->lineage().source()->sequence(); e.expected_head = grant->lineage().source()->head();
-    e.credits = grant->lineage().resource_count() * 4 + grant->lineage().sessions().size() * 2 + 16; e.data = claim->proof_;
+    e.credits = grant->lineage().resource_count() * 10 + grant->lineage().sessions().size() * 2 + 16; e.data = claim->proof_;
     for (const auto* prior : grant->lineage().sessions()) e.source_sessions.push_back(prior->context.session_id);
     std::sort(e.source_sessions.begin(), e.source_sessions.end());
     if (!impl_->invoke(ControlCleanupStorePoint::Commit, [this, &security, grant, now, e = std::move(e)](auto* error) {
@@ -1044,6 +1321,26 @@ bool ControlCleanupJournal::adjudication_claim_current(const ControlCleanupAdjud
             found->second.resources != prior->resources) return false;
     }
     return true;
+}
+bool ControlCleanupJournal::finalize_adjudication_claim(ControlCleanupAdjudicationClaim& claim,
+    HostSecurity& security, int64_t now, std::string* error) {
+    if (error) error->clear();
+    if (claim.journal_.get() != this || !claim.grant_ || claim.journal_owner_ != impl_->history_owner ||
+        claim.lineage().source()->owner_ != impl_->history_owner)
+        return fail(error, "finalization claim belongs to another original journal or source snapshot");
+    Event event; event.op = Op::AdjudicationFinalize; event.session = claim.owner().session_id;
+    return impl_->invoke(ControlCleanupStorePoint::Commit,
+        [this, &claim, &security, now, event = std::move(event)](auto* error) mutable {
+            if (!claim.current(security, now, error)) return false;
+            Bytes proof;
+            {
+                std::lock_guard guard(impl_->mutex);
+                if (impl_->poisoned || !adjudication_finalization_proof(impl_->state, event.session, proof, error))
+                    return false;
+            }
+            event.data = std::move(proof);
+            return impl_->commit_original(event, error);
+        }, error);
 }
 bool ControlCleanupJournal::reconcile(std::string* error) {
     return impl_->invoke(ControlCleanupStorePoint::Reconcile,

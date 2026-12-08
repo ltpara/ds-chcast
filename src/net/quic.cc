@@ -9811,10 +9811,10 @@ bool QuicSession::take_clipboard_file_data(ClipboardFileData& response) {
     response = std::move(impl.clipboard_file_data.front()); impl.clipboard_file_data.pop_front(); return true;
 }
 
-void QuicSession::cancel_clipboard_file_reads(uint64_t generation) {
+void QuicSession::cancel_clipboard_file_reads_through(uint64_t generation) {
     std::lock_guard lock(impl_->mutex);
-    std::erase_if(impl_->requested_clipboard_reads, [&](const auto& item) { return item.second.generation == generation; });
-    std::erase_if(impl_->clipboard_file_data, [&](const auto& item) { return item.generation == generation; });
+    std::erase_if(impl_->requested_clipboard_reads, [&](const auto& item) { return item.second.generation <= generation; });
+    std::erase_if(impl_->clipboard_file_data, [&](const auto& item) { return item.generation <= generation; });
 }
 
 Error QuicSession::send_chat(const std::string& text) {

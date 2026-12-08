@@ -82,6 +82,11 @@ type HostConfig struct {
 	// posts it, so the spool works while the server is unreachable. Empty
 	// disables forwarding.
 	AuditSpool string
+	// ControlRoleReceiptSpool is a directory of immutable, content-addressed
+	// receipt snapshots published by the native host. The device agent signs
+	// and uploads each snapshot, deleting it only after the server acknowledges
+	// the idempotent write. Empty disables forwarding.
+	ControlRoleReceiptSpool string
 	// UploadRecordings explicitly enables consumption of immutable, atomically
 	// written MP4 task manifests. Empty/disabled never scans the queue.
 	UploadRecordings bool
@@ -483,6 +488,9 @@ func StartHost(parent context.Context, cfg HostConfig) (*HostAgent, error) {
 	}
 	if cfg.AuditSpool != "" {
 		go h.auditSpoolLoop(cfg.AuditSpool)
+	}
+	if cfg.ControlRoleReceiptSpool != "" {
+		go h.controlRoleReceiptSpoolLoop(cfg.ControlRoleReceiptSpool)
 	}
 	if cfg.UploadRecordings {
 		go h.hostRecordingUploadLoop(cfg.RecordingQueue)

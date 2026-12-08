@@ -11,6 +11,8 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <ole2.h>
+#include <shlobj.h>
 
 #include <algorithm>
 #include <atomic>
@@ -47,6 +49,39 @@ void check(bool condition, const char* what) {
 
 void skip(const char* what) {
     std::printf("skip %s\n", what);
+}
+
+bool initialize_private_clipboard_station(std::string* error, bool* unavailable) {
+    if (error) error->clear();
+    if (unavailable) *unavailable = false;
+    const std::wstring name = L"ChastHostOle-" + std::to_wstring(GetCurrentProcessId());
+    const HWINSTA station = CreateWindowStationW(name.c_str(), 0, WINSTA_ALL_ACCESS, nullptr);
+    if (!station) {
+        const DWORD code = GetLastError();
+        if (unavailable) *unavailable = code == ERROR_ACCESS_DENIED;
+        if (error) *error = "cannot create private OLE window station: " + std::to_string(code);
+        return false;
+    }
+    if (!SetProcessWindowStation(station)) {
+        const DWORD code = GetLastError();
+        if (unavailable) *unavailable = code == ERROR_ACCESS_DENIED;
+        if (error) *error = "cannot select private OLE window station: " + std::to_string(code);
+        return false;
+    }
+    const HDESK desktop = CreateDesktopW(L"Default", nullptr, nullptr, 0,
+        DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS, nullptr);
+    if (!desktop || !SetThreadDesktop(desktop)) {
+        const DWORD code = GetLastError();
+        if (unavailable) *unavailable = code == ERROR_ACCESS_DENIED;
+        if (error) *error = "cannot select private OLE desktop: " + std::to_string(code);
+        return false;
+    }
+    const HRESULT result = OleInitialize(nullptr);
+    if (FAILED(result)) {
+        if (error) *error = "cannot initialize the private OLE apartment: " + std::to_string(static_cast<unsigned long>(result));
+        return false;
+    }
+    return true;
 }
 
 const std::string& password() {
@@ -380,9 +415,15 @@ void durable_clipboard_tree_flow(const std::filesystem::path& dir) {
         "durable clipboard tree test owns a protected journal root");
     std::shared_ptr<chast::ControlCleanupJournal> journal;
     std::shared_ptr<chast::ControlCleanupCoordinator> coordinator;
+    auto fail_next_published_checkpoint = std::make_shared<std::atomic<bool>>(false);
+    auto retirement_checkpoint_failed = std::make_shared<std::atomic<bool>>(false);
     struct Publication {
         std::mutex mutex;
+        std::condition_variable wake;
         std::vector<std::string> paths;
+        std::vector<std::vector<std::string>> calls;
+        std::vector<std::string> published_paths, blocked_paths;
+        bool block_next = false, callback_blocked = false, release_callback = false;
         bool prepared = false;
         bool files_exist = false;
     };
@@ -409,14 +450,36 @@ void durable_clipboard_tree_flow(const std::filesystem::path& dir) {
             bool files_exist = !paths.empty();
             for (const auto& path : paths) files_exist = files_exist &&
                 std::filesystem::exists(std::filesystem::path(std::u8string(path.begin(), path.end())));
-            std::lock_guard lock(publication->mutex);
+            std::unique_lock lock(publication->mutex);
             publication->paths = paths;
+            publication->calls.push_back(paths);
             publication->prepared = prepared;
             publication->files_exist = files_exist;
+            if (publication->block_next) {
+                publication->block_next = false;
+                publication->callback_blocked = true;
+                publication->blocked_paths = paths;
+                publication->wake.notify_all();
+                publication->wake.wait(lock, [&] { return publication->release_callback; });
+                publication->callback_blocked = false;
+            }
+            // Model the externally visible clipboard write at callback return.
+            // Cancellation can invalidate its result, but cannot stop a native
+            // callback that has already entered the platform API.
+            publication->published_paths = paths;
             return files_exist;
         };
         config.cleanup_coordinator_factory = [&](const chast::ControlCleanupStoreIdentity& identity, std::string* failure) {
-            journal = chast::ControlCleanupJournal::open(root.wstring(), identity, failure);
+            chast::ControlCleanupJournalOptions options;
+            options.write_checkpoint = [fail_next_published_checkpoint, retirement_checkpoint_failed](auto point) {
+                if (point == chast::ControlCleanupWritePoint::Published &&
+                    fail_next_published_checkpoint->exchange(false)) {
+                    retirement_checkpoint_failed->store(true);
+                    return false;
+                }
+                return true;
+            };
+            journal = chast::ControlCleanupJournal::open(root.wstring(), identity, failure, std::move(options));
             if (journal) coordinator = std::make_shared<chast::ControlCleanupCoordinator>(journal);
             return coordinator;
         };
@@ -468,6 +531,188 @@ void durable_clipboard_tree_flow(const std::filesystem::path& dir) {
             check(publication->prepared && publication->files_exist,
                 "tree/receiver/barrier preparations exist before the clipboard backend sees real payload paths");
         }
+        // The viewer replaces its list inside the same session. The previous
+        // generation must retire on its own: it no longer backs the host
+        // clipboard, and waiting for the session would leak one staging tree
+        // per replacement until the 64-entry staging limit refuses new lists.
+        std::vector<std::string> first_paths;
+        { std::lock_guard lock(publication->mutex); first_paths = publication->paths; }
+        const std::string replacement_bytes = "replacement clipboard bytes";
+        std::array<uint8_t, 32> replacement_digest{};
+        check(chast::sha256(reinterpret_cast<const uint8_t*>(replacement_bytes.data()), replacement_bytes.size(), replacement_digest),
+            "replacement clipboard payload digest is computed");
+        chast::ClipboardContent replacement;
+        replacement.seq = 2;
+        replacement.formats.push_back({chast::ClipboardFormat::FileList,
+            chast::encode_clipboard_file_list({{"replacement.bin", replacement_bytes.size(), {}, false}})});
+        // Fail the first published journal checkpoint during the old tree's
+        // retirement. The queued generation observation must recover it while
+        // this session remains online.
+        fail_next_published_checkpoint->store(true);
+        check(viewer->send_clipboard_content(std::move(replacement)).ok(),
+            "a replacement file list reaches the still-open session");
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        chast::FileOffer replacement_offer;
+        replacement_offer.transfer_id = 7172;
+        replacement_offer.size = replacement_bytes.size();
+        replacement_offer.clipboard = true;
+        replacement_offer.name = "replacement.bin";
+        replacement_offer.sha256 = replacement_digest;
+        chast::FileAnswer replacement_answer;
+        check(viewer->offer_file(replacement_offer).ok() &&
+                wait_for([&] { return viewer->take_file_answer(replacement_answer); }, std::chrono::seconds(5)) &&
+                replacement_answer.code == chast::FileCode::Ok,
+            "the replacement list is accepted by its own persistent file-tree receiver");
+        chast::FileResult replacement_result;
+        check(viewer->send_file_data(replacement_offer.transfer_id,
+                reinterpret_cast<const uint8_t*>(replacement_bytes.data()), replacement_bytes.size()).ok() &&
+                viewer->finish_file_upload(replacement_offer.transfer_id).ok() &&
+                wait_for([&] { return viewer->take_file_result(replacement_result); }, std::chrono::seconds(5)) &&
+                replacement_result.code == chast::FileCode::Ok,
+            "the replacement payload durably verifies and publishes");
+        check(wait_for([&] {
+            std::lock_guard lock(publication->mutex);
+            return !publication->paths.empty() && publication->paths != first_paths;
+        }, std::chrono::seconds(5)), "the replacement generation, not the retired one, backs the host clipboard");
+        std::vector<std::string> replacement_paths;
+        { std::lock_guard lock(publication->mutex); replacement_paths = publication->paths; }
+        check(wait_for([&] {
+            // The generation is being deleted while this runs, so a racing
+            // query must report absence instead of throwing.
+            return !first_paths.empty() && std::all_of(first_paths.begin(), first_paths.end(), [](const auto& path) {
+                std::error_code ignored;
+                return !std::filesystem::exists(std::filesystem::path(std::u8string(path.begin(), path.end())), ignored);
+            });
+        }, std::chrono::seconds(10)) && host->viewers().size() == 1,
+            "the replaced generation deletes its own staging tree while the session stays admitted");
+        check(retirement_checkpoint_failed->load(),
+            "the replacement exercised a lost retirement checkpoint before the queued retry completed");
+        const bool replacement_intact = !replacement_paths.empty() && std::all_of(replacement_paths.begin(), replacement_paths.end(),
+            [](const auto& path) {
+                std::error_code ignored;
+                return std::filesystem::exists(std::filesystem::path(std::u8string(path.begin(), path.end())), ignored);
+            });
+        check(replacement_intact, "the replacement generation keeps its own staged payload");
+
+        auto staging_barrier_count = [&] {
+            const auto sessions = journal->sessions();
+            if (sessions.size() != 1) return size_t{0};
+            return static_cast<size_t>(std::count_if(sessions[0].resources.begin(), sessions[0].resources.end(),
+                [](const auto& resource) {
+                    return resource.kind == chast::ControlCleanupResourceKind::ClipboardStaging &&
+                        resource.prepared.size() >= 4 &&
+                        std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CBP1");
+                }));
+        };
+        auto upload_clipboard_list = [&](uint64_t sequence, uint32_t transfer_id,
+                                         const std::string& name, const std::string& bytes) {
+            chast::ClipboardContent content;
+            content.seq = sequence;
+            content.formats.push_back({chast::ClipboardFormat::FileList,
+                chast::encode_clipboard_file_list({{name, bytes.size(), {}, false}})});
+            if (!viewer->send_clipboard_content(std::move(content)).ok() ||
+                !wait_for([&] { return staging_barrier_count() >= sequence; }, std::chrono::seconds(5))) return false;
+            std::array<uint8_t, 32> digest{};
+            if (!chast::sha256(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), digest)) return false;
+            chast::FileOffer offer;
+            offer.transfer_id = transfer_id;
+            offer.size = bytes.size();
+            offer.clipboard = true;
+            offer.name = name;
+            offer.sha256 = digest;
+            chast::FileAnswer answer;
+            if (!viewer->offer_file(offer).ok() ||
+                !wait_for([&] { return viewer->take_file_answer(answer); }, std::chrono::seconds(5)) ||
+                answer.code != chast::FileCode::Ok) return false;
+            chast::FileResult result;
+            return viewer->send_file_data(transfer_id, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()).ok() &&
+                viewer->finish_file_upload(transfer_id).ok() &&
+                wait_for([&] { return viewer->take_file_result(result); }, std::chrono::seconds(5)) &&
+                result.code == chast::FileCode::Ok;
+        };
+        auto staging_root = [](const std::vector<std::string>& paths) {
+            if (paths.empty()) return std::filesystem::path{};
+            return std::filesystem::path(std::u8string(paths.front().begin(), paths.front().end()))
+                .parent_path().parent_path();
+        };
+
+        {
+            std::lock_guard lock(publication->mutex);
+            publication->block_next = true;
+            publication->release_callback = false;
+        }
+        const std::string held_bytes = "publication callback still running";
+        check(upload_clipboard_list(3, 7173, "held.bin", held_bytes),
+            "a third persistent clipboard generation reaches its publication callback");
+        const bool callback_entered = wait_for([&] {
+            std::lock_guard lock(publication->mutex);
+            return publication->callback_blocked;
+        }, std::chrono::seconds(5));
+        std::vector<std::string> blocked_paths;
+        {
+            std::lock_guard lock(publication->mutex);
+            blocked_paths = publication->blocked_paths;
+        }
+        const auto blocked_root = staging_root(blocked_paths);
+        check(callback_entered && !blocked_root.empty() && std::filesystem::exists(blocked_root),
+            "the original staging generation remains present while its native publication callback is blocked");
+
+        const std::string newest_bytes = "new list while publication is blocked";
+        check(upload_clipboard_list(4, 7174, "newest.bin", newest_bytes),
+            "a later file list and payload are accepted while the previous publication callback is running");
+        bool callback_still_blocked = false;
+        {
+            std::lock_guard lock(publication->mutex);
+            callback_still_blocked = publication->callback_blocked;
+        }
+        check(callback_still_blocked && std::filesystem::exists(blocked_root) &&
+            host->viewers().size() == 1 && viewer->peer_alive(),
+            "the retired generation stays pending behind its live callback without blocking the session");
+
+        {
+            std::lock_guard lock(publication->mutex);
+            publication->release_callback = true;
+            publication->wake.notify_all();
+        }
+        const bool newest_callback_started = wait_for([&] {
+            std::lock_guard lock(publication->mutex);
+            return publication->calls.size() >= 4;
+        }, std::chrono::seconds(8));
+        std::vector<std::string> newest_paths;
+        {
+            std::lock_guard lock(publication->mutex);
+            if (publication->calls.size() >= 4) newest_paths = publication->calls[3];
+        }
+        const auto newest_root = staging_root(newest_paths);
+        const bool newest_published = wait_for([&] {
+            std::lock_guard lock(publication->mutex);
+            return !newest_paths.empty() && publication->published_paths == newest_paths;
+        }, std::chrono::seconds(8));
+        check(newest_callback_started && newest_published && !newest_root.empty() &&
+            wait_for([&] {
+                std::error_code ignored;
+                return !std::filesystem::exists(blocked_root, ignored);
+            }, std::chrono::seconds(8)) && std::filesystem::exists(newest_root) &&
+            host->viewers().size() == 1,
+            "the old tree retires after callback exit while the replacement tree remains published online");
+
+        host->set_permissions(chast::kPermissionAll & ~chast::kPermissionClipboard);
+        check(wait_for([&] {
+            std::error_code ignored;
+            return (viewer->permissions() & chast::kPermissionClipboard) == 0 &&
+                !std::filesystem::exists(newest_root, ignored);
+        }, std::chrono::seconds(8)) && viewer->peer_alive() && host->viewers().size() == 1,
+            "clipboard authorization revocation retires the persistent staging generation while the viewer stays online");
+        const auto live_sessions = journal->sessions();
+        check(live_sessions.size() == 1 && !live_sessions[0].ended && !live_sessions[0].verified(),
+            "generation cleanup does not finalize or retire the original session transaction");
+
+        host->set_permissions(chast::kPermissionAll);
+        check(wait_for([&] { return (viewer->permissions() & chast::kPermissionClipboard) != 0; },
+            std::chrono::seconds(5)), "clipboard authorization can be restored after persistent retirement");
+        check(upload_clipboard_list(5, 7175, "restored.bin", "clipboard restored"),
+            "a fresh persistent list succeeds after revocation and restoration");
+
         viewer->finish_client({}, std::chrono::seconds(1));
         viewer.reset();
         check(wait_for([&] { return host->viewers().empty(); }, std::chrono::seconds(5)),
@@ -484,6 +729,534 @@ void durable_clipboard_tree_flow(const std::filesystem::path& dir) {
     host.reset();
     coordinator.reset();
     journal.reset();
+}
+
+void durable_clipboard_virtual_flow(const std::filesystem::path& dir) {
+    const auto root = dir / ("durable-clipboard-virtual-" + chast::random_token(16));
+    std::string error;
+    check(chast::harden_machine_state_directory(root.wstring(), &error),
+        "virtual clipboard cleanup fixture owns a protected journal root");
+    std::shared_ptr<chast::ControlCleanupJournal> journal;
+    std::shared_ptr<chast::ControlCleanupCoordinator> coordinator;
+    struct Call {
+        std::vector<chast::ClipboardFileEntry> entries;
+        bool finished = false;
+        bool read_ok = false;
+        std::vector<uint8_t> bytes;
+    };
+    struct Calls { std::mutex mutex; std::vector<std::shared_ptr<Call>> items; };
+    auto calls = std::make_shared<Calls>();
+    auto control = std::make_shared<ControlState>();
+    auto clipboard = std::make_shared<ClipboardState>(); clipboard->close();
+    const auto port = free_udp_port();
+    auto host = start_host(port, dir, control, clipboard, &error, 1, {}, {}, [&](auto& config) {
+        host_test::use_media(config);
+        config.settings.tunnel_id = "durable-clipboard-virtual-fixture";
+        config.settings.keep_awake = false;
+        config.settings.remove_wallpaper = false;
+        // Exercise the production virtual-file branch without publishing to
+        // the test machine's clipboard. The callback performs a real delayed
+        // ClipboardVirtualFiles::Read through the HostServer QUIC pump.
+        config.clipboard_write_files = {};
+        config.clipboard_write_virtual_files = [calls](std::shared_ptr<chast::ClipboardVirtualFiles> files) {
+            auto call = std::make_shared<Call>();
+            if (files) call->entries = files->entries();
+            { std::lock_guard lock(calls->mutex); calls->items.push_back(call); }
+            std::vector<uint8_t> bytes;
+            const bool read_ok = files && !call->entries.empty() && !call->entries[0].directory &&
+                files->Read(0, 0, static_cast<uint32_t>(call->entries[0].size), bytes, nullptr);
+            { std::lock_guard lock(calls->mutex); call->read_ok = read_ok; call->bytes = std::move(bytes); call->finished = true; }
+            return read_ok;
+        };
+        config.cleanup_coordinator_factory = [&](const chast::ControlCleanupStoreIdentity& identity, std::string* failure) {
+            journal = chast::ControlCleanupJournal::open(root.wstring(), identity, failure);
+            if (journal) coordinator = std::make_shared<chast::ControlCleanupCoordinator>(journal);
+            return coordinator;
+        };
+    });
+    check(host && journal && coordinator, "durable virtual clipboard host starts with a trusted producer");
+    if (!host || !journal || !coordinator) return;
+    chast::ServerInfo info;
+    auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error);
+    check(viewer != nullptr, "virtual clipboard viewer connects through QUIC");
+    if (viewer) {
+        check(wait_for([&] { return host->status().stats.clipboard_sent > 0; }, std::chrono::seconds(5)),
+            "virtual clipboard fixture waits for the outbound baseline");
+        auto send_list = [&](uint64_t sequence, const std::string& name, const std::string& bytes) {
+            chast::ClipboardContent content;
+            content.seq = sequence;
+            content.formats.push_back({chast::ClipboardFormat::FileList,
+                chast::encode_clipboard_file_list({{name, bytes.size(), {}, false}})});
+            return viewer->send_clipboard_content(std::move(content)).ok();
+        };
+        const std::string first_bytes = "cancelled virtual read";
+        check(send_list(1, "first.txt", first_bytes), "first remote virtual-file offer reaches the host");
+        check(wait_for([&] { std::lock_guard lock(calls->mutex); return calls->items.size() >= 1; }, std::chrono::seconds(5)),
+            "the default virtual-file path starts its delayed reader");
+        std::shared_ptr<Call> first;
+        { std::lock_guard lock(calls->mutex); if (!calls->items.empty()) first = calls->items[0]; }
+        chast::ClipboardFileRead first_request;
+        const bool first_requested = wait_for([&] { return viewer->take_clipboard_file_read(first_request); }, std::chrono::seconds(5));
+        check(first_requested && first_request.generation == 1 && first_request.index == 0 &&
+            first_request.offset == 0 && first_request.length == first_bytes.size(),
+            "the delayed virtual reader requests the exact first generation and byte range");
+
+        const std::string second_bytes = "replacement virtual payload";
+        check(send_list(2, "second.txt", second_bytes),
+            "a replacement virtual-file offer cancels the old delayed read while the session stays online");
+        check(wait_for([&] { std::lock_guard lock(calls->mutex); return first && first->finished; }, std::chrono::seconds(5)) &&
+            first && !first->read_ok,
+            "the first remote reader reports cancellation instead of accepting a late response");
+        chast::ClipboardFileData stale;
+        stale.request_id = first_request.request_id;
+        stale.generation = first_request.generation;
+        stale.ok = true;
+        stale.bytes.assign(first_bytes.begin(), first_bytes.end());
+        check(viewer->send_clipboard_file_data(stale).ok(),
+            "a late first-generation response can arrive after replacement without restoring the old offer");
+
+        check(wait_for([&] { std::lock_guard lock(calls->mutex); return calls->items.size() >= 2; }, std::chrono::seconds(5)),
+            "the replacement offer starts its own virtual reader");
+        std::shared_ptr<Call> second;
+        { std::lock_guard lock(calls->mutex); if (calls->items.size() >= 2) second = calls->items[1]; }
+        chast::ClipboardFileRead second_request;
+        const bool second_requested = wait_for([&] { return viewer->take_clipboard_file_read(second_request); }, std::chrono::seconds(5));
+        check(second_requested && second_request.generation == 2 && second_request.index == 0 &&
+            second_request.offset == 0 && second_request.length == second_bytes.size(),
+            "the replacement reader requests only the new generation's exact byte range");
+        chast::ClipboardFileData response;
+        response.request_id = second_request.request_id;
+        response.generation = second_request.generation;
+        response.ok = true;
+        response.bytes.assign(second_bytes.begin(), second_bytes.end());
+        check(viewer->send_clipboard_file_data(response).ok(), "the viewer returns the replacement virtual-file bytes");
+        check(wait_for([&] { std::lock_guard lock(calls->mutex); return second && second->finished; }, std::chrono::seconds(5)) &&
+            second && second->read_ok && std::string(second->bytes.begin(), second->bytes.end()) == second_bytes,
+            "the replacement remote bytes reach the virtual clipboard sink through the live session");
+        check(host->viewers().size() == 1, "virtual-file replacement leaves the durable session online");
+        viewer->finish_client({}, std::chrono::seconds(1));
+        viewer.reset();
+        check(wait_for([&] { return host->viewers().empty(); }, std::chrono::seconds(5)),
+            "virtual clipboard producer exits after the delayed readers drain");
+        check(wait_for([&] {
+            const auto sessions = journal->sessions();
+            return sessions.size() == 1 && sessions[0].verified();
+        }, std::chrono::seconds(8)), "the original durable session settles after virtual-file cancellation and read completion");
+        const auto sessions = journal->sessions();
+        const size_t barriers = sessions.empty() ? 0 : static_cast<size_t>(std::count_if(
+            sessions[0].resources.begin(), sessions[0].resources.end(), [](const auto& resource) {
+                return resource.kind == chast::ControlCleanupResourceKind::ClipboardStaging &&
+                    resource.prepared.size() >= 4 && std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CBP1");
+            }));
+        check(barriers == 0, "the delayed virtual-file path creates no local staging tree or hidden cleanup participant");
+
+        // The listener reuses its server session for the next viewer. The
+        // prior viewer's clipboard sequence and cancellation cutoff must not
+        // leak into this fresh sequence, which starts at generation 1 again.
+        auto next_viewer = connect_viewer(port, host->status().fingerprint, &info, &error);
+        check(next_viewer != nullptr, "the durable host admits a second sequential virtual-file session");
+        if (next_viewer) {
+            const std::string next_bytes = "fresh viewer generation one";
+            chast::ClipboardContent next_content;
+            next_content.seq = 1;
+            next_content.formats.push_back({chast::ClipboardFormat::FileList,
+                chast::encode_clipboard_file_list({{"next.txt", next_bytes.size(), {}, false}})});
+            check(next_viewer->send_clipboard_content(std::move(next_content)).ok(),
+                "the next viewer can announce generation 1 after the prior generation 2 was retired");
+            check(wait_for([&] { std::lock_guard lock(calls->mutex); return calls->items.size() >= 3; },
+                std::chrono::seconds(5)), "the fresh generation starts a new virtual-file reader");
+            std::shared_ptr<Call> next_call;
+            { std::lock_guard lock(calls->mutex); if (calls->items.size() >= 3) next_call = calls->items[2]; }
+            chast::ClipboardFileRead next_request;
+            const bool next_requested = wait_for([&] { return next_viewer->take_clipboard_file_read(next_request); },
+                std::chrono::seconds(5));
+            check(next_requested && next_request.generation == 1 && next_request.index == 0 &&
+                next_request.offset == 0 && next_request.length == next_bytes.size(),
+                "the next viewer's generation 1 request is not erased by the previous session cutoff");
+            chast::ClipboardFileData next_response;
+            next_response.request_id = next_request.request_id;
+            next_response.generation = next_request.generation;
+            next_response.ok = true;
+            next_response.bytes.assign(next_bytes.begin(), next_bytes.end());
+            check(next_viewer->send_clipboard_file_data(next_response).ok(),
+                "the fresh viewer returns its generation 1 virtual-file bytes");
+            check(wait_for([&] { std::lock_guard lock(calls->mutex); return next_call && next_call->finished; },
+                std::chrono::seconds(5)) && next_call && next_call->read_ok &&
+                std::string(next_call->bytes.begin(), next_call->bytes.end()) == next_bytes,
+                "the second sequential session reads its own generation 1 bytes");
+            next_viewer->finish_client({}, std::chrono::seconds(1));
+            next_viewer.reset();
+            check(wait_for([&] { return host->viewers().empty(); }, std::chrono::seconds(5)),
+                "the second virtual-file producer exits cleanly");
+        }
+        check(wait_for([&] {
+            const auto settled = journal->sessions();
+            return settled.size() == 2 && std::all_of(settled.begin(), settled.end(),
+                [](const auto& item) { return item.verified(); });
+        }, std::chrono::seconds(8)), "both sequential virtual-file session transactions settle independently");
+    }
+    host->stop(); host.reset(); coordinator.reset(); journal.reset();
+}
+
+void durable_clipboard_ole_flow(const std::filesystem::path& dir) {
+    const auto root = dir / ("durable-clipboard-ole-" + chast::random_token(16));
+    std::string error;
+    check(chast::harden_machine_state_directory(root.wstring(), &error),
+        "durable OLE clipboard test owns a protected journal root");
+    std::shared_ptr<chast::ControlCleanupJournal> journal;
+    std::shared_ptr<chast::ControlCleanupCoordinator> coordinator;
+    auto control = std::make_shared<ControlState>();
+    auto clipboard = std::make_shared<ClipboardState>(); clipboard->close();
+    const auto port = free_udp_port();
+    auto host = start_host(port, dir, control, clipboard, &error, 1, {}, {}, [&](auto& config) {
+        host_test::use_media(config);
+        config.settings.tunnel_id = "durable-clipboard-ole-fixture";
+        config.settings.keep_awake = false;
+        config.settings.remove_wallpaper = false;
+        // Empty callbacks select ClipboardWorker's production VirtualClipboard
+        // sink. OLE is isolated to the private station set up by main().
+        config.clipboard_write_files = {};
+        config.clipboard_write_virtual_files = {};
+        config.cleanup_coordinator_factory = [&](const chast::ControlCleanupStoreIdentity& identity, std::string* failure) {
+            journal = chast::ControlCleanupJournal::open(root.wstring(), identity, failure);
+            if (journal) coordinator = std::make_shared<chast::ControlCleanupCoordinator>(journal);
+            return coordinator;
+        };
+    });
+    check(host && journal && coordinator, "durable OLE host starts with the production clipboard sink");
+    if (!host || !journal || !coordinator) return;
+    chast::ServerInfo info;
+    auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error);
+    check(viewer != nullptr, "OLE clipboard viewer connects through QUIC");
+    if (!viewer) return;
+    check(wait_for([&] { return host->status().stats.clipboard_sent > 0; }, std::chrono::seconds(5)),
+        "OLE fixture waits for the outbound clipboard baseline");
+
+    const auto descriptor_format = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"FileGroupDescriptorW"));
+    const auto contents_format = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"FileContents"));
+    auto wait_for_object = [&](const std::wstring& expected_name, IDataObject** result) {
+        *result = nullptr;
+        return wait_for([&] {
+            IDataObject* candidate = nullptr;
+            if (OleGetClipboard(&candidate) != S_OK || !candidate) return false;
+            FORMATETC format{descriptor_format, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+            STGMEDIUM medium{};
+            bool matches = false;
+            if (candidate->GetData(&format, &medium) == S_OK) {
+                const auto* group = static_cast<const FILEGROUPDESCRIPTORW*>(GlobalLock(medium.hGlobal));
+                matches = group && group->cItems == 1 && expected_name == group->fgd[0].cFileName;
+                if (group) GlobalUnlock(medium.hGlobal);
+                ReleaseStgMedium(&medium);
+            }
+            if (matches) *result = candidate;
+            else candidate->Release();
+            return matches;
+        }, std::chrono::seconds(5));
+    };
+    auto open_stream = [&](IDataObject* object, IStream** stream) {
+        *stream = nullptr;
+        FORMATETC format{contents_format, nullptr, DVASPECT_CONTENT, 0, TYMED_ISTREAM};
+        STGMEDIUM medium{};
+        if (!object || object->GetData(&format, &medium) != S_OK || medium.tymed != TYMED_ISTREAM || !medium.pstm) return false;
+        *stream = medium.pstm;
+        medium.pstm = nullptr;
+        medium.tymed = TYMED_NULL;
+        ReleaseStgMedium(&medium);
+        return true;
+    };
+    auto send_list = [&](uint64_t sequence, const std::string& name, const std::string& bytes) {
+        chast::ClipboardContent content;
+        content.seq = sequence;
+        content.formats.push_back({chast::ClipboardFormat::FileList,
+            chast::encode_clipboard_file_list({{name, bytes.size(), {}, false}})});
+        return viewer->send_clipboard_content(std::move(content)).ok();
+    };
+
+    const std::string first_bytes = "cancelled native OLE read";
+    check(send_list(1, "first-native.txt", first_bytes), "first virtual file list reaches the host");
+    IDataObject* first_object = nullptr;
+    check(wait_for_object(L"first-native.txt", &first_object),
+        "the default native OLE sink publishes the first remote file descriptor");
+    IStream* first_stream = nullptr;
+    check(first_object && open_stream(first_object, &first_stream),
+        "the first OLE data object exposes a delayed file stream");
+    if (first_stream) {
+        std::atomic<bool> replacement_sent{false};
+        std::atomic<bool> stale_sent{false};
+        std::atomic<bool> first_request_exact{false};
+        std::thread responder([&] {
+            chast::ClipboardFileRead request;
+            if (!wait_for([&] { return viewer->take_clipboard_file_read(request); }, std::chrono::seconds(5))) return;
+            first_request_exact = request.generation == 1 && request.index == 0 && request.offset == 0 &&
+                request.length == first_bytes.size();
+            const auto before = host->status().stats.clipboard_received;
+            chast::ClipboardContent replacement;
+            replacement.seq = 2;
+            const std::string second_bytes = "replacement native OLE payload";
+            replacement.formats.push_back({chast::ClipboardFormat::FileList,
+                chast::encode_clipboard_file_list({{"second-native.txt", second_bytes.size(), {}, false}})});
+            replacement_sent = viewer->send_clipboard_content(std::move(replacement)).ok();
+            const bool host_observed_replacement = wait_for([&] {
+                return host->status().stats.clipboard_received > before;
+            }, std::chrono::seconds(5));
+            if (host_observed_replacement) {
+                chast::ClipboardFileData stale;
+                stale.request_id = request.request_id;
+                stale.generation = request.generation;
+                stale.ok = true;
+                stale.bytes.assign(first_bytes.begin(), first_bytes.end());
+                stale_sent = viewer->send_clipboard_file_data(stale).ok();
+            }
+        });
+        std::vector<char> bytes(first_bytes.size());
+        ULONG read = 0;
+        const HRESULT first_read = first_stream->Read(bytes.data(), static_cast<ULONG>(bytes.size()), &read);
+        responder.join();
+        check(first_request_exact && replacement_sent && stale_sent,
+            "the OLE stream requests generation 1 and tolerates a late response after replacement");
+        check(FAILED(first_read) && read == 0,
+            "replacing the remote offer cancels its in-flight native IStream read");
+        first_stream->Release(); first_object->Release();
+    }
+
+    IDataObject* second_object = nullptr;
+    check(wait_for_object(L"second-native.txt", &second_object),
+        "replacement generation becomes the OLE clipboard object");
+    IStream* second_stream = nullptr;
+    check(second_object && open_stream(second_object, &second_stream),
+        "replacement OLE data object exposes its own delayed stream");
+    const std::string second_bytes = "replacement native OLE payload";
+    if (second_stream) {
+        std::atomic<bool> second_request_exact{false};
+        std::thread responder([&] {
+            chast::ClipboardFileRead request;
+            if (!wait_for([&] { return viewer->take_clipboard_file_read(request); }, std::chrono::seconds(5))) return;
+            second_request_exact = request.generation == 2 && request.index == 0 && request.offset == 0 &&
+                request.length == second_bytes.size();
+            chast::ClipboardFileData response;
+            response.request_id = request.request_id;
+            response.generation = request.generation;
+            response.ok = true;
+            response.bytes.assign(second_bytes.begin(), second_bytes.end());
+            viewer->send_clipboard_file_data(response);
+        });
+        std::vector<char> bytes(second_bytes.size());
+        ULONG read = 0;
+        const HRESULT second_read = second_stream->Read(bytes.data(), static_cast<ULONG>(bytes.size()), &read);
+        responder.join();
+        check(second_request_exact && second_read == S_OK && read == bytes.size() &&
+            std::string(bytes.begin(), bytes.end()) == second_bytes,
+            "the production OLE IStream reads replacement bytes through the live QUIC session");
+        second_stream->Release();
+    }
+    if (second_object) second_object->Release();
+
+    viewer->finish_client({}, std::chrono::seconds(1));
+    viewer.reset();
+    check(wait_for([&] { return host->viewers().empty(); }, std::chrono::seconds(5)),
+        "OLE clipboard producer exits after its reader drains");
+    check(wait_for([&] {
+        const auto sessions = journal->sessions();
+        return sessions.size() == 1 && sessions[0].verified();
+    }, std::chrono::seconds(8)), "persistent original transaction settles after the native OLE read");
+    const auto sessions = journal->sessions();
+    const size_t staging_barriers = sessions.empty() ? 0 : static_cast<size_t>(std::count_if(
+        sessions[0].resources.begin(), sessions[0].resources.end(), [](const auto& resource) {
+            return resource.kind == chast::ControlCleanupResourceKind::ClipboardStaging &&
+                resource.prepared.size() >= 4 && std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CBP1");
+        }));
+    check(staging_barriers == 0,
+        "the virtual OLE path stays separate from path-based ClipboardStaging ownership");
+    host->stop(); host.reset();
+}
+
+void durable_clipboard_staging_flow(const std::filesystem::path& dir) {
+    struct Observation {
+        std::mutex mutex;
+        bool prepared = false, files_exist = false, accepted = false;
+        std::string error;
+        std::vector<std::string> paths;
+    };
+    const auto root = dir / ("durable-clipboard-staging-ole-" + chast::random_token(16));
+    std::string error;
+    check(chast::harden_machine_state_directory(root.wstring(), &error),
+        "staging/OLE clipboard test owns a protected journal root");
+    std::shared_ptr<chast::ControlCleanupJournal> journal;
+    std::shared_ptr<chast::ControlCleanupCoordinator> coordinator;
+    auto observation = std::make_shared<Observation>();
+    auto control = std::make_shared<ControlState>();
+    auto clipboard = std::make_shared<ClipboardState>(); clipboard->close();
+    const auto port = free_udp_port();
+    auto host = start_host(port, dir, control, clipboard, &error, 1, {}, {}, [&](auto& config) {
+        host_test::use_media(config);
+        config.settings.tunnel_id = "durable-clipboard-staging-ole-fixture";
+        config.settings.keep_awake = false;
+        config.settings.remove_wallpaper = false;
+        config.clipboard_write_virtual_files = {};
+        config.clipboard_write_files = [journal_ref = &journal, observation](const std::vector<std::string>& paths) {
+            std::vector<chast::ClipboardFileEntry> entries;
+            std::vector<std::string> files;
+            std::string detail;
+            if (!chast::collect_clipboard_files(paths, entries, files, &detail)) {
+                std::lock_guard lock(observation->mutex);
+                observation->error = detail;
+                return false;
+            }
+            bool prepared = false;
+            const auto sessions = *journal_ref ? (*journal_ref)->sessions() : std::vector<chast::ControlCleanupSession>{};
+            for (const auto& session : sessions) {
+                const bool barrier = std::any_of(session.resources.begin(), session.resources.end(), [](const auto& resource) {
+                    return resource.kind == chast::ControlCleanupResourceKind::ClipboardStaging &&
+                        resource.prepared.size() >= 4 && std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CBP1");
+                });
+                const bool directory = std::any_of(session.resources.begin(), session.resources.end(), [](const auto& resource) {
+                    return resource.kind == chast::ControlCleanupResourceKind::ClipboardStaging &&
+                        resource.prepared.size() >= 3 && std::equal(resource.prepared.begin(), resource.prepared.begin() + 3, "CDA");
+                });
+                prepared = prepared || (barrier && directory);
+            }
+            bool exists = !files.empty();
+            for (const auto& path : files) exists = exists && std::filesystem::exists(
+                std::filesystem::path(std::u8string(path.begin(), path.end())));
+            bool accepted = prepared && exists && !files.empty();
+            if (accepted) accepted = chast::write_clipboard_files(paths, &detail);
+            {
+                std::lock_guard lock(observation->mutex);
+                observation->prepared = prepared;
+                observation->files_exist = exists;
+                observation->accepted = accepted;
+                observation->error = detail;
+                observation->paths = files;
+            }
+            return accepted;
+        };
+        config.cleanup_coordinator_factory = [&](const chast::ControlCleanupStoreIdentity& identity, std::string* failure) {
+            journal = chast::ControlCleanupJournal::open(root.wstring(), identity, failure);
+            if (journal) coordinator = std::make_shared<chast::ControlCleanupCoordinator>(journal);
+            return coordinator;
+        };
+    });
+    check(host && journal && coordinator, "path-based clipboard host starts with a persistent cleanup journal");
+    if (!host || !journal || !coordinator) return;
+    chast::ServerInfo info;
+    auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error);
+    check(viewer != nullptr, "path-based clipboard viewer connects through QUIC");
+    if (!viewer) { host->stop(); return; }
+    check(wait_for([&] { return host->status().stats.clipboard_sent > 0; }, std::chrono::seconds(5)),
+        "path-based OLE fixture waits for the outbound baseline");
+
+    const std::string bytes = "durable staged bytes published through OLE";
+    std::array<uint8_t, 32> digest{};
+    check(chast::sha256(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), digest),
+        "staged OLE payload digest is computed");
+    chast::ClipboardContent content;
+    content.seq = 1;
+    content.formats.push_back({chast::ClipboardFormat::FileList,
+        chast::encode_clipboard_file_list({{"staged-native.txt", bytes.size(), {}, false}})});
+    check(viewer->send_clipboard_content(std::move(content)).ok(),
+        "a path-based file list reaches the persistent HostServer staging path");
+    check(wait_for([&] {
+        const auto sessions = journal->sessions();
+        return sessions.size() == 1 && std::any_of(sessions[0].resources.begin(), sessions[0].resources.end(), [](const auto& resource) {
+            return resource.kind == chast::ControlCleanupResourceKind::ClipboardStaging &&
+                resource.prepared.size() >= 4 && std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CBP1");
+        });
+    }, std::chrono::seconds(5)), "the durable generation barrier is recorded before the staged file offer");
+    chast::FileOffer offer;
+    offer.transfer_id = 8181;
+    offer.size = bytes.size();
+    offer.clipboard = true;
+    offer.name = "staged-native.txt";
+    offer.sha256 = digest;
+    chast::FileAnswer answer;
+    const bool accepted = viewer->offer_file(offer).ok() &&
+        wait_for([&] { return viewer->take_file_answer(answer); }, std::chrono::seconds(5)) &&
+        answer.code == chast::FileCode::Ok;
+    check(accepted, "the persistent receiver accepts the path-based clipboard payload");
+    chast::FileResult result;
+    const bool uploaded = accepted && viewer->send_file_data(offer.transfer_id,
+            reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()).ok() &&
+        viewer->finish_file_upload(offer.transfer_id).ok() &&
+        wait_for([&] { return viewer->take_file_result(result); }, std::chrono::seconds(5)) &&
+        result.code == chast::FileCode::Ok;
+    check(uploaded, "the payload is durably received and published into its staging tree");
+    const bool publisher_ready = wait_for([&] {
+        std::lock_guard lock(observation->mutex);
+        return observation->accepted;
+    }, std::chrono::seconds(8));
+    check(publisher_ready, "the path-based clipboard publisher finishes its asynchronous staging callback");
+
+    std::vector<std::string> staged_paths;
+    {
+        std::lock_guard lock(observation->mutex);
+        staged_paths = observation->paths;
+        check(observation->prepared && observation->files_exist && observation->accepted && staged_paths.size() == 1,
+            "the system clipboard writer receives an existing path after durable tree and directory preparation");
+    }
+    bool clipboard_path_matches = false;
+    bool clipboard_bytes_match = false;
+    if (OpenClipboard(nullptr)) {
+        const auto drop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
+        if (drop) {
+            const UINT count = DragQueryFileW(drop, 0xffffffffu, nullptr, 0);
+            for (UINT index = 0; index < count; ++index) {
+                const UINT length = DragQueryFileW(drop, index, nullptr, 0);
+                std::wstring wide(static_cast<size_t>(length) + 1, L'\0');
+                if (!length || DragQueryFileW(drop, index, wide.data(), length + 1) != length) continue;
+                wide.resize(length);
+                const auto listed = std::filesystem::path(wide);
+                std::error_code path_error;
+                for (const auto& staged : staged_paths) {
+                    const auto expected = std::filesystem::path(std::u8string(staged.begin(), staged.end()));
+                    if (!std::filesystem::equivalent(listed, expected, path_error) || path_error) continue;
+                    clipboard_path_matches = true;
+                    HANDLE input = CreateFileW(listed.c_str(), GENERIC_READ,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                    const DWORD open_error = input == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+                    std::string received;
+                    if (input != INVALID_HANDLE_VALUE) {
+                        LARGE_INTEGER file_length{};
+                        if (GetFileSizeEx(input, &file_length) && file_length.QuadPart >= 0 &&
+                            static_cast<uint64_t>(file_length.QuadPart) <= bytes.size()) {
+                            received.resize(static_cast<size_t>(file_length.QuadPart));
+                            DWORD read = 0;
+                            clipboard_bytes_match = received.empty() ||
+                                (ReadFile(input, received.data(), static_cast<DWORD>(received.size()), &read, nullptr) &&
+                                    read == received.size());
+                            clipboard_bytes_match = clipboard_bytes_match && received == bytes;
+                        }
+                        CloseHandle(input);
+                    }
+                    if (!clipboard_bytes_match) std::printf("staged CF_HDROP bytes: open_error=%lu attributes=%lu size=%zu expected=%zu actual='%s'\n",
+                        static_cast<unsigned long>(open_error), static_cast<unsigned long>(GetFileAttributesW(listed.c_str())),
+                        received.size(), bytes.size(), received.c_str());
+                    break;
+                }
+                if (clipboard_path_matches) break;
+            }
+        }
+        CloseClipboard();
+    }
+    check(clipboard_path_matches, "the system CF_HDROP clipboard item resolves to the exact staged file");
+    check(clipboard_bytes_match, "the staged path published to the system clipboard contains the uploaded bytes");
+    if (OpenClipboard(nullptr)) { EmptyClipboard(); CloseClipboard(); }
+    viewer->finish_client({}, std::chrono::seconds(1));
+    viewer.reset();
+    check(wait_for([&] { return host->viewers().empty(); }, std::chrono::seconds(5)),
+        "the staged clipboard producer exits after the published path is cleared");
+    check(wait_for([&] {
+        const auto sessions = journal->sessions();
+        return sessions.size() == 1 && sessions[0].verified();
+    }, std::chrono::seconds(10)), "the staged clipboard transaction settles after its receiver and tree retire");
+    const auto final_sessions = journal->sessions();
+    const bool staging_terminal = final_sessions.size() == 1 && std::all_of(final_sessions[0].resources.begin(),
+        final_sessions[0].resources.end(), [](const auto& resource) {
+            return resource.kind != chast::ControlCleanupResourceKind::ClipboardStaging ||
+                resource.disposition == chast::ControlCleanupDisposition::Verified;
+        });
+    check(staging_terminal, "every durable ClipboardStaging participant has its own terminal proof");
+    host->stop(); host.reset(); coordinator.reset(); journal.reset();
 }
 
 void durable_denied_handshake(const std::filesystem::path& dir) {
@@ -1927,6 +2700,12 @@ void durable_source_flow(const std::filesystem::path& dir) {
                 "the actual host reconciles its cached native Read and retires original source resources without replay while still connected");
             host->disconnect_viewer(id); viewer.reset(); host->stop(); host.reset();
             check(wait_for([&] { coordinator->retry(); return coordinator->retained() == 0; }, std::chrono::seconds(8)), "failed original transfer survives host destruction with complete durable cleanup");
+            const auto settled = journal->sessions();
+            check(settled.size() == 1 && settled[0].verified() && reads->load() == 1 && closes->load() == 1 &&
+                std::all_of(settled[0].resources.begin(), settled[0].resources.end(), [](const auto& resource) {
+                    return !resource.effect_pending && (resource.kind != ControlCleanupResourceKind::FileSource ||
+                        resource.disposition == ControlCleanupDisposition::Verified);
+                }), "lost native Read confirmation is reconciled once and the original CFO6 transaction ends durably");
             continue;
         }
         FileOffer offer;
@@ -1977,6 +2756,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     const std::filesystem::path dir = temp_dir();
+    std::string error;
     if (argc == 2 && std::string(argv[1]) == "--file-source") {
         file_source_cleanup_flow(dir); WSACleanup(); std::error_code ec; std::filesystem::remove_all(dir, ec); return failures ? 1 : 0;
     }
@@ -2007,9 +2787,42 @@ int main(int argc, char** argv) {
         std::error_code ec; std::filesystem::remove_all(dir, ec);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--durable-clipboard-virtual") {
+        durable_clipboard_virtual_flow(dir);
+        WSACleanup();
+        std::error_code ec; std::filesystem::remove_all(dir, ec);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--durable-clipboard-ole") {
+        bool unavailable = false;
+        if (!initialize_private_clipboard_station(&error, &unavailable)) {
+            std::printf("%s %s\n", unavailable ? "skip" : "FAIL", error.c_str());
+            WSACleanup();
+            return unavailable ? 77 : 1;
+        }
+        durable_clipboard_ole_flow(dir);
+        OleSetClipboard(nullptr);
+        OleUninitialize();
+        WSACleanup();
+        std::error_code ec; std::filesystem::remove_all(dir, ec);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--durable-clipboard-staging") {
+        bool unavailable = false;
+        if (!initialize_private_clipboard_station(&error, &unavailable)) {
+            std::printf("%s %s\n", unavailable ? "skip" : "FAIL", error.c_str());
+            WSACleanup();
+            return unavailable ? 77 : 1;
+        }
+        durable_clipboard_staging_flow(dir);
+        OleSetClipboard(nullptr);
+        OleUninitialize();
+        WSACleanup();
+        std::error_code ec; std::filesystem::remove_all(dir, ec);
+        return failures ? 1 : 0;
+    }
     const uint16_t port = free_udp_port();
     check(port != 0, "a loopback port is available");
-    std::string error;
     auto control = std::make_shared<ControlState>();
     auto clipboard = std::make_shared<ClipboardState>();
     std::unique_ptr<chast::HostServer> host =

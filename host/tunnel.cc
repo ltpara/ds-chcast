@@ -447,6 +447,13 @@ std::wstring tunnel_command_line(const std::wstring& executable, const HostSetti
         // the agent signs the server receipt only when the contents match.
         add(L"--policy-ack", widen(settings.policy_ack));
     }
+    if (!settings.control_role_receipt_spool.empty()) {
+        // The native service worker publishes redacted immutable snapshots in
+        // this protected directory. The agent signs them and consumes each
+        // file only after the server confirms its idempotent receipt write.
+        add(L"--control-role-receipt-spool",
+            widen(settings.control_role_receipt_spool));
+    }
     if (!fingerprint.empty()) {
         add(L"--fingerprint", widen(fingerprint));
     }

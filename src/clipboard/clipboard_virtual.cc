@@ -327,6 +327,7 @@ struct VirtualClipboard::State {
     std::shared_ptr<ClipboardVirtualFiles> current;
     uint64_t generation = 0, completed = 0;
     bool stop = false, success = false;
+    std::string error;
     ~State() { if (event) CloseHandle(event); if (desktop) CloseDesktop(desktop); }
 };
 
@@ -336,7 +337,17 @@ VirtualClipboard::VirtualClipboard() : state_(std::make_shared<State>()) {
     if (GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME, name, sizeof(name), &needed))
         state_->desktop = OpenDesktopW(name, 0, FALSE, DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS);
     std::thread([state = state_] {
-        const HRESULT initialized = state->desktop && SetThreadDesktop(state->desktop) ? OleInitialize(nullptr) : E_ACCESSDENIED;
+        HRESULT initialized = E_ACCESSDENIED;
+        std::string initialization_error;
+        if (!state->desktop) {
+            initialization_error = "cannot open the current clipboard desktop (" + std::to_string(GetLastError()) + ")";
+        } else if (!SetThreadDesktop(state->desktop)) {
+            initialization_error = "cannot select the clipboard desktop (" + std::to_string(GetLastError()) + ")";
+        } else {
+            initialized = OleInitialize(nullptr);
+            if (FAILED(initialized)) initialization_error = "cannot initialize the clipboard OLE apartment (" +
+                std::to_string(static_cast<unsigned long>(initialized)) + ")";
+        }
         IDataObject* object = nullptr;
         uint64_t applied = 0;
         for (;;) {
@@ -356,16 +367,20 @@ VirtualClipboard::VirtualClipboard() : state_(std::make_shared<State>()) {
                 }
                 if (stop) break;
                 bool ok = !files;
+                std::string publish_error = initialization_error;
                 if (files && SUCCEEDED(initialized)) {
-                    auto* next = make_virtual_file_data_object(files, nullptr);
+                    auto* next = make_virtual_file_data_object(files, &publish_error);
                     if (next) {
-                        ok = SUCCEEDED(OleSetClipboard(next));
+                        const HRESULT published = OleSetClipboard(next);
+                        ok = SUCCEEDED(published);
                         if (ok) object = next; else next->Release();
+                        if (!ok) publish_error = "OleSetClipboard failed (" +
+                            std::to_string(static_cast<unsigned long>(published)) + ")";
                     }
                 }
                 {
                     std::lock_guard lock(state->mutex);
-                    state->success = ok; state->completed = generation;
+                    state->success = ok; state->error = ok ? std::string{} : std::move(publish_error); state->completed = generation;
                     if (ok) state->current = files;
                     state->cv.notify_all();
                 }
@@ -425,10 +440,11 @@ bool VirtualClipboard::Publish(std::shared_ptr<ClipboardVirtualFiles> files, std
     const bool ok = ready && !state_->stop && state_->completed == generation && state_->success;
     if (!ok) {
         const bool expired = !ready || state_->stop || state_->completed != generation;
+        const std::string publish_error = state_->error;
         if (expired && state_->generation == generation) { state_->pending.reset(); ++state_->generation; SetEvent(state_->event); }
         lock.unlock();
         if (expired) files->Cancel();
-        if (error) *error = "cannot publish the remote file descriptors";
+        if (error) *error = publish_error.empty() ? "cannot publish the remote file descriptors" : publish_error;
     }
     return ok;
 }

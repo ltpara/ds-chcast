@@ -9,8 +9,11 @@
 #include <set>
 #include <thread>
 #include <atomic>
+#include <tuple>
+#include <openssl/sha.h>
 #include "chast/access_ticket.h"
 #include "chast/control_cleanup_file_tree_recovery.h"
+#include "chast/control_cleanup_file_source_recovery.h"
 
 namespace chast {
 namespace {
@@ -30,6 +33,39 @@ bool application_kind(Kind kind) {
 }
 void number(Bytes& data, uint64_t value) {
     for (size_t i = 0; i != 8; ++i) data.push_back(static_cast<uint8_t>(value >> (8 * i)));
+}
+std::string hex_bytes(const uint8_t* data, size_t size) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string result;
+    result.reserve(size * 2);
+    for (size_t i = 0; i < size; ++i) {
+        result.push_back(digits[data[i] >> 4]);
+        result.push_back(digits[data[i] & 0x0f]);
+    }
+    return result;
+}
+std::string revision_hex(const std::array<uint8_t, 32>& revision) {
+    return hex_bytes(revision.data(), revision.size());
+}
+std::string resource_evidence_digest(const ControlCleanupResource& resource) {
+    Bytes evidence{'C','R','E','1'};
+    number(evidence, resource.id);
+    number(evidence, static_cast<uint8_t>(resource.kind));
+    number(evidence, static_cast<uint8_t>(resource.disposition));
+    number(evidence, resource.effect_pending ? 1 : 0);
+    number(evidence, resource.effect_not_submitted ? 1 : 0);
+    number(evidence, resource.effect_sequence);
+    number(evidence, resource.cleanup_records_remaining);
+    for (const auto* field : {&resource.prepared, &resource.effect_intent,
+                              &resource.effect_result, &resource.retirement_evidence}) {
+        number(evidence, field->size());
+        evidence.insert(evidence.end(), field->begin(), field->end());
+    }
+    number(evidence, resource.recovery_session.size());
+    evidence.insert(evidence.end(), resource.recovery_session.begin(), resource.recovery_session.end());
+    std::array<uint8_t, SHA256_DIGEST_LENGTH> digest{};
+    SHA256(evidence.data(), evidence.size(), digest.data());
+    return hex_bytes(digest.data(), digest.size());
 }
 Bytes transport_evidence(const QuicTransportCleanupStatus& s) {
     Bytes b{'C', 'T', 'P', '1'};
@@ -115,6 +151,9 @@ struct ControlCleanupAdmission::Impl {
         Kind kind = Kind::ClipboardStaging;
         std::shared_ptr<Journal> journal;
         std::shared_ptr<Backend> backend, rejected;
+        // The clipboard staging generation this object belongs to. It lets a
+        // replaced list retire its own tree while the session stays online.
+        std::shared_ptr<ControlCleanupBarrierJournal> staging_generation;
         std::mutex mutex;
         std::atomic<bool> scheduled{false}, protocol_failed{false};
         std::shared_ptr<Backend> original() { std::lock_guard lock(mutex); return backend; }
@@ -132,6 +171,11 @@ struct ControlCleanupAdmission::Impl {
             return true;
         }
         void close() { std::lock_guard lock(mutex); if (backend) backend->close_admission(); }
+        void release_if_verified() {
+            if (!journal->verified()) return;
+            std::lock_guard lock(mutex);
+            backend.reset();
+        }
         void retry() {
             std::shared_ptr<Backend> value;
             { std::lock_guard lock(mutex); value = backend; }
@@ -160,6 +204,7 @@ struct ControlCleanupAdmission::Impl {
     std::map<uint64_t, std::pair<Kind, std::shared_ptr<ControlCleanupBarrierJournal>>> barriers;
     struct ReceiveOwner : std::enable_shared_from_this<ReceiveOwner> {
         std::shared_ptr<ControlCleanupReceiveJournal> journal;
+        std::shared_ptr<ControlCleanupBarrierJournal> staging_generation;
         std::atomic<bool> scheduled{false};
         void retry() {
             if (journal->verified()) return;
@@ -170,6 +215,79 @@ struct ControlCleanupAdmission::Impl {
         }
     };
     std::map<uint64_t, std::shared_ptr<ReceiveOwner>> receives;
+    // One replaced clipboard staging list. The generation keeps only the exact
+    // objects it created, so its own cleanup never waits for the whole session
+    // and never touches another generation's tree.
+    struct RetiringTree {
+        std::shared_ptr<ControlCleanupBarrierJournal> barrier;
+        std::vector<std::shared_ptr<ReceiveOwner>> receives;
+        std::vector<std::shared_ptr<DirectoryOwner>> directories;
+        std::vector<std::shared_ptr<FileOwner>> files;
+    };
+    std::map<uint64_t, std::shared_ptr<RetiringTree>> retiring_trees;
+    // retry() reaches the same receivers and journals from the owner's own
+    // coordinator and from a generation reader, so exactly one driver may run
+    // at a time. Lock order stays drive_mutex before mutex everywhere.
+    mutable std::mutex drive_mutex;
+    // Drives one retired generation to its own terminal proofs. The barrier is
+    // polled first: a child cleanup intent is only authorized once the
+    // generation's original lifetime proof is durable.
+    void drive(const RetiringTree& tree) const {
+        std::string error;
+        tree.barrier->poll(&error);
+        for (const auto& receive : tree.receives) receive->retry();
+        for (const auto& directory : tree.directories) {
+            if (!directory->journal->verified()) { try { directory->retry(); } catch (...) {} }
+            directory->release_if_verified();
+        }
+        for (const auto& file : tree.files) {
+            if (!file->journal->verified()) { try { file->retry(); } catch (...) {} }
+            file->release_if_verified();
+        }
+    }
+    FileCleanupStatus generation_status(const RetiringTree& tree) const {
+        FileCleanupStatus status;
+        status.resource = "clipboard_staging";
+        status.name = "clipboard file tree";
+        status.observed = true;
+        // The generation was retired before this reader existed, so its
+        // members were already sealed: no further call can join it.
+        status.cleanup_requested = true;
+        status.retryable = true;
+        const bool barrier_done = tree.barrier->verified();
+        bool receives_done = true, directories_done = true, files_done = true;
+        size_t pending = barrier_done ? 0 : 1;
+        for (const auto& receive : tree.receives) {
+            const bool member_done = receive->journal->verified();
+            receives_done &= member_done;
+            pending += !member_done;
+        }
+        for (const auto& directory : tree.directories) {
+            const bool member_done = directory->journal->verified();
+            directories_done &= member_done;
+            pending += !member_done;
+        }
+        for (const auto& file : tree.files) {
+            const bool member_done = file->journal->verified();
+            files_done &= member_done;
+            pending += !member_done;
+        }
+        // The barrier is the durable observation that the original receive
+        // calls and clipboard publication callback have drained. Keep the
+        // aggregate status truthful while that callback is still running; the
+        // deleted artifacts alone do not prove that the owner has let go.
+        status.calls_drained = barrier_done;
+        status.file_closed = files_done;
+        status.hash_closed = receives_done;
+        status.worker_joined = barrier_done && receives_done;
+        status.access_released = directories_done && files_done && receives_done;
+        status.in_progress = pending != 0;
+        status.artifacts_resolved = !status.in_progress;
+        // A retired staging generation is deleted, never preserved: there is no
+        // published original to keep and no source object to resume.
+        status.disposition = status.artifacts_resolved ? FileCleanupDisposition::Removed : FileCleanupDisposition::Unknown;
+        return status;
+    }
     struct SourceOwner : std::enable_shared_from_this<SourceOwner> {
         std::shared_ptr<ControlCleanupSourceJournal> journal;
         std::atomic<bool> scheduled{false};
@@ -476,6 +594,7 @@ bool ControlCleanupAdmission::prepare_directory(Kind kind, DirectoryObserver& ob
     }
     const auto id = impl_->next_resource_id++;
     auto directory = std::make_shared<Impl::DirectoryOwner>(); directory->kind = kind;
+    directory->staging_generation = barrier;
     directory->journal = ControlCleanupDirectoryJournal::allocate(impl_->journal, impl_->context, id, kind, error);
     if (!directory->journal) return false;
     impl_->directories.emplace(id, directory); journal = directory->journal;
@@ -510,6 +629,7 @@ bool ControlCleanupAdmission::prepare_file_object(Kind kind, FileObjectMode mode
     }
     const auto id = impl_->next_resource_id++;
     auto file = std::make_shared<Impl::FileOwner>(); file->kind = kind;
+    file->staging_generation = barrier;
     file->journal = ControlCleanupFileJournal::allocate(impl_->journal, impl_->context, id, kind, mode, error); if (!file->journal) return false;
     impl_->files.emplace(id, file); journal = file->journal;
     if (barrier && (std::none_of(impl_->barriers.begin(), impl_->barriers.end(), [&](const auto& p) { return p.second.first == kind && p.second.second == barrier; }) ||
@@ -634,6 +754,7 @@ bool ControlCleanupAdmission::prepare_staging_receive(const FileReceiveOfferBind
     binding.file_resource = file->resource_id(); binding.file_object = file->object_id(); binding.offer = offer; binding.barrier = barrier->reference(); binding.sidecar_required = sidecar_required;
     auto owner = std::make_shared<Impl::ReceiveOwner>(); owner->journal = ControlCleanupReceiveJournal::allocate(impl_->journal, impl_->context, binding, error);
     if (!owner->journal) return false; impl_->receives.emplace(binding.resource, owner); receive = owner->journal;
+    owner->staging_generation = barrier;
     if (!file->attach_receive(receive, error)) return false;
     file_observer.receive_binding = binding; observer.binding = binding;
     observer.retain_original = [receive](auto observation) { return receive->retain_original(std::move(observation)); };
@@ -670,6 +791,81 @@ bool ControlCleanupAdmission::prepare_staging_receive(const FileReceiveOfferBind
     };
     return receive->prepare(error);
 }
+bool ControlCleanupAdmission::retire_staging_tree(const std::shared_ptr<ControlCleanupBarrierJournal>& barrier,
+    std::string* error) {
+    if (error) error->clear();
+    if (!barrier) { if (error) *error = "clipboard staging retirement needs its own original generation"; return false; }
+    std::lock_guard lock(impl_->mutex);
+    const auto found = std::find_if(impl_->barriers.begin(), impl_->barriers.end(),
+        [&](const auto& pair) { return pair.second.second == barrier; });
+    if (found == impl_->barriers.end() || found->second.first != Kind::ClipboardStaging) {
+        if (error) *error = "clipboard staging generation is not owned by this admission"; return false;
+    }
+    // The replaced list is no longer reachable from the host clipboard, so no
+    // further call can join it. Seal before its final observation is read.
+    barrier->seal();
+    auto retired = impl_->retiring_trees.find(found->first);
+    if (retired == impl_->retiring_trees.end()) {
+        auto tree = std::make_shared<Impl::RetiringTree>(); tree->barrier = barrier;
+        for (const auto& [id, receive] : impl_->receives)
+            if (receive->staging_generation == barrier) tree->receives.push_back(receive);
+        for (const auto& [id, directory] : impl_->directories)
+            if (directory->staging_generation == barrier) tree->directories.push_back(directory);
+        for (const auto& [id, file] : impl_->files)
+            if (file->staging_generation == barrier) tree->files.push_back(file);
+        retired = impl_->retiring_trees.emplace(found->first, std::move(tree)).first;
+    }
+    // Same order as the whole-session retirement: close the original adapters
+    // before their own records retire, so no late call can extend the tree.
+    for (const auto& receive : retired->second->receives) receive->journal->close_admission();
+    for (const auto& directory : retired->second->directories) {
+        directory->close();
+        if (!directory->journal->begin_retirement(error)) return false;
+    }
+    for (const auto& file : retired->second->files) {
+        file->close();
+        if (!file->journal->begin_retirement(error)) return false;
+    }
+    return true;
+}
+FileCleanupObservation ControlCleanupAdmission::observe_staging_tree(const std::shared_ptr<ControlCleanupBarrierJournal>& barrier) {
+    std::shared_ptr<Impl::RetiringTree> tree;
+    bool still_driving = false;
+    {
+        std::lock_guard lock(impl_->mutex);
+        const auto found = std::find_if(impl_->retiring_trees.begin(), impl_->retiring_trees.end(),
+            [&](const auto& pair) { return pair.second->barrier == barrier; });
+        if (found != impl_->retiring_trees.end()) {
+            tree = found->second;
+            still_driving = true;
+        } else if (barrier) {
+            const auto owned = std::find_if(impl_->barriers.begin(), impl_->barriers.end(),
+                [&](const auto& pair) { return pair.second.first == Kind::ClipboardStaging && pair.second.second == barrier; });
+            if (owned != impl_->barriers.end()) {
+                // Completed generations leave the active retry index. Rebuild
+                // a lightweight view from the original resource owners so a
+                // retained observer can still read its exact terminal state.
+                tree = std::make_shared<Impl::RetiringTree>();
+                tree->barrier = barrier;
+                for (const auto& [id, receive] : impl_->receives)
+                    if (receive->staging_generation == barrier) tree->receives.push_back(receive);
+                for (const auto& [id, directory] : impl_->directories)
+                    if (directory->staging_generation == barrier) tree->directories.push_back(directory);
+                for (const auto& [id, file] : impl_->files)
+                    if (file->staging_generation == barrier) tree->files.push_back(file);
+            }
+        }
+    }
+    if (!barrier || !tree) return {};
+    const auto self = shared_from_this();
+    // The read side stays cheap: it only walks this generation's own members,
+    // never the session-wide tables, because it runs on every retry tick.
+    return FileCleanupObservation(
+        [self, tree] { return self->impl_->generation_status(*tree); },
+        still_driving ? std::function<bool()>([self, tree] {
+            (void)self->retry(); return self->impl_->generation_status(*tree).complete();
+        }) : std::function<bool()>{});
+}
 Error ControlCleanupAdmission::retry() {
     std::map<Kind, std::function<ControlCleanupProof()>> readers;
     std::function<InputCleanupStatus()> input_retry;
@@ -684,30 +880,62 @@ Error ControlCleanupAdmission::retry() {
     std::map<uint64_t, std::pair<Kind, std::shared_ptr<ControlCleanupBarrierJournal>>> barriers;
     std::map<uint64_t, std::shared_ptr<Impl::ReceiveOwner>> receives;
     std::map<uint64_t, std::shared_ptr<Impl::SourceOwner>> sources;
+    std::vector<std::pair<uint64_t, std::shared_ptr<Impl::RetiringTree>>> trees;
+    bool whole_session = false;
     {
         std::lock_guard lock(impl_->mutex);
-        if (!impl_->retiring || impl_->done) return Error::success();
-        readers = impl_->proofs;
-        powers = impl_->power_owners;
-        blocks = impl_->block_owners;
-        wallpaper_bases = impl_->wallpaper_bases; wallpaper_leases = impl_->wallpaper_leases;
-        directories = impl_->directories;
-        files = impl_->files;
-        accesses = impl_->accesses;
-        access_scopes = impl_->access_scopes;
-        barriers = impl_->barriers;
-        receives = impl_->receives;
-        sources = impl_->sources;
-        if (impl_->input_observed && !impl_->input_status.complete() && impl_->input_status.thread_joined)
-            input_retry = impl_->input_retry;
+        if (impl_->done) return Error::success();
+        whole_session = impl_->retiring;
+        if (!whole_session) {
+            // A replaced clipboard list is retired on its own. Nothing below
+            // may publish the original owner's disposition or end its session.
+            if (impl_->retiring_trees.empty()) return Error::success();
+            for (const auto& [id, tree] : impl_->retiring_trees) trees.emplace_back(id, tree);
+        } else {
+            readers = impl_->proofs;
+            powers = impl_->power_owners;
+            blocks = impl_->block_owners;
+            wallpaper_bases = impl_->wallpaper_bases; wallpaper_leases = impl_->wallpaper_leases;
+            directories = impl_->directories;
+            files = impl_->files;
+            accesses = impl_->accesses;
+            access_scopes = impl_->access_scopes;
+            barriers = impl_->barriers;
+            receives = impl_->receives;
+            sources = impl_->sources;
+            if (impl_->input_observed && !impl_->input_status.complete() && impl_->input_status.thread_joined)
+                input_retry = impl_->input_retry;
+        }
     }
+    if (!whole_session) {
+        std::unique_lock drive(impl_->drive_mutex, std::try_to_lock);
+        if (!drive.owns_lock()) return Error::success();
+        std::vector<uint64_t> completed_trees;
+        for (const auto& [id, tree] : trees) {
+            impl_->drive(*tree);
+            if (impl_->generation_status(*tree).complete()) completed_trees.push_back(id);
+        }
+        if (!completed_trees.empty()) {
+            std::lock_guard lock(impl_->mutex);
+            for (const auto id : completed_trees) impl_->retiring_trees.erase(id);
+        }
+        return Error::success();
+    }
+    // The owner's final retirement waits for a generation driver that is still
+    // inside a receiver or journal call; every step here only polls or spawns
+    // one per-object runner, so the wait is bounded.
+    std::unique_lock drive(impl_->drive_mutex);
     for (const auto& [id, receive] : receives) receive->retry();
     for (const auto& [id, source] : sources) source->retry();
     for (const auto& [id, barrier] : barriers) { std::string error; barrier.second->poll(&error); }
-    for (const auto& [id, directory] : directories)
+    for (const auto& [id, directory] : directories) {
         if (!directory->journal->verified()) { try { directory->retry(); } catch (...) {} }
-    for (const auto& [id, file] : files)
+        directory->release_if_verified();
+    }
+    for (const auto& [id, file] : files) {
         if (!file->journal->verified()) { try { file->retry(); } catch (...) {} }
+        file->release_if_verified();
+    }
     for (const auto& [id, access] : accesses)
         if (!access->journal->verified()) { try { access->retry(); } catch (...) {} }
     for(const auto& [id,scope]:access_scopes)if(!scope->journal->verified()){try{scope->retry();}catch(...){}}
@@ -908,18 +1136,32 @@ bool ControlCleanupAdmission::verified() const {
 }
 
 struct ControlCleanupCoordinator::Impl {
+    struct Finalization {
+        std::shared_ptr<ControlCleanupAdjudicationClaim> claim;
+        std::weak_ptr<HostSecurity> security;
+        std::function<int64_t()> clock;
+        std::shared_ptr<ControlCleanupFileTreeRecovery> file_tree;
+        std::shared_ptr<ControlCleanupFileSourceRecovery> file_sources;
+    };
     std::shared_ptr<ControlCleanupJournal> journal;
     mutable std::mutex mutex;
     std::mutex admission_mutex;
+    std::mutex finalization_mutex;
     std::condition_variable wake;
     bool stopping = false;
     std::vector<std::shared_ptr<ControlCleanupAdmission>> owners;
     std::vector<std::shared_ptr<ControlCleanupAdjudicationClaim>> adjudication_claims;
     std::vector<std::shared_ptr<ControlCleanupFileTreeRecovery>> file_tree_recoveries;
+    std::vector<std::shared_ptr<ControlCleanupFileSourceRecovery>> file_source_recoveries;
+    std::map<std::string, Finalization> finalizations;
     std::thread worker;
     mutable bool recovery_status_cached = false;
     mutable std::chrono::steady_clock::time_point recovery_status_at{};
     mutable ControlCleanupRecoveryStatus recovery_status_value;
+    mutable std::mutex receipt_mutex;
+    mutable bool receipt_cache_valid = false;
+    mutable uint64_t receipt_cache_sequence = 0;
+    mutable std::vector<ControlRoleReceiptSnapshot> receipt_cache;
     std::atomic<uint64_t> next_recovery_connection{UINT64_C(0x8000000000000000)};
 };
 ControlCleanupCoordinator::ControlCleanupCoordinator(std::shared_ptr<ControlCleanupJournal> journal)
@@ -978,14 +1220,123 @@ void ControlCleanupCoordinator::retry() {
         std::string error;
         try { recovery->reconcile(&error); } catch (...) {}
     }
+    std::vector<std::shared_ptr<ControlCleanupFileSourceRecovery>> source_recoveries;
+    { std::lock_guard lock(impl_->mutex); source_recoveries = impl_->file_source_recoveries; }
+    for (const auto& recovery : source_recoveries) {
+        if (!recovery) continue;
+        std::string error;
+        try { recovery->reconcile(&error); } catch (...) {}
+    }
+    // A participant's terminal proof is not the transaction's terminal proof.
+    // Only attempt the atomic root/claim disposition after both coordinators
+    // have independently completed against the same live claim.
+    std::lock_guard finalization_lock(impl_->finalization_mutex);
+    std::vector<std::pair<std::string, Impl::Finalization>> finalizations;
+    {
+        std::lock_guard lock(impl_->mutex);
+        for (const auto& item : impl_->finalizations) finalizations.push_back(item);
+    }
+    std::vector<std::string> finalized;
+    for (const auto& [session_id, state] : finalizations) {
+        const auto security = state.security.lock();
+        if (!state.claim || !security || !state.clock || !state.file_tree || !state.file_sources ||
+            !state.file_tree->status().complete || !state.file_sources->status().complete) continue;
+        std::string error;
+        try {
+            if (!state.claim->record_exit_only_resources(&error)) continue;
+            if (state.claim->finalize(*security, state.clock(), &error)) finalized.push_back(session_id);
+        } catch (...) {
+            // A failed finalization stays fenced and is retried on the next
+            // coordinator tick; no participant completion is promoted.
+        }
+    }
     std::lock_guard lock(impl_->mutex);
+    for (const auto& session_id : finalized) {
+        impl_->finalizations.erase(session_id);
+        std::erase_if(impl_->adjudication_claims, [&](const auto& claim) {
+            return !claim || claim->owner().session_id == session_id;
+        });
+    }
     std::erase_if(impl_->owners, [](const auto& owner) { return owner->verified(); });
     std::erase_if(impl_->file_tree_recoveries, [](const auto& recovery) {
+        return recovery && recovery->status().complete;
+    });
+    std::erase_if(impl_->file_source_recoveries, [](const auto& recovery) {
         return recovery && recovery->status().complete;
     });
     impl_->recovery_status_cached = false;
 }
 size_t ControlCleanupCoordinator::retained() const { std::lock_guard lock(impl_->mutex); return impl_->owners.size(); }
+std::vector<ControlRoleReceiptSnapshot> ControlCleanupCoordinator::control_role_receipts(
+    const std::string& reporting_runtime) const {
+    const auto valid_id = [](const std::string& value) {
+        return value.size() == 32 && std::all_of(value.begin(), value.end(), [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        });
+    };
+    if (!impl_->journal || !valid_id(reporting_runtime)) return {};
+    std::lock_guard cache_lock(impl_->receipt_mutex);
+    const auto current_sequence = impl_->journal->sequence();
+    if (!impl_->receipt_cache_valid || impl_->receipt_cache_sequence != current_sequence) {
+        std::string error;
+        const auto history = impl_->journal->store_history(&error);
+        if (!history) return {};
+        using Key = std::tuple<std::string, std::string, uint64_t>;
+        struct Group {
+            ControlRoleReceiptSnapshot receipt;
+            bool active = false;
+            bool unresolved_ended = false;
+        };
+        std::map<Key, Group> groups;
+        const std::string source_head = hex_bytes(history->head().data(), history->head().size());
+        for (const auto& session : history->sessions()) {
+            const auto& context = session.context;
+            if (context.subject.empty() || context.policy_serial == 0 || !valid_id(context.runtime_id) ||
+                std::none_of(context.revision.begin(), context.revision.end(), [](uint8_t byte) { return byte != 0; }) ||
+                session.resources.empty()) continue;
+            const std::string revision = revision_hex(context.revision);
+            auto& group = groups[{context.subject, revision, context.policy_serial}];
+            auto& receipt = group.receipt;
+            receipt.subject = context.subject;
+            receipt.revision = revision;
+            receipt.policy_serial = context.policy_serial;
+            receipt.sequence = history->sequence();
+            receipt.source_head = source_head;
+            if (!session.ended) group.active = true;
+            else if (!session.verified()) group.unresolved_ended = true;
+            for (const auto& resource : session.resources) {
+                ControlRoleReceiptResourceSnapshot item;
+                item.session = context.session_id;
+                item.revision = revision;
+                item.policy_serial = context.policy_serial;
+                item.id = resource.id;
+                item.kind = static_cast<uint32_t>(resource.kind);
+                item.state = resource.disposition == ControlCleanupDisposition::Verified && !resource.effect_pending
+                    ? "verified" : "pending";
+                item.evidence_digest = resource_evidence_digest(resource);
+                receipt.resources.push_back(std::move(item));
+            }
+        }
+        std::vector<ControlRoleReceiptSnapshot> receipts;
+        receipts.reserve(groups.size());
+        for (auto& [key, group] : groups) {
+            (void)key;
+            auto& receipt = group.receipt;
+            receipt.state = group.unresolved_ended ? "cleanup_pending" :
+                group.active ? "applied" : "complete";
+            std::sort(receipt.resources.begin(), receipt.resources.end(), [](const auto& left, const auto& right) {
+                return left.session == right.session ? left.id < right.id : left.session < right.session;
+            });
+            receipts.push_back(std::move(receipt));
+        }
+        impl_->receipt_cache = std::move(receipts);
+        impl_->receipt_cache_sequence = history->sequence();
+        impl_->receipt_cache_valid = true;
+    }
+    auto receipts = impl_->receipt_cache;
+    for (auto& receipt : receipts) receipt.runtime_id = reporting_runtime;
+    return receipts;
+}
 ControlCleanupRecoveryStatus ControlCleanupCoordinator::recovery_status() const {
     ControlCleanupRecoveryStatus result;
     std::set<std::string> retained_sessions;
@@ -1103,7 +1454,17 @@ std::shared_ptr<ControlCleanupAdjudicationClaim> ControlCleanupCoordinator::adju
         return {};
     }
     AccessTicket decoded;
-    if (decode_access_ticket(ticket.signed_ticket, &decoded) != TicketError::None ||
+    // TicketRequest retains the signed envelope, including its trailing
+    // Ed25519 signature. Decode only the canonical envelope here; the full
+    // signed bytes are still passed unchanged to HostSecurity below, where
+    // issuer signature, possession proof, policy and replay are verified.
+    const auto& signed_ticket = ticket.signed_ticket;
+    if (signed_ticket.size() <= kTicketSignatureSize || signed_ticket.size() > kTicketMaxSigned) {
+        if (error) *error = "recovery adjudication requires a signed v2 control-role ticket";
+        return {};
+    }
+    const std::vector<uint8_t> envelope(signed_ticket.begin(), signed_ticket.end() - kTicketSignatureSize);
+    if (decode_access_ticket(envelope, &decoded) != TicketError::None ||
         decoded.subject.empty() || std::none_of(decoded.control_role_revision.begin(), decoded.control_role_revision.end(), [](auto v) { return v != 0; })) {
         if (error) *error = "recovery adjudication requires a signed v2 control-role ticket";
         return {};
@@ -1155,16 +1516,55 @@ std::shared_ptr<ControlCleanupFileTreeRecovery> ControlCleanupCoordinator::recov
         if (error) *error = "ClipboardStaging recovery needs the worker claim, security instance and clock";
         return {};
     }
+    auto finalization_clock = clock;
     auto recovery = ControlCleanupFileTreeRecovery::allocate(claim, security, std::move(clock), error);
     if (!recovery) return {};
     {
         std::lock_guard lock(impl_->mutex);
+        auto& finalization = impl_->finalizations[claim->owner().session_id];
+        if (finalization.claim && finalization.claim != claim) {
+            if (error) *error = "a different adjudication claim already owns transaction finalization";
+            return {};
+        }
+        finalization.claim = claim;
+        finalization.security = security;
+        // Keep the same authorization clock for every later retry/finalization.
+        finalization.clock = std::move(finalization_clock);
+        finalization.file_tree = recovery;
         impl_->file_tree_recoveries.push_back(recovery);
     }
     std::string reconcile_error;
     recovery->reconcile(&reconcile_error);
     // A pending participant is an expected durable outcome. Only allocation
     // failure is a request failure; the worker retry loop keeps this object.
+    return recovery;
+}
+std::shared_ptr<ControlCleanupFileSourceRecovery> ControlCleanupCoordinator::recover_file_sources(
+    const std::shared_ptr<ControlCleanupAdjudicationClaim>& claim,
+    const std::shared_ptr<HostSecurity>& security, std::function<int64_t()> clock, std::string* error) {
+    if (error) error->clear();
+    if (!claim || !security || !clock) {
+        if (error) *error = "CFO6 source recovery needs the worker claim, security instance and clock";
+        return {};
+    }
+    auto finalization_clock = clock;
+    auto recovery = ControlCleanupFileSourceRecovery::allocate(claim, security, std::move(clock), error);
+    if (!recovery) return {};
+    {
+        std::lock_guard lock(impl_->mutex);
+        auto& finalization = impl_->finalizations[claim->owner().session_id];
+        if (finalization.claim && finalization.claim != claim) {
+            if (error) *error = "a different adjudication claim already owns transaction finalization";
+            return {};
+        }
+        finalization.claim = claim;
+        finalization.security = security;
+        finalization.clock = std::move(finalization_clock);
+        finalization.file_sources = recovery;
+        impl_->file_source_recoveries.push_back(recovery);
+    }
+    std::string reconcile_error;
+    recovery->reconcile(&reconcile_error);
     return recovery;
 }
 } // namespace chast

@@ -416,6 +416,7 @@ add_library(chast.host STATIC
     src/host/host_client_strategy.cc
     src/host/live_connection.cc
     src/host/control_cleanup_journal.cc
+    src/host/control_cleanup_receipt.cc
     src/host/control_cleanup_production.cc
     src/host/control_cleanup_input.cc
     src/host/control_cleanup_power.cc
@@ -429,6 +430,7 @@ add_library(chast.host STATIC
     src/host/control_cleanup_recovery_lineage.cc
     src/host/control_cleanup_adjudication.cc
     src/host/control_cleanup_file_tree_recovery.cc
+    src/host/control_cleanup_file_source_recovery.cc
     src/win/control_cleanup_file_adjudication.cc
     src/win/control_cleanup_producer_exit.cc
     src/host/control_cleanup_receive_recovery.cc
@@ -1358,6 +1360,12 @@ if(CHAST_BUILD_TESTS)
     set_tests_properties(control_cleanup_host PROPERTIES TIMEOUT 90)
     add_test(NAME control_cleanup_clipboard_tree_host COMMAND chast-host-control-test --durable-clipboard-tree)
     set_tests_properties(control_cleanup_clipboard_tree_host PROPERTIES TIMEOUT 45)
+    add_test(NAME control_cleanup_clipboard_virtual_host COMMAND chast-host-control-test --durable-clipboard-virtual)
+    set_tests_properties(control_cleanup_clipboard_virtual_host PROPERTIES TIMEOUT 45)
+    add_test(NAME control_cleanup_clipboard_ole_host COMMAND chast-host-control-test --durable-clipboard-ole)
+    set_tests_properties(control_cleanup_clipboard_ole_host PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+    add_test(NAME control_cleanup_clipboard_staging_host COMMAND chast-host-control-test --durable-clipboard-staging)
+    set_tests_properties(control_cleanup_clipboard_staging_host PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
     add_test(NAME control_cleanup_wallpaper_host COMMAND chast-host-control-test --durable-wallpaper)
     set_tests_properties(control_cleanup_wallpaper_host PROPERTIES TIMEOUT 90)
     set_tests_properties(clipboard_staging PROPERTIES TIMEOUT 45)
@@ -1672,6 +1680,8 @@ if(CHAST_BUILD_TESTS)
         control_cleanup_admission
         control_cleanup_host
         control_cleanup_wallpaper_host
+        control_cleanup_clipboard_ole_host
+        control_cleanup_clipboard_staging_host
         cursor
         capture_transform
         png_writer
@@ -1773,9 +1783,9 @@ if(CHAST_BUILD_TESTS)
     )
     list(LENGTH CHAST_REVIEWED_NONDESTRUCTIVE_TESTS
          CHAST_REVIEWED_NONDESTRUCTIVE_TEST_COUNT)
-    if(NOT CHAST_REVIEWED_NONDESTRUCTIVE_TEST_COUNT EQUAL 132)
+    if(NOT CHAST_REVIEWED_NONDESTRUCTIVE_TEST_COUNT EQUAL 134)
         message(FATAL_ERROR
-            "The reviewed non-destructive CTest allowlist must contain 132 tests")
+            "The reviewed non-destructive CTest allowlist must contain 134 tests")
     endif()
     foreach(test_name IN LISTS CHAST_REVIEWED_NONDESTRUCTIVE_TESTS)
         if(NOT test_name IN_LIST CHAST_TESTS)

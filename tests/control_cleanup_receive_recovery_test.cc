@@ -10,6 +10,7 @@
 #include "chast/control_cleanup_barrier.h"
 #include "chast/control_cleanup_file_adjudication.h"
 #include "chast/control_cleanup_file_tree_recovery.h"
+#include "chast/control_cleanup_file_source_recovery.h"
 #include "chast/host_security.h"
 #include "chast/security.h"
 #include "chast/host_server.h"
@@ -562,16 +563,22 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-restarted-checkpoint") return produce_restarted_checkpoint(argv[2]) ? 0 : 2;
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-lineage") return produce_lineage(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-adjudication") return produce_adjudication(argv[2], _wtoi(argv[3])) ? 0 : 2;
+    if (argc == 3 && std::wstring(argv[1]) == L"--produce-clean-adjudication-lineage") return produce_clean_adjudication_lineage(argv[2]) ? 0 : 2;
+    if (argc == 3 && std::wstring(argv[1]) == L"--produce-unended-verified-adjudication-lineage") return produce_unended_verified_adjudication_lineage(argv[2]) ? 0 : 2;
+    if (argc == 4 && std::wstring(argv[1]) == L"--produce-never-submitted-lineage")
+        return produce_never_submitted_adjudication_lineage(argv[2], _wtoi(argv[3]) != 0) ? 0 : 2;
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-verified-receiver") return produce_adjudication_verified_receiver(argv[2]) ? 0 : 2;
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-open-final-receiver") return produce_adjudication_open_final_receiver(argv[2]) ? 0 : 2;
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-cancelled-receiver") return produce_adjudication_cancelled_receiver(argv[2]) ? 0 : 2;
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-cancelled-receiver-before-terminal") return produce_adjudication_cancelled_receiver_before_terminal(argv[2]) ? 0 : 2;
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-multiple-final-receivers") return produce_adjudication_multiple_final_receivers(argv[2]);
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-complete-multiple-tree") return produce_adjudication_complete_multiple_tree(argv[2]) ? 0 : 2;
+    if (argc == 3 && std::wstring(argv[1]) == L"--produce-scoped-barriers") return produce_adjudication_scoped_barriers(argv[2]) ? 0 : 2;
     if (argc == 5 && std::wstring(argv[1]) == L"--produce-bad-logical-participant")
         return produce_adjudication_bad_logical_participant(argv[2], static_cast<uint8_t>(_wtoi(argv[3])), _wtoi(argv[4]) != 0) ? 0 : 2;
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-native-file") return produce_native_file(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-native-source") return produce_native_source(argv[2], _wtoi(argv[3])) ? 0 : 2;
+    if (argc == 4 && std::wstring(argv[1]) == L"--produce-file-source-successor") return produce_file_source_successor(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 5 && std::wstring(argv[1]) == L"--produce-host") {
         const auto host = std::filesystem::path(argv[3]).u8string(), fingerprint = std::filesystem::path(argv[4]).u8string();
         return produce(argv[2], {std::string(host.begin(), host.end()), std::string(fingerprint.begin(), fingerprint.end()), {}}) ? 0 : 2;
@@ -594,11 +601,18 @@ int wmain(int argc, wchar_t** argv) {
         lineage_all_resources_and_participants(); lineage_early_unknown_and_lost_claim(); lineage_legacy_binding(); lineage_live_participant(); return failures ? 1 : 0;
     }
     if (argc == 2 && std::wstring(argv[1]) == L"--adjudication-tests") {
-        adjudication_authority(); adjudication_claims(); adjudication_faults_and_stale(); adjudication_departed_successors();
+        control_role_receipt_canonical_encoding();
+        adjudication_authority(); adjudication_claims(); adjudication_finalization(); adjudication_finalization_with_tree_certificates();
+        adjudication_worker_coordinator_finalizes_complete_lineage();
+        adjudication_never_submitted_and_unknown_input();
+        adjudication_faults_and_stale(); adjudication_departed_successors();
         adjudication_barrier_departed_producer_outcomes(); adjudication_verified_receiver_successor();
         adjudication_multiple_receiver_generations(); adjudication_borrow_terminal_successor_reuse();
         adjudication_logical_predecessor_mismatch(); adjudication_cancelled_receiver_recovery();
         adjudication_scope_replay(); return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::wstring(argv[1]) == L"--adjudication-finalization-tests") {
+        adjudication_finalization(); adjudication_finalization_with_tree_certificates(); return failures ? 1 : 0;
     }
     if (argc == 2 && std::wstring(argv[1]) == L"--source-history-tests") {
         native_source_reconstruction(); return failures ? 1 : 0;
@@ -606,7 +620,12 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 2 && std::wstring(argv[1]) == L"--file-adjudication-tests") {
         native_file_disposition(); native_file_publication(); native_file_refusals(); native_file_confirmation_faults();
         native_file_preservation_and_absence(); native_file_cleanup_and_revocation_faults(); native_directory_disposition(); native_source_reconstruction();
-        native_file_tree_coordinator(); native_file_tree_successor_worker(); adjudication_open_receiver_recovery(); return failures ? 1 : 0;
+        native_source_successor_recovery();
+        native_file_tree_coordinator(); adjudication_barrier_member_scoping(); native_file_tree_successor_worker();
+        adjudication_open_receiver_recovery(); return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::wstring(argv[1]) == L"--source-successor-tests") {
+        native_source_successor_recovery(); return failures ? 1 : 0;
     }
     if (argc == 2 && std::wstring(argv[1]) == L"--file-tree-tests") {
         native_file_tree_coordinator(); native_file_tree_successor_worker(); return failures ? 1 : 0;

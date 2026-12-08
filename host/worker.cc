@@ -464,6 +464,15 @@ int run_worker(std::string* error) {
     } else {
         worker_event("settings.loaded", {{"path", context.settings_path}});
     }
+    if (!settings.control_role_receipt_spool.empty()) {
+        std::string receipt_spool_error;
+        if (!harden_machine_state_directory(
+                widen(settings.control_role_receipt_spool), &receipt_spool_error)) {
+            worker_event("control_role_receipts.unavailable",
+                         {{"error", receipt_spool_error}});
+            settings.control_role_receipt_spool.clear();
+        }
+    }
     if (!settings_warning.empty()) {
         worker_event("settings.warning", {{"text", settings_warning}});
     }
@@ -611,6 +620,29 @@ int run_worker(std::string* error) {
     bool tunnel_needs_start = tunnel_wanted;
     auto next_tunnel = std::chrono::steady_clock::now();
     auto next_strategy = std::chrono::steady_clock::now();
+    auto next_control_receipt = std::chrono::steady_clock::now();
+    uint64_t last_control_receipt_sequence = 0;
+    bool have_control_receipt_sequence = false;
+    std::string control_receipt_error;
+    const auto publish_control_receipts = [&] {
+        if (effective_settings.control_role_receipt_spool.empty()) return;
+        const auto receipts = server->durable_control_role_receipts();
+        if (receipts.empty()) return;
+        const uint64_t sequence = receipts.front().sequence;
+        if (have_control_receipt_sequence && sequence == last_control_receipt_sequence) return;
+        std::string failure;
+        if (!chast::publish_control_role_receipts(
+                widen(effective_settings.control_role_receipt_spool), receipts, &failure)) {
+            if (failure != control_receipt_error) {
+                control_receipt_error = failure;
+                worker_event("control_role_receipts.publish_failed", {{"error", failure}});
+            }
+            return;
+        }
+        have_control_receipt_sequence = true;
+        last_control_receipt_sequence = sequence;
+        control_receipt_error.clear();
+    };
     if (tunnel_wanted &&
         start_tunnel(tunnel, effective_settings, status.fingerprint, *server, tunnel_ended,
                      tunnel_exit_code, tunnel_ready, tunnel_failed)) {
@@ -634,6 +666,10 @@ int run_worker(std::string* error) {
             break;
         }
         const auto now = std::chrono::steady_clock::now();
+        if (now >= next_control_receipt) {
+            next_control_receipt = now + std::chrono::seconds(2);
+            publish_control_receipts();
+        }
         if (live_connections.enabled()) {
             std::string live_error;
             if (live_connections.tick(*server, &live_error)) {
@@ -727,6 +763,7 @@ int run_worker(std::string* error) {
         live_connections.publish_terminal(*server, &live_error);
     }
     server->stop();
+    publish_control_receipts();
     CloseHandle(stop);
     worker_event("worker.stopped");
     g_worker = nullptr;

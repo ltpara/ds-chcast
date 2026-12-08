@@ -489,6 +489,17 @@ std::string policy_ack_path_for(const std::string& settings_path) {
     return to_utf8(path.wstring());
 }
 
+std::string control_role_receipt_spool_path_for(const std::string& settings_path) {
+    if (settings_path.empty()) {
+        return {};
+    }
+    std::filesystem::path path = native_path(settings_path);
+    std::filesystem::path name = path.stem();
+    name += L".control-role-receipts";
+    path.replace_filename(name);
+    return to_utf8(path.wstring());
+}
+
 std::string wallpaper_state_path_for(const std::string& settings_path) {
     if (settings_path.empty()) {
         return {};
@@ -842,6 +853,7 @@ HostSettingsLoad load_host_settings(const std::string& path) {
             rejected.settings.recording_upload_queue = recording_upload_queue_path_for(path);
             rejected.settings.policy_state = policy_state_path_for(path);
             rejected.settings.policy_ack = policy_ack_path_for(path);
+            rejected.settings.control_role_receipt_spool = control_role_receipt_spool_path_for(path);
             rejected.settings.wallpaper_state = wallpaper_state_path_for(path);
             return rejected;
         }
@@ -853,6 +865,7 @@ HostSettingsLoad load_host_settings(const std::string& path) {
         missing.settings.recording_upload_queue = recording_upload_queue_path_for(path);
         missing.settings.policy_state = policy_state_path_for(path);
         missing.settings.policy_ack = policy_ack_path_for(path);
+        missing.settings.control_role_receipt_spool = control_role_receipt_spool_path_for(path);
         missing.settings.wallpaper_state = wallpaper_state_path_for(path);
         return missing;
     }
@@ -899,6 +912,7 @@ HostSettingsLoad parse_host_settings(const std::string& contents, const std::str
     result.settings.recording_upload_queue = recording_upload_queue_path_for(path);
     result.settings.policy_state = policy_state_path_for(path);
     result.settings.policy_ack = policy_ack_path_for(path);
+    result.settings.control_role_receipt_spool = control_role_receipt_spool_path_for(path);
     result.settings.wallpaper_state = wallpaper_state_path_for(path);
     result.existed = true;
     std::istringstream in(contents);

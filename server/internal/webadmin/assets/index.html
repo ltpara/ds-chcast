@@ -60,6 +60,7 @@
       <button type="button" id="tab-recordings" class="tab" data-tab="recordings" role="tab" aria-controls="panel-recordings" aria-selected="false" tabindex="-1">录制</button>
       <button type="button" id="tab-audit" class="tab" data-tab="audit" role="tab" aria-controls="panel-audit" aria-selected="false" tabindex="-1">审计</button>
       <button type="button" id="tab-roles" class="tab" data-tab="roles" role="tab" aria-controls="panel-roles" aria-selected="false" tabindex="-1">角色</button>
+      <button type="button" id="tab-control-roles" class="tab" data-tab="control-roles" role="tab" aria-controls="panel-control-roles" aria-selected="false" tabindex="-1">远控角色</button>
       <button type="button" id="tab-server" class="tab" data-tab="server" role="tab" aria-controls="panel-server" aria-selected="false" tabindex="-1">服务</button>
     </nav>
 
@@ -666,6 +667,69 @@
           </table>
         </div>
         <p id="role-binding-empty" class="muted hidden">还没有角色绑定</p>
+      </div>
+    </section>
+
+    <section id="panel-control-roles" class="panel-page" role="tabpanel" aria-labelledby="tab-control-roles" tabindex="0">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>远控能力角色</h2>
+          <button type="button" id="control-role-refresh">刷新</button>
+        </div>
+        <p class="muted">远控角色只限制连接能力，不授予连接权限。绑定按账号与受管设备生效；解除绑定会更新主机策略并保留设备端回执历史。</p>
+        <p id="control-role-note" class="muted"></p>
+        <div class="table-wrap"><table>
+          <thead><tr><th>ID</th><th>名称</th><th>继承</th><th>能力设置</th><th>更新时间</th><th class="actions-col">操作</th></tr></thead>
+          <tbody id="control-role-rows"></tbody>
+        </table></div>
+        <p id="control-role-empty" class="muted hidden">尚未创建远控能力角色。</p>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><h2 id="control-role-editor-title">新建远控角色</h2><button type="button" id="control-role-reset" class="ghost">清空</button></div>
+        <form id="control-role-form" class="dialog-stack" autocomplete="off">
+          <div class="grid-2">
+            <label>角色 ID<input id="control-role-id" required pattern="[A-Za-z0-9][A-Za-z0-9_.-]{0,63}" maxlength="64" spellcheck="false" placeholder="restricted-operator"></label>
+            <label>名称<input id="control-role-name" required maxlength="128" spellcheck="false"></label>
+          </div>
+          <label>说明<input id="control-role-description" maxlength="256" spellcheck="false"></label>
+          <label>父角色 ID（可留空）<input id="control-role-parent" maxlength="64" spellcheck="false"></label>
+          <label>能力设置 JSON<textarea id="control-role-settings" rows="5" spellcheck="false">{}</textarea></label>
+          <div class="dialog-actions"><button type="submit" id="control-role-save" class="primary">创建角色</button></div>
+        </form>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><h2>账号 × 设备绑定</h2></div>
+        <form id="control-role-binding-form" class="inline-form" autocomplete="off">
+          <label>范围<select id="control-role-binding-kind"><option value="user">单个账号</option><option value="group">账号组</option></select></label>
+          <label id="control-role-binding-user-label">账号用户名<input id="control-role-binding-username" required maxlength="64" spellcheck="false"></label>
+          <label id="control-role-binding-group-label" class="hidden">账号组 ID<input id="control-role-binding-group" maxlength="64" spellcheck="false"></label>
+          <label>受管设备 ID<input id="control-role-binding-peer" required pattern="[A-Za-z0-9][A-Za-z0-9_.-]{0,63}" maxlength="64" spellcheck="false"></label>
+          <label>远控角色<select id="control-role-binding-role" required></select></label>
+          <button type="submit" class="primary">绑定</button>
+        </form>
+        <p class="muted">设备必须已有受管设备策略。账号组绑定会动态覆盖当前成员；成员加入或移出会在同一数据库事务中更新设备角色策略。每条绑定都使用角色与绑定版本保护。</p>
+        <div class="table-wrap"><table>
+          <thead><tr><th>范围</th><th>账号 / 账号组</th><th>角色</th><th>设备</th><th>绑定版本</th><th>创建时间</th><th class="actions-col">操作</th></tr></thead>
+          <tbody id="control-role-binding-rows"></tbody>
+        </table></div>
+        <p id="control-role-binding-empty" class="muted hidden">尚无账号 × 设备绑定。</p>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><h2>主机回执历史</h2></div>
+        <form id="control-role-receipt-form" class="inline-form" autocomplete="off">
+          <label>设备 ID<input id="control-role-receipt-peer" required pattern="[A-Za-z0-9][A-Za-z0-9_.-]{0,63}" maxlength="64" spellcheck="false"></label>
+          <label>账号 Subject（可选）<input id="control-role-receipt-subject" maxlength="128" spellcheck="false"></label>
+          <button type="submit" id="control-role-receipt-query">查询最近回执</button>
+        </form>
+        <p class="muted">只有设备签名并由服务端持久确认的记录会显示。当前版本标记只表示回执绑定当前策略版本，不表示清理事务已归档。</p>
+        <div class="table-wrap"><table>
+          <thead><tr><th>上报时间</th><th>Subject</th><th>策略版本</th><th>状态</th><th>资源</th><th>来源摘要</th><th>回执摘要</th></tr></thead>
+          <tbody id="control-role-receipt-rows"></tbody>
+        </table></div>
+        <p id="control-role-receipt-empty" class="muted hidden">没有匹配的已确认回执。</p>
       </div>
     </section>
 

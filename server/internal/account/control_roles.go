@@ -41,9 +41,22 @@ type ControlRoleBinding struct {
 	RoleID    string    `json:"role_id"`
 	UserID    string    `json:"user_id"`
 	Username  string    `json:"username"`
+	GroupID   string    `json:"group_id,omitempty"`
 	PeerID    string    `json:"peer_id"`
 	CreatedAt time.Time `json:"created_at"`
 }
+
+type ControlRoleGroupBinding struct {
+	ID        string    `json:"id"`
+	Revision  string    `json:"revision"`
+	RoleID    string    `json:"role_id"`
+	GroupID   string    `json:"group_id"`
+	GroupName string    `json:"group_name"`
+	PeerID    string    `json:"peer_id"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+const maxControlRoleGroupBindings = 8192
 
 // ControlRoleSnapshot is scoped to an exact account/device and one database
 // snapshot. Neither Digest nor Generation is a signature or host receipt.
@@ -101,6 +114,24 @@ func applyControlRoles(db *sql.DB) error {
 	encoded := strings.Join(permissions, ",")
 	if _, err := db.Exec(`UPDATE admin_roles SET permissions=?,revision=? WHERE id=? AND builtin=1 AND permissions<>?`, encoded, revision, RoleAdmin, encoded); err != nil {
 		return err
+	}
+	return nil
+}
+
+func applyControlRoleGroupBindings(db *sql.DB) error {
+	for _, statement := range []string{
+		`CREATE TABLE IF NOT EXISTS control_role_group_bindings (
+			id TEXT PRIMARY KEY, revision TEXT NOT NULL,
+			role_id TEXT NOT NULL REFERENCES control_roles(id) ON DELETE RESTRICT,
+			group_id TEXT NOT NULL REFERENCES account_groups(id) ON DELETE CASCADE,
+			peer_id TEXT NOT NULL, created_at BIGINT NOT NULL,
+			UNIQUE(role_id,group_id,peer_id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS control_role_group_bindings_scope ON control_role_group_bindings(group_id,peer_id)`,
+	} {
+		if _, err := db.Exec(statement); err != nil {
+			return fmt.Errorf("create control role group binding schema: %w", err)
+		}
 	}
 	return nil
 }
@@ -176,6 +207,23 @@ func (s *Store) ListControlRoles() ([]ControlRole, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return readControlRoles(s.db)
+}
+
+// UserIDByUsername resolves the case-insensitive unique account name to its
+// stable identity without paging or substring matching the account directory.
+func (s *Store) UserIDByUsername(username string) (string, error) {
+	username = strings.TrimSpace(username)
+	if username == "" {
+		return "", ErrUnknownUser
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var userID string
+	err := s.db.QueryRow(`SELECT id FROM users WHERE username=?`, username).Scan(&userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrUnknownUser
+	}
+	return userID, err
 }
 
 func (s *Store) ControlRole(id string) (ControlRole, error) {
@@ -334,7 +382,8 @@ func (s *Store) DeleteControlRole(id, ifRevision string) error {
 	}
 	var dependencies int
 	if err := tx.QueryRow(`SELECT (SELECT COUNT(*) FROM control_roles WHERE parent_id=?) +
-		(SELECT COUNT(*) FROM control_role_bindings WHERE role_id=?)`, id, id).Scan(&dependencies); err != nil {
+		(SELECT COUNT(*) FROM control_role_bindings WHERE role_id=?) +
+		(SELECT COUNT(*) FROM control_role_group_bindings WHERE role_id=?)`, id, id, id).Scan(&dependencies); err != nil {
 		return err
 	}
 	if dependencies != 0 {
@@ -384,6 +433,98 @@ func (s *Store) ControlRoleBindings(userID, peerID string) ([]ControlRoleBinding
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return readControlRoleBindings(s.db, strings.TrimSpace(userID), strings.TrimSpace(peerID))
+}
+
+func readControlRoleGroupBindings(query controlRoleQuery, groupID, peerID string) ([]ControlRoleGroupBinding, error) {
+	statement := `SELECT b.id,b.revision,b.role_id,b.group_id,g.name,b.peer_id,b.created_at
+		FROM control_role_group_bindings b JOIN account_groups g ON g.id=b.group_id WHERE 1=1`
+	args := []any{}
+	if groupID != "" {
+		statement += ` AND b.group_id=?`
+		args = append(args, groupID)
+	}
+	if peerID != "" {
+		statement += ` AND b.peer_id=?`
+		args = append(args, peerID)
+	}
+	statement += ` ORDER BY b.id`
+	rows, err := query.Query(statement, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ControlRoleGroupBinding, 0)
+	for rows.Next() {
+		var binding ControlRoleGroupBinding
+		var created int64
+		if err := rows.Scan(&binding.ID, &binding.Revision, &binding.RoleID, &binding.GroupID, &binding.GroupName, &binding.PeerID, &created); err != nil {
+			return nil, err
+		}
+		binding.CreatedAt = timeFromMillis(created)
+		out = append(out, binding)
+		if len(out) > maxControlRoleGroupBindings {
+			return nil, ErrControlRoleQuota
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ControlRoleGroupBindings(groupID, peerID string) ([]ControlRoleGroupBinding, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return readControlRoleGroupBindings(s.db, strings.TrimSpace(groupID), strings.TrimSpace(peerID))
+}
+
+// readEffectiveControlRoleBindings expands account-group assignments to exact
+// user/device subjects in the same database snapshot. GroupID remains in each
+// binding proof so inherited authority records its source.
+func readEffectiveControlRoleBindings(query controlRoleQuery, userID, peerID string) ([]ControlRoleBinding, error) {
+	direct, err := readControlRoleBindings(query, userID, peerID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := query.Query(`SELECT b.id,b.revision,b.role_id,m.user_id,u.username,b.group_id,b.peer_id,b.created_at
+		FROM control_role_group_bindings b
+		JOIN account_group_members m ON m.group_id=b.group_id
+		JOIN users u ON u.id=m.user_id
+		WHERE (?='' OR m.user_id=?) AND (?='' OR b.peer_id=?)
+		ORDER BY b.peer_id,m.user_id,b.id`, userID, userID, peerID, peerID)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var binding ControlRoleBinding
+		var created int64
+		if err := rows.Scan(&binding.ID, &binding.Revision, &binding.RoleID, &binding.UserID, &binding.Username,
+			&binding.GroupID, &binding.PeerID, &created); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		binding.CreatedAt = timeFromMillis(created)
+		direct = append(direct, binding)
+		if len(direct) > maxControlRoleBindings+131072 {
+			rows.Close()
+			return nil, ErrControlRoleQuota
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	return direct, nil
+}
+
+func uniqueControlRoleIDs(bindings []ControlRoleBinding) []string {
+	seen := make(map[string]bool, len(bindings))
+	ids := make([]string, 0, len(bindings))
+	for _, binding := range bindings {
+		if !seen[binding.RoleID] {
+			seen[binding.RoleID] = true
+			ids = append(ids, binding.RoleID)
+		}
+	}
+	return ids
 }
 
 // BindControlRole binds on behalf of a direct Store caller; the audit record
@@ -525,6 +666,165 @@ func (s *Store) UnbindControlRoleBy(actor, id, ifRevision string) error {
 	return s.commitControlRoleMutation(tx)
 }
 
+// BindControlRoleGroupBy applies one role to every current and future member
+// of an account group on one managed device. Current members get durable
+// subject history in the same transaction; AddGroupMember extends that history
+// before committing a later membership change.
+func (s *Store) BindControlRoleGroupBy(actor, roleID, groupID, peerID, ifRoleRevision string) (ControlRoleGroupBinding, error) {
+	if ifRoleRevision == "" {
+		return ControlRoleGroupBinding{}, ErrControlRoleRevisionRequired
+	}
+	roleID, groupID, peerID = strings.TrimSpace(roleID), strings.TrimSpace(groupID), strings.TrimSpace(peerID)
+	if !registry.ValidID(roleID) || !registry.ValidID(groupID) || !registry.ValidID(peerID) {
+		return ControlRoleGroupBinding{}, fmt.Errorf("%w: group binding identity", controlrole.ErrInvalid)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.beginControlRoleMutation()
+	if err != nil {
+		return ControlRoleGroupBinding{}, err
+	}
+	defer tx.Rollback()
+	var roleRevision, groupName string
+	if err := tx.QueryRow(`SELECT revision FROM control_roles WHERE id=?`, roleID).Scan(&roleRevision); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ControlRoleGroupBinding{}, ErrUnknownControlRole
+		}
+		return ControlRoleGroupBinding{}, err
+	}
+	if roleRevision != ifRoleRevision {
+		return ControlRoleGroupBinding{}, ErrControlRoleRevisionConflict
+	}
+	if err := tx.QueryRow(`SELECT name FROM account_groups WHERE id=?`, groupID).Scan(&groupName); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ControlRoleGroupBinding{}, ErrUnknownAccountGroup
+		}
+		return ControlRoleGroupBinding{}, err
+	}
+	var managed int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM device_policies WHERE peer_id=?`, peerID).Scan(&managed); err != nil {
+		return ControlRoleGroupBinding{}, err
+	}
+	if managed == 0 {
+		return ControlRoleGroupBinding{}, fmt.Errorf("%w: %s", ErrControlRoleDeviceUnmanaged, peerID)
+	}
+	var count int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM control_role_group_bindings WHERE role_id=? AND group_id=? AND peer_id=?`, roleID, groupID, peerID).Scan(&count); err != nil {
+		return ControlRoleGroupBinding{}, err
+	}
+	if count != 0 {
+		return ControlRoleGroupBinding{}, ErrControlRoleBindingExists
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM control_role_group_bindings`).Scan(&count); err != nil {
+		return ControlRoleGroupBinding{}, err
+	}
+	if count >= maxControlRoleGroupBindings {
+		return ControlRoleGroupBinding{}, ErrControlRoleQuota
+	}
+	id, err := newRandomHex(16)
+	if err != nil {
+		return ControlRoleGroupBinding{}, err
+	}
+	revision, err := newRandomHex(16)
+	if err != nil {
+		return ControlRoleGroupBinding{}, err
+	}
+	binding := ControlRoleGroupBinding{ID: id, Revision: revision, RoleID: roleID, GroupID: groupID,
+		GroupName: groupName, PeerID: peerID, CreatedAt: timeFromMillis(unixMillis(s.now()))}
+	if _, err := tx.Exec(`INSERT INTO control_role_group_bindings(id,revision,role_id,group_id,peer_id,created_at) VALUES(?,?,?,?,?,?)`,
+		binding.ID, binding.Revision, binding.RoleID, binding.GroupID, binding.PeerID, unixMillis(binding.CreatedAt)); err != nil {
+		return ControlRoleGroupBinding{}, err
+	}
+	rows, err := tx.Query(`SELECT user_id FROM account_group_members WHERE group_id=? ORDER BY user_id`, groupID)
+	if err != nil {
+		return ControlRoleGroupBinding{}, err
+	}
+	users := []string{}
+	for rows.Next() {
+		var userID string
+		if err := rows.Scan(&userID); err != nil {
+			rows.Close()
+			return ControlRoleGroupBinding{}, err
+		}
+		users = append(users, userID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return ControlRoleGroupBinding{}, err
+	}
+	rows.Close()
+	for _, userID := range users {
+		if err := rememberControlRoleSubjectTx(tx, userID, peerID); err != nil {
+			return ControlRoleGroupBinding{}, err
+		}
+	}
+	if _, err := s.appendAuditTx(tx, AuditEvent{Username: actor, Action: AuditControlRoleBind, HostID: peerID, Success: true,
+		Detail: fmt.Sprintf("bound control role %s (revision %s) to account group %s (%s) on %s as binding %s revision %s",
+			roleID, roleRevision, groupID, groupName, peerID, binding.ID, binding.Revision)}); err != nil {
+		return ControlRoleGroupBinding{}, err
+	}
+	if err := s.commitControlRoleMutation(tx); err != nil {
+		return ControlRoleGroupBinding{}, err
+	}
+	return binding, nil
+}
+
+func (s *Store) UnbindControlRoleGroupBy(actor, id, ifRevision string) error {
+	if ifRevision == "" {
+		return ErrControlRoleRevisionRequired
+	}
+	id = strings.TrimSpace(id)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.beginControlRoleMutation()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var revision, roleID, groupID, peerID string
+	if err := tx.QueryRow(`SELECT revision,role_id,group_id,peer_id FROM control_role_group_bindings WHERE id=?`, id).
+		Scan(&revision, &roleID, &groupID, &peerID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrUnknownControlRoleBinding
+		}
+		return err
+	}
+	if revision != ifRevision {
+		return ErrControlRoleRevisionConflict
+	}
+	rows, err := tx.Query(`SELECT user_id FROM account_group_members WHERE group_id=? ORDER BY user_id`, groupID)
+	if err != nil {
+		return err
+	}
+	users := []string{}
+	for rows.Next() {
+		var userID string
+		if err := rows.Scan(&userID); err != nil {
+			rows.Close()
+			return err
+		}
+		users = append(users, userID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, userID := range users {
+		if err := rememberControlRoleSubjectTx(tx, userID, peerID); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`DELETE FROM control_role_group_bindings WHERE id=? AND revision=?`, id, ifRevision); err != nil {
+		return err
+	}
+	if _, err := s.appendAuditTx(tx, AuditEvent{Username: actor, Action: AuditControlRoleUnbind, HostID: peerID, Success: true,
+		Detail: fmt.Sprintf("unbound control role %s from account group %s on %s (binding %s revision %s)", roleID, groupID, peerID, id, revision)}); err != nil {
+		return err
+	}
+	return s.commitControlRoleMutation(tx)
+}
+
 // ResolveControlRoles reads generation, roles, subject and bindings from one
 // repeatable-read snapshot. The scoped digest prevents identical role graphs
 // from being cached across accounts/devices or binding incarnations.
@@ -573,14 +873,11 @@ func (s *Store) ResolveControlRoles(userID, peerID string, requested uint32, lim
 	if err != nil {
 		return ControlRoleSnapshot{}, err
 	}
-	snapshot.Bindings, err = readControlRoleBindings(tx, userID, peerID)
+	snapshot.Bindings, err = readEffectiveControlRoleBindings(tx, userID, peerID)
 	if err != nil {
 		return ControlRoleSnapshot{}, err
 	}
-	bound := []string{}
-	for _, binding := range snapshot.Bindings {
-		bound = append(bound, binding.RoleID)
-	}
+	bound := uniqueControlRoleIDs(snapshot.Bindings)
 	snapshot.Result, err = controlrole.Resolve(controlRoleGraph(roles), bound, requested, limits)
 	if err != nil {
 		return ControlRoleSnapshot{}, err

@@ -98,6 +98,71 @@ void main() {
     expect(authorization, isNull);
   });
 
+  test(
+    'control role receipt uses the signed-in account and parses status',
+    () async {
+      Uri? requested;
+      String? authorization;
+      server.listen((HttpRequest request) async {
+        requested = request.uri;
+        authorization = request.headers.value(HttpHeaders.authorizationHeader);
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(
+          jsonEncode(<String, Object?>{
+            'receipt': <String, Object?>{
+              'state': 'cleanup_pending',
+              'current': true,
+              'policy_serial': 19,
+              'sequence': 42,
+              'reported_at_ms': 1796800000000,
+              'resources': <Object?>[
+                <String, Object?>{'state': 'verified'},
+                <String, Object?>{'state': 'pending'},
+              ],
+            },
+          }),
+        );
+        await request.response.close();
+      });
+
+      final ControlRoleReceiptStatus? receipt =
+          await ServerApi.controlRoleReceipt(
+            settings,
+            'devbox',
+            accountToken: 'account-token',
+          );
+      expect(requested?.path, '/v1/account/hosts/devbox/control-role-receipt');
+      expect(authorization, 'Bearer account-token');
+      expect(receipt, isNotNull);
+      expect(receipt!.state, 'cleanup_pending');
+      expect(receipt.current, isTrue);
+      expect(receipt.policySerial, 19);
+      expect(receipt.sequence, 42);
+      expect(receipt.reportedAtMs, 1796800000000);
+      expect(receipt.resourceCount, 2);
+      expect(receipt.pendingResourceCount, 1);
+    },
+  );
+
+  test(
+    'control role receipt represents an account with no host receipt',
+    () async {
+      server.listen((HttpRequest request) async {
+        request.response.headers.contentType = ContentType.json;
+        request.response.write('{"receipt":null}');
+        await request.response.close();
+      });
+
+      final ControlRoleReceiptStatus? receipt =
+          await ServerApi.controlRoleReceipt(
+            settings,
+            'devbox',
+            accountToken: 'account-token',
+          );
+      expect(receipt, isNull);
+    },
+  );
+
   test('lookup with a client key returns the signed access ticket', () async {
     Uri? requested;
     String? authorization;

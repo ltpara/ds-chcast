@@ -6,6 +6,10 @@
 
 namespace chast {
 class HostSecurity;
+class ControlCleanupFileAdjudication;
+class ControlCleanupFileSourceRecovery;
+class ControlCleanupFileTreeRecovery;
+class ControlCleanupCoordinator;
 struct ControlCleanupAdjudicationRequest {
     std::shared_ptr<ControlCleanupJournal> journal;
     std::shared_ptr<const ControlCleanupRecoveryProducerSet> producers;
@@ -48,13 +52,34 @@ class ControlCleanupAdjudicationClaim {
     std::set<std::pair<std::string, uint64_t>> files_;
     // Only actual adjudication owners can publish an independently resolved
     // and closed child here. Original API evidence remains immutable.
-    std::map<std::pair<std::string, uint64_t>, std::vector<uint8_t>> resolved_resources_;
+    struct ResolvedResource {
+        std::string participant_session;
+        uint64_t participant_resource = 0;
+        std::string binding_session;
+        uint64_t binding_resource = 0;
+        uint8_t role = 0;
+        std::vector<uint8_t> proof;
+        bool operator==(const ResolvedResource&) const = default;
+    };
+    std::map<std::pair<std::string, uint64_t>, ResolvedResource> resolved_resources_;
+    bool record_resolved_resource(const std::string& source_session, uint64_t source_resource,
+        uint64_t participant_resource, const std::string& binding_session, uint64_t binding_resource,
+        uint8_t role, std::string* error);
+    bool record_exit_only_resources(std::string* error);
+    friend class ControlCleanupFileAdjudication;
+    friend class ControlCleanupFileSourceRecovery;
+    friend class ControlCleanupFileTreeRecovery;
+    friend class ControlCleanupCoordinator;
     ControlCleanupAdjudicationClaim() = default;
 public:
     static constexpr uint64_t resource_id = 64;
     ControlCleanupAdjudicationClaim(const ControlCleanupAdjudicationClaim&) = delete;
     ControlCleanupAdjudicationClaim& operator=(const ControlCleanupAdjudicationClaim&) = delete;
     bool current(HostSecurity&, int64_t now, std::string*) const;
+    // Atomically closes a whole adjudicated lineage only when every source
+    // effect has a terminal owner proof. Unknown effects and unresolved
+    // participants keep the fence in place.
+    bool finalize(HostSecurity&, int64_t now, std::string*);
     const ControlCleanupContext& owner() const { return grant_->owner(); }
     const ControlCleanupRecoveryLineage& lineage() const { return grant_->lineage(); }
     const std::shared_ptr<const ControlCleanupRecoveryLineage>& lineage_handle() const { return grant_->request_.producers->lineage(); }

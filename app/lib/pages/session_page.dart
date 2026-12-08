@@ -1764,6 +1764,94 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     unawaited(report().catchError((Object _) {}));
   }
 
+  Future<void> _viewControlRoleReceipt() async {
+    final AccountSession? account = await _activeAccount();
+    if (!mounted) return;
+    if (account == null) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(tr('请先登录账号'))));
+      return;
+    }
+    ControlRoleReceiptStatus? receipt;
+    try {
+      receipt = await ServerApi.controlRoleReceipt(
+        ServerSettings(url: account.server),
+        widget.target.hostId,
+        accountToken: account.token,
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            tr('远控清理状态暂时不可用：{error}', <String, Object?>{
+              'error': error.toString(),
+            }),
+          ),
+        ),
+      );
+      return;
+    }
+    if (!mounted) return;
+    final ControlRoleReceiptStatus? latest = receipt;
+    await showDialog<void>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        final String headline = latest == null
+            ? tr('设备尚未上报远控角色状态。')
+            : switch (latest.state) {
+                'complete' => tr('设备回报：清理已完成'),
+                'cleanup_pending' => tr(
+                  '设备回报：有 {count} 项资源待清理',
+                  <String, Object?>{'count': latest.pendingResourceCount},
+                ),
+                _ => tr('设备回报：会话仍在或尚无清理结果'),
+              };
+        final int verified = latest == null
+            ? 0
+            : latest.resourceCount - latest.pendingResourceCount;
+        return AlertDialog(
+          title: Text(tr('远控清理状态')),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(headline),
+              if (latest != null) ...<Widget>[
+                const SizedBox(height: 10),
+                Text(latest.current ? tr('当前策略版本匹配') : tr('回执对应的是旧策略版本')),
+                Text(
+                  tr('资源状态：{verified}/{total} 已确认', <String, Object?>{
+                    'verified': verified,
+                    'total': latest.resourceCount,
+                  }),
+                ),
+                Text(
+                  tr('回执序号：{sequence}，策略序号：{serial}', <String, Object?>{
+                    'sequence': latest.sequence,
+                    'serial': latest.policySerial,
+                  }),
+                ),
+              ],
+              const SizedBox(height: 12),
+              Text(
+                tr('这是设备最近的签名回执；不代表原始 journal 已归档。'),
+                style: Theme.of(dialogContext).textTheme.bodySmall,
+              ),
+            ],
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: Text(tr('关闭')),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
   /// Reuses the agent within an attempt. _reconnect retires it before starting
   /// the next attempt so addresses, tokens and path selection are refreshed.
   Future<TunnelConnection?> _ensureTunnel() async {
@@ -8056,6 +8144,10 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                         onRecordKeepChanged: _setRecordKeep,
                         onTogglePin: _togglePin,
                         onToggleStats: _toggleStats,
+                        onViewControlRoleReceipt:
+                            widget.target.viaServer && _account != null
+                            ? () => unawaited(_viewControlRoleReceipt())
+                            : null,
                         onToggleFullscreen: _toggleFullscreen,
                         onCollapse: _collapse,
                         onExpand: _expand,

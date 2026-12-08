@@ -151,6 +151,63 @@ class HostInfo {
   }
 }
 
+/// Latest durable Control Role receipt visible to the signed-in account for
+/// one managed host. This is a host report, not proof that its native journal
+/// has been archived.
+class ControlRoleReceiptStatus {
+  const ControlRoleReceiptStatus({
+    required this.state,
+    required this.current,
+    required this.policySerial,
+    required this.sequence,
+    required this.reportedAtMs,
+    required this.resourceCount,
+    required this.pendingResourceCount,
+  });
+
+  final String state;
+  final bool current;
+  final int policySerial;
+  final int sequence;
+  final int reportedAtMs;
+  final int resourceCount;
+  final int pendingResourceCount;
+
+  static ControlRoleReceiptStatus? fromJson(Object? value) {
+    if (value is! Map) {
+      throw ServerApiException(tr('连接服务返回了无效数据'));
+    }
+    final Object? rawReceipt = value['receipt'];
+    if (rawReceipt == null) return null;
+    if (rawReceipt is! Map) {
+      throw ServerApiException(tr('连接服务返回了无效数据'));
+    }
+    final String state = rawReceipt['state']?.toString().trim() ?? '';
+    final Object? rawResources = rawReceipt['resources'];
+    if (!const <String>{
+          'applied',
+          'cleanup_pending',
+          'complete',
+        }.contains(state) ||
+        rawResources is! List) {
+      throw ServerApiException(tr('连接服务返回了无效数据'));
+    }
+    int countState(String expected) => rawResources
+        .whereType<Map>()
+        .where((Map item) => item['state'] == expected)
+        .length;
+    return ControlRoleReceiptStatus(
+      state: state,
+      current: rawReceipt['current'] == true,
+      policySerial: (rawReceipt['policy_serial'] as num?)?.toInt() ?? 0,
+      sequence: (rawReceipt['sequence'] as num?)?.toInt() ?? 0,
+      reportedAtMs: (rawReceipt['reported_at_ms'] as num?)?.toInt() ?? 0,
+      resourceCount: rawResources.length,
+      pendingResourceCount: countState('pending'),
+    );
+  }
+}
+
 /// Server-side SoftwareUpdate equivalent: the newest viewer build and where
 /// the operator publishes it. An incomplete pair is ignored rather than shown
 /// as an unusable offer.
@@ -1483,6 +1540,39 @@ class ServerApi {
       throw ServerApiException(tr('连接服务返回了无效数据'));
     }
     return HostInfo.fromJson(decoded, id, clientPublicKey: clientPublicKey);
+  }
+
+  /// Returns the latest Control Role receipt for the authenticated account
+  /// and [hostId]. The server derives the subject from the bearer account, so
+  /// callers cannot request another account's receipt.
+  static Future<ControlRoleReceiptStatus?> controlRoleReceipt(
+    ServerSettings settings,
+    String hostId, {
+    required String accountToken,
+    Duration timeout = const Duration(seconds: 6),
+  }) async {
+    if (!settings.configured) {
+      throw ServerApiException(tr('未配置连接服务'));
+    }
+    final String id = hostId.trim();
+    if (id.isEmpty || accountToken.trim().isEmpty) {
+      throw ServerApiException(tr('设备 ID 或账号凭据为空'));
+    }
+    final Uri uri;
+    try {
+      uri = Uri.parse(
+        '${settings.url}/v1/account/hosts/${Uri.encodeComponent(id)}/control-role-receipt',
+      );
+    } on FormatException {
+      throw ServerApiException(tr('连接服务地址无效'));
+    }
+    final Object? decoded = await _getJson(
+      uri,
+      timeout,
+      key: settings.connectionKey,
+      accountToken: accountToken,
+    );
+    return ControlRoleReceiptStatus.fromJson(decoded);
   }
 
   /// One address-book presence refresh for [hostIds] in a single round trip.

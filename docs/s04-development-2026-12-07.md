@@ -15,8 +15,9 @@
 - [ ] 机器 producer/broker 接线，跨进程/SID、容量和再次崩溃覆盖。Windows service worker 已接入固定机器根和 producer factory；受限 broker、跨 SID 恢复及真实 SCM/SYSTEM 验收仍待。
 - [ ] 无检查点、旧版本、未知效果及确认丢失的明确处置。
 - [ ] 全部来源事务及恢复参加者终态、退役和归档约束。
-- [ ] 设备签名回执、服务端验签/持久确认/幂等与离线重试。
-- [ ] 账号组绑定、激活、求值来源及管理台/客户端 UI。
+- [x] 设备签名回执、服务端验签/持久确认/幂等与离线重试；设备回执状态管理台见本文末尾。
+- [x] 指定账号及账号组绑定、求值来源、Web 管理台角色/绑定/回执页和 Flutter 客户端状态展示。
+- [ ] 真实浏览器 UI 联测，以及服务端确认与原 journal 的原子关联、确认后的受控归档/压缩及 SYSTEM publisher ACL 实机验收。
 
 ## 当前工作
 
@@ -53,3 +54,49 @@
 最终验证：Windows Release 构建 `chast-control-cleanup-receive-recovery-test` 与 `chast-service` 成功；`--file-adjudication-tests` 全部通过；CTest `control_cleanup_adjudication` 与 `control_cleanup_file_adjudication` **2/2 通过（80.10 秒）**。构建中的既有 MSVC 默认库冲突警告仍存在，但没有新增编译错误。本轮仍未进行真实 SCM/SYSTEM、跨 logon SID、服务崩溃自动重启、注销/登录或物理剪贴板验收。
 
 本轮只完成 participant coordinator 的阶段性交付，不关闭 S04。receiver 的真实接收/发布 terminal proof、lifetime barrier 的独立原始退出证明、原事务最终 disposition/退役/归档、其他资源 participant、跨 SID 服务接管、签名回执确认和绑定/UI 继续按[未完成工作清单](unfinished-work-2026-12-07.md)推进。
+
+## CFO6 successor 来源恢复（2026-12-09）
+
+新增 [CFO6 文件来源 successor 恢复记录](control-role-file-source-recovery-2026-12-09.md)。`ControlCleanupFileSourceRecovery` 从 sealed source lineage 派生稳定 participant，使用后继 worker 的新 native owner 完成实际文件核验与关闭；来源组 proof 绑定原 CFO6 历史、关联来源资源、producer 退出观察和 native cleanup proof。跨 successor 重建可复用前代 terminal，而不重复 `AFI1` 文件检查。已确认效果记录为 `Verified`；未知 `Read` 则保留为 `Abandoned`/pending，恢复不会重放该读取或篡改原来源日志。
+
+Windows Release 重建 `chast-control-cleanup-receive-recovery-test` 和 `chast-service` 成功。专项 `--source-successor-tests` 两个场景通过；CTest `control_cleanup_file_adjudication` 与 `control_cleanup_source_host` **2/2（112.79 秒）**通过，`git diff --check` 通过。既有 MSVC `LNK4098` 警告仍存在。该阶段没有完成 source namespace/effect 全局裁决、原事务最终 disposition、其他 native resource、签名回执与服务端确认、跨 SID 的真实 SYSTEM/SCM 验收或绑定/UI；S04 整体仍未完成。
+
+## 路径式 ClipboardStaging 与系统 CF_HDROP 联测（2026-12-09）
+
+新增 [路径式暂存与系统剪贴板联测记录](control-role-file-tree-recovery-2026-12-08.md#2026-12-09-路径式-clipboardstaging-与系统-cf_hdrop-联测)。通过真实 HostServer/QUIC 上传进入持久 ClipboardStaging，调用生产 `write_clipboard_files` 发布系统 CF_HDROP，并从剪贴板提供的宽字符路径用 Windows 文件 API 打开和核对实际上传内容；清空剪贴板后确认 producer 收尾及各 staging participant 独立 Verified。Release `chast-host-control-test` 重建成功；`control_cleanup_file_adjudication`、`control_cleanup_source_host`、`control_cleanup_clipboard_staging_host` **3/3（115.26 秒）**通过，`git diff --check` 通过。该受控阶段联测补齐 path-based staging 与系统剪贴板的组合验证，不覆盖第三方应用互通、SYSTEM/SCM/跨 SID 或原事务最终处置；S04 仍未完成。
+
+## 原事务最终化协议阶段实现（2026-12-09）
+
+本轮增加持久 `AdjudicationFinalize` 事件：它对封存 lineage、原资源及恢复参加者生成 `CJF1` 摘要证明，日志重放时重新计算完整证明；只有整条 lineage 的每项资源已有原生 `Verified` 证明，或已绑定到精确恢复 participant 的 `CJR1` 证书，才会原子关闭原 session、当前 adjudication claim 和恢复 sessions。未知效果、`Abandoned` 资源或未登记的恢复 participant 仍阻止 finalization。恢复证书绑定 source、binding resource、participant、role 和 participant proof digest；`Transport/CTS1` 仅在 producer 已明确退出且原传输没有未决效果时，可由独立的退出观察 participant 结算。
+
+受控回归覆盖完整合成 lineage 最终化及重开重放、ClipboardStaging participant 证书重放，以及未解决 `Input/CIP2` 继续阻止事务关闭。Release `chast-control-cleanup-receive-recovery-test` 已有直接专项通过；CTest `control_cleanup_adjudication` 与 `control_cleanup_file_adjudication` **2/2（197.63 秒）**通过，生产 `chast-service` Release 重建成功。服务端签名回执相关 `go test ./internal/account ./internal/api ./internal/identity ./internal/controlrole` 通过，`git diff --check` 通过。构建仍报告既有 MSVC `LNK4098` 默认库冲突警告。
+
+这只是整事务协议和当前受支持资源类型的阶段实现，不等于所有来源已可最终化：CFO6 全局 source/effect 裁决、未知输入及其他 native resource recovery、真实 SYSTEM/SCM 与跨 SID 验收、主机签名回执上报/离线重试、确认后的归档，以及管理台/客户端完成状态闭环仍待完成。具体差距以[未完成工作清单](unfinished-work-2026-12-07.md)为准。
+
+## 原事务协调器结案与零副作用资源（2026-12-09）
+
+修复 `ControlCleanupCoordinator::adjudicate()` 对 ticket 的解码：`TicketRequest::signed_ticket` 包含 canonical envelope 与末尾 Ed25519 签名，decoder 只接收去掉签名后的 envelope；完整带签名字节继续原样交给 `HostSecurity` 做签名、持有证明、当前策略和 replay 验证。之前 coordinator 直接解码完整 signed ticket，会把合法 v2 control-role ticket 当作格式错误拒绝。
+
+当同一 claim 的 ClipboardStaging/file-tree 与 CFO6 source recovery 都 complete 时，coordinator retry 现在记录只依赖精确原 producer 退出观察的受支持资源并尝试原子 `AdjudicationFinalize`。`CNP1/CNE1` 仅适用于 exact `CIP1`、`CIP2` 和 kind byte 与资源一致的 `CSP1`，并要求原资源没有 effect sequence、intent、result、NotSubmitted、pending effect 或旧 terminal evidence。participant proof 绑定完整 source resource state digest 和精确 `CPE1`；重放的 `CJR1`/`CJF1` 验证会重新核验来源格式、零 effect 状态及 producer PID/创建时间/SID 退出观察。任何出现过 API intent 的 Input 或应用资源都不走该路径，未知结果仍保持原始 pending 并阻止结案。
+
+新增真实子进程 producer 回归：无副作用的 `CIP1`、未触发 API 的 `CIP2` 与 `CSP1` 形成独立 participant/certificate，原事务在树/source 阶段均 complete 后自动结案并成功重放；带未知 Input intent 的同一来源在 producer 退出后仍保持原字节和 pending 状态。Release `chast-control-cleanup-receive-recovery-test` 与 `chast-service` 构建成功；CTest `control_cleanup_adjudication`、`control_cleanup_file_adjudication` **2/2（198.66 秒）**通过，`git diff --check` 通过。MSVC 仍报告已有 `LNK4098` 默认库冲突警告。
+
+这关闭了受支持 file-tree/source 场景里的 coordinator 自动结案和严格零副作用 participant 缺口。其他原生资源的实际系统恢复、CFO6 全局 namespace/effect 处置、真实 SYSTEM/SCM/跨 SID 服务接管、设备签名回执上报及服务端确认后归档、管理台/客户端 UI 和真实外部应用互通仍未完成；S04 整体仍未完成。
+
+## 设备回执确认消费与 spool 容量（2026-12-09）
+
+Go agent 上传原生回执后，现在要求成功响应回显相同的 subject、revision、policy serial、runtime、sequence、source head、state 和规范回执摘要；空响应、损坏响应或不同摘要都保留快照并进入重试，只有与已签名快照完全匹配的服务端持久记录确认才删除本地 JSON。新增回归覆盖服务端不可用、HTTP 200 但摘要错误、正确确认、确认后本地删除失败时重放的幂等路径。Windows publisher 的容量扫描现在把中断留下的 `.tmp` 和其他常规文件一并计入 4,096 文件/64 MiB 边界，防止未完成 staging 文件绕过配额；超限时保留来源 journal 并拒绝新发布。
+
+验证：`go test ./internal/agent ./cmd/chast-tunnel` 全包通过；Release `chast-control-cleanup-receive-recovery-test` 与 `chast-service` 构建成功，`--adjudication-tests` 通过，`git diff --check` 通过。既有 MSVC `LNK4098` 警告仍在。publisher 的 protected-directory 写入需要 SYSTEM/提升管理员 ACL；当前测试令牌未提升，因此没有把本地非特权运行冒充成 publisher 文件 ACL 验收。服务端确认后的原 journal 归档/压缩协议、真实 SCM/SYSTEM/跨 SID、其他资源恢复和管理台/客户端回执状态仍未完成，S04 仍未完成。
+
+## 账号组绑定、回执历史与管理台（2026-12-09）
+
+新增 [Control Role 管理台、账号组绑定与回执历史记录](control-role-management-ui-2026-12-09.md)。账号绑定扩展为指定账号×设备和账号组×设备两种来源，组成员加入会在同一事务登记 subject 并刷新主机完整策略；成员加入/移除、组删除及绑定增删都会刷新主机完整策略；角色能力既可 enable 也可 disable，因此不能假定解绑总会收窄权限，策略刷新失败时变更回滚。新增组绑定 migration v38、权限保护的 binding CRUD 与设备/subject 回执历史读取 API。管理台新增远控角色页，支持角色定义编辑、两种范围的绑定维护及按设备查看回执资源明细。回执的“当前策略版本”明确只代表 serial/revision 匹配，不表示事务已归档。
+
+验证：SQLite/PostgreSQL 账号组绑定、成员变化、绑定权限和回执历史定向用例通过；最终 `go test ./...` 全部通过（account 47.734 秒、API 78.080 秒、agent 141.518 秒，其他 Go 包均通过），Node `--check` 和 `git diff --check` 通过。真实浏览器 UI 自动化、Flutter 客户端回执展示、回执与原 journal 归档的原子关联、其他 native resource、CFO6 全局 source/effect 裁决，以及 SCM/SYSTEM/跨 SID 验收仍未完成，S04 整体仍未完成。
+
+## Flutter 账号自助回执状态（2026-12-09）
+
+新增账号登录态读取接口 `GET /v1/account/hosts/{peer}/control-role-receipt`。服务端从 bearer account session 派生 subject，只返回该账号在指定受管设备上的最新回执；没有回执时返回空值，不能通过请求参数读取其他账号的回执。Flutter 远控工具栏仅在服务端托管且账号已登录的会话显示“远控清理状态”入口，弹窗显示设备回执状态、当前策略版本是否匹配、已确认/待确认资源数与序号，并说明回执不代表原始 journal 已归档。
+
+验证：`go test ./internal/api -count=1` 通过；`flutter analyze --no-pub` 无问题；`flutter test test/server_api_test.dart` **120 项通过**，`flutter test test/l10n_test.dart` **7 项通过**。这些是账号自助 API 和 Flutter 定向验证，不代表真实浏览器联测、服务端确认与原 journal 的归档闭环、其他 native resource 或真实 SYSTEM/SCM/跨 SID 验收已完成。S04 整体仍未完成。

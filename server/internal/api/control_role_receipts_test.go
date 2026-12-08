@@ -87,4 +87,59 @@ func TestControlRoleReceiptDeviceSignatureAndOriginalState(t *testing.T) {
 			t.Fatal("duplicate changed durable acknowledgment")
 		}
 	}
+	if status, raw := request(t, http.MethodGet, s.URL+"/v1/control-role-receipts?peer_id="+host, "", testutil.ServerKey); status != http.StatusOK {
+		t.Fatalf("list persisted receipts: %d %s", status, raw)
+	} else {
+		var listed struct {
+			Receipts []account.ControlRoleReceipt `json:"receipts"`
+		}
+		if err := json.Unmarshal(raw, &listed); err != nil {
+			t.Fatal(err)
+		}
+		if len(listed.Receipts) != 1 || listed.Receipts[0].Digest != first.Digest || !listed.Receipts[0].Current || listed.Receipts[0].State != "cleanup_pending" {
+			t.Fatalf("listed receipt history: %+v", listed)
+		}
+	}
+	if status, raw := request(t, http.MethodGet, s.URL+"/v1/control-role-receipts", "", testutil.ServerKey); status != http.StatusBadRequest {
+		t.Fatalf("unbounded receipt query accepted: %d %s", status, raw)
+	}
+
+	// Ordinary account sessions can inspect only their own latest receipt for
+	// a known host; the operator history endpoint above stays permission-gated.
+	aliceToken := login(t, s.URL, "alice", "correct horse").Token
+	bob, err := s.Accounts.CreateUser("bob", "correct horse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = bob
+	if status, raw := request(t, http.MethodGet, s.URL+"/v1/account/hosts/"+host+"/control-role-receipt", "", aliceToken); status != http.StatusOK {
+		t.Fatalf("account receipt status: %d %s", status, raw)
+	} else {
+		var own struct {
+			Receipt *account.ControlRoleReceipt `json:"receipt"`
+		}
+		if err := json.Unmarshal(raw, &own); err != nil {
+			t.Fatal(err)
+		}
+		if own.Receipt == nil || own.Receipt.Digest != first.Digest || own.Receipt.Subject != alice.ID {
+			t.Fatalf("account did not receive its own latest receipt: %+v", own)
+		}
+	}
+	bobToken := login(t, s.URL, "bob", "correct horse").Token
+	if status, raw := request(t, http.MethodGet, s.URL+"/v1/account/hosts/"+host+"/control-role-receipt", "", bobToken); status != http.StatusOK {
+		t.Fatalf("other account receipt status: %d %s", status, raw)
+	} else {
+		var other struct {
+			Receipt *account.ControlRoleReceipt `json:"receipt"`
+		}
+		if err := json.Unmarshal(raw, &other); err != nil {
+			t.Fatal(err)
+		}
+		if other.Receipt != nil {
+			t.Fatalf("account receipt endpoint exposed another subject: %+v", other.Receipt)
+		}
+	}
+	if status, raw := request(t, http.MethodGet, s.URL+"/v1/account/hosts/"+host+"/control-role-receipt", "", testutil.ServerKey); status != http.StatusForbidden {
+		t.Fatalf("server key was accepted as an account session: %d %s", status, raw)
+	}
 }

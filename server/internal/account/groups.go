@@ -320,7 +320,7 @@ func (s *Store) DeleteAccountGroupWithRevocations(groupID string) ([]RevokedTarg
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tx, err := s.db.Begin()
+	tx, err := s.beginControlRoleMutation()
 	if err != nil {
 		return nil, fmt.Errorf("account store %s: begin group delete: %w", s.path, err)
 	}
@@ -352,6 +352,9 @@ func (s *Store) DeleteAccountGroupWithRevocations(groupID string) ([]RevokedTarg
 	); err != nil {
 		return nil, fmt.Errorf("account store %s: delete group policy assignments: %w", s.path, err)
 	}
+	if _, err := tx.Exec(`DELETE FROM control_role_group_bindings WHERE group_id=?`, groupID); err != nil {
+		return nil, fmt.Errorf("account store %s: delete group control role bindings: %w", s.path, err)
+	}
 	res, err := tx.Exec(`DELETE FROM account_groups WHERE id = ?`, groupID)
 	if err != nil {
 		return nil, fmt.Errorf("account store %s: delete group: %w", s.path, err)
@@ -363,7 +366,7 @@ func (s *Store) DeleteAccountGroupWithRevocations(groupID string) ([]RevokedTarg
 	if affected == 0 {
 		return nil, ErrUnknownAccountGroup
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitControlRoleMutation(tx); err != nil {
 		return nil, fmt.Errorf("account store %s: commit group delete: %w", s.path, err)
 	}
 	s.invalidatePolicyReconcileLocked()
@@ -460,7 +463,7 @@ func (s *Store) AddGroupMember(groupID, username, role string) (GroupMember, err
 		return GroupMember{}, fmt.Errorf("account store %s: find group member: %w", s.path, err)
 	}
 	created := s.now().UTC()
-	tx, err := s.db.Begin()
+	tx, err := s.beginControlRoleMutation()
 	if err != nil {
 		return GroupMember{}, fmt.Errorf("account store %s: begin group member add: %w", s.path, err)
 	}
@@ -498,7 +501,30 @@ func (s *Store) AddGroupMember(groupID, username, role string) (GroupMember, err
 		}
 		return GroupMember{}, fmt.Errorf("account store %s: add group member: %w", s.path, err)
 	}
-	if err := tx.Commit(); err != nil {
+	rows, err := tx.Query(`SELECT DISTINCT peer_id FROM control_role_group_bindings WHERE group_id=? ORDER BY peer_id`, groupID)
+	if err != nil {
+		return GroupMember{}, err
+	}
+	peers := []string{}
+	for rows.Next() {
+		var peerID string
+		if err := rows.Scan(&peerID); err != nil {
+			rows.Close()
+			return GroupMember{}, err
+		}
+		peers = append(peers, peerID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return GroupMember{}, err
+	}
+	rows.Close()
+	for _, peerID := range peers {
+		if err := rememberControlRoleSubjectTx(tx, userID, peerID); err != nil {
+			return GroupMember{}, err
+		}
+	}
+	if err := s.commitControlRoleMutation(tx); err != nil {
 		return GroupMember{}, fmt.Errorf("account store %s: commit group member add: %w", s.path, err)
 	}
 	return GroupMember{UserID: userID, Username: display, Role: role, CreatedAt: created}, nil
@@ -587,7 +613,7 @@ func (s *Store) RemoveGroupMember(groupID, username string) error {
 	username = strings.TrimSpace(username)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tx, err := s.db.Begin()
+	tx, err := s.beginControlRoleMutation()
 	if err != nil {
 		return fmt.Errorf("account store %s: begin group member remove: %w", s.path, err)
 	}
@@ -624,7 +650,7 @@ func (s *Store) RemoveGroupMember(groupID, username string) error {
 	); err != nil {
 		return fmt.Errorf("account store %s: remove group member: %w", s.path, err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitControlRoleMutation(tx); err != nil {
 		return fmt.Errorf("account store %s: commit group member remove: %w", s.path, err)
 	}
 	return nil

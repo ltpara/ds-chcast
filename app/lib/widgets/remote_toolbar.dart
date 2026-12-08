@@ -169,6 +169,7 @@ class RemoteToolbar extends StatelessWidget {
     this.onRecordKeepChanged,
     required this.onTogglePin,
     required this.onToggleStats,
+    this.onViewControlRoleReceipt,
     required this.onToggleFullscreen,
     required this.onCollapse,
     required this.onExpand,
@@ -394,6 +395,7 @@ class RemoteToolbar extends StatelessWidget {
   final ValueChanged<int>? onRecordKeepChanged;
   final VoidCallback onTogglePin;
   final VoidCallback onToggleStats;
+  final VoidCallback? onViewControlRoleReceipt;
   final VoidCallback onToggleFullscreen;
   final VoidCallback onCollapse;
   final VoidCallback onExpand;
@@ -1254,6 +1256,12 @@ class RemoteToolbar extends StatelessWidget {
                 active: statsVisible,
                 onTap: onToggleStats,
               ),
+              if (onViewControlRoleReceipt != null)
+                _BarButton(
+                  icon: Icons.verified_user_outlined,
+                  tooltip: tr('远控清理状态'),
+                  onTap: onViewControlRoleReceipt!,
+                ),
               const _BarSeparator(),
               _BarButton(
                 icon: fullscreen

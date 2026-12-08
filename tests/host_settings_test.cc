@@ -977,6 +977,11 @@ void test_audit_spool(const std::filesystem::path& dir) {
           "the policy acknowledgement sits next to the settings file");
     check(chast::policy_ack_path_for("").empty(),
           "an empty settings path has no policy acknowledgement");
+    const std::string receipt_spool = (folder / L"host.control-role-receipts").string();
+    check(chast::control_role_receipt_spool_path_for(settings_path) == receipt_spool,
+          "control-role receipts use a distinct spool directory beside machine settings");
+    check(chast::control_role_receipt_spool_path_for("").empty(),
+          "an empty settings path has no control-role receipt spool");
     const std::string wallpaper_path = (folder / L"host.wallpaper").string();
     check(chast::wallpaper_state_path_for(settings_path) == wallpaper_path,
           "the wallpaper backup sits next to the settings file");
@@ -987,6 +992,8 @@ void test_audit_spool(const std::filesystem::path& dir) {
     check(loaded.settings.audit_spool == derived, "loading derives the spool path");
     check(loaded.settings.policy_state == policy_path, "loading derives the policy cache path");
     check(loaded.settings.policy_ack == ack_path, "loading derives the acknowledgement path");
+    check(loaded.settings.control_role_receipt_spool == receipt_spool,
+          "loading derives the control-role receipt spool path");
     check(loaded.settings.wallpaper_state == wallpaper_path,
           "loading derives the wallpaper backup path");
 

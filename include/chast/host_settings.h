@@ -322,6 +322,10 @@ struct HostSettings {
     // back by chast-tunnel to sign the server receipt. Derived from the
     // settings path as <stem>.policy-ack.json; not stored in host.ini.
     std::string policy_ack;
+    // Protected directory of immutable native control-role receipt snapshots
+    // shared with chast-tunnel. Derived from the machine settings path and
+    // never serialized into host.ini.
+    std::string control_role_receipt_spool;
     // Backup written just before the wallpaper is removed, restored when the
     // session ends or on the next host start after a crash. Derived from the
     // settings path as <stem>.wallpaper; not stored in host.ini.
@@ -443,6 +447,7 @@ std::string policy_state_path_for(const std::string& settings_path);
 // Written by the host and read by chast-tunnel; empty for an empty settings
 // path.
 std::string policy_ack_path_for(const std::string& settings_path);
+std::string control_role_receipt_spool_path_for(const std::string& settings_path);
 // Wallpaper backup next to a settings file: <dir>/<stem>.wallpaper. Empty for
 // an empty settings path.
 std::string wallpaper_state_path_for(const std::string& settings_path);

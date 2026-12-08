@@ -1,4 +1,6 @@
 #include "chast/control_cleanup_file_tree_recovery.h"
+#include "chast/control_cleanup_directory_borrow.h"
+#include "chast/control_cleanup_receive.h"
 #include "chast/control_cleanup_receive_history.h"
 #include "chast/host_security.h"
 #include <openssl/sha.h>
@@ -55,6 +57,73 @@ bool read_blob(const Bytes& value, size_t& offset, Bytes& blob_value) {
     blob_value.assign(value.begin() + offset, value.begin() + offset + length); offset += length;
     return true;
 }
+struct BorrowReader {
+    const Bytes& bytes;
+    size_t at = 0;
+    bool good = true;
+    uint64_t number(unsigned width) {
+        if (!good || width > bytes.size() - at) { good = false; return 0; }
+        uint64_t value = 0;
+        for (unsigned i = 0; i != width; ++i) value |= uint64_t(bytes[at++]) << (8 * i);
+        return value;
+    }
+    std::string text16() {
+        const auto size = number(2);
+        if (!good || size > bytes.size() - at) { good = false; return {}; }
+        std::string value(bytes.begin() + at, bytes.begin() + at + static_cast<size_t>(size));
+        at += static_cast<size_t>(size);
+        return value;
+    }
+    bool done() const { return good && at == bytes.size(); }
+};
+bool decode_directory_borrow_preparation(const Bytes& preparation, DirectoryBorrowBinding& binding) {
+    if (preparation.size() < 6 || !tag(preparation, "CLP1")) return false;
+    size_t offset = 4;
+    const auto size = uint64_t(preparation[offset]) | (uint64_t(preparation[offset + 1]) << 8);
+    // CLP1 stores the CLN1 length as a little-endian uint16.
+    offset += 2;
+    if (size != preparation.size() - offset) return false;
+    Bytes encoded(preparation.begin() + offset, preparation.end());
+    if (!tag(encoded, "CLN1")) return false;
+    BorrowReader r{encoded, 4};
+    binding.resource = r.number(8); binding.object = r.text16();
+    binding.parent_resource = r.number(8); binding.parent_object = r.text16();
+    binding.child.resource = r.number(8); binding.child.object = r.text16();
+    binding.child.kind = static_cast<DirectoryChildKind>(r.number(1));
+    binding.process.pid = static_cast<uint32_t>(r.number(4));
+    binding.process.session = static_cast<uint32_t>(r.number(4));
+    binding.process.created = r.number(8); binding.process.sid = r.text16();
+    binding.root.handle = r.number(8); binding.root.identity.volume = r.number(8);
+    for (auto& byte : binding.root.identity.file_id) byte = static_cast<uint8_t>(r.number(1));
+    binding.root.identity.created = r.number(8);
+    binding.root.identity.attributes = static_cast<uint32_t>(r.number(4));
+    binding.root.identity.links = static_cast<uint32_t>(r.number(4));
+    const auto path_size = r.number(2);
+    if (!r.good || path_size > (encoded.size() - r.at) / 2 || path_size * 2 != encoded.size() - r.at) return false;
+    binding.path.clear(); binding.path.reserve(static_cast<size_t>(path_size));
+    for (uint64_t i = 0; i != path_size; ++i) binding.path.push_back(static_cast<wchar_t>(r.number(2)));
+    Bytes canonical;
+    return r.done() && encode_directory_borrow_binding(binding, canonical, nullptr) && canonical == encoded;
+}
+bool decode_receive_preparation(const Bytes& preparation, FileReceiveBinding& binding) {
+    if (preparation.size() < 4 || !tag(preparation, "CRP2")) return false;
+    const Bytes encoded(preparation.begin() + 4, preparation.end());
+    if (!tag(encoded, "CRB2")) return false;
+    BorrowReader r{encoded, 4};
+    binding.resource = r.number(8); binding.object = r.text16();
+    binding.file_resource = r.number(8); binding.file_object = r.text16();
+    binding.offer.transfer_id = static_cast<uint32_t>(r.number(4)); binding.offer.generation = r.text16();
+    binding.offer.size = r.number(8);
+    for (auto& byte : binding.offer.digest) byte = static_cast<uint8_t>(r.number(1));
+    const auto leaf_size = r.number(2);
+    if (!r.good || leaf_size > (encoded.size() - r.at) / 2) return false;
+    binding.offer.final_leaf.clear(); binding.offer.final_leaf.reserve(static_cast<size_t>(leaf_size));
+    for (uint64_t i = 0; i != leaf_size; ++i) binding.offer.final_leaf.push_back(static_cast<wchar_t>(r.number(2)));
+    binding.barrier.resource = r.number(8); binding.barrier.object = r.text16();
+    if (r.at < encoded.size()) binding.sidecar_required = r.number(1) == 1;
+    Bytes canonical;
+    return r.done() && encode_file_receive_binding(binding, canonical, nullptr) && canonical == encoded;
+}
 uint64_t u64_at(const Bytes& value, size_t offset) {
     uint64_t result = 0;
     for (unsigned index = 0; index < 8; ++index) result |= uint64_t(value[offset + index]) << (8 * index);
@@ -81,7 +150,10 @@ Bytes exit_observation(const ControlCleanupProducerExit& exit) {
 bool same_terminal_except_exit_observation(const Bytes& prior, const Bytes& expected,
     const ControlCleanupRecoveryLineage& lineage) {
     if (prior == expected) return true;
-    if ((tag5(prior, "CTRE4") && tag5(expected, "CTRE4")) || (tag(prior, "CTE4") && tag(expected, "CTE4"))) return false;
+    if ((tag5(prior, "CTRE4") && tag5(expected, "CTRE4")) ||
+        (tag(prior, "CTE4") && tag(expected, "CTE4")) ||
+        ((tag(prior, "CTE5") || tag(prior, "CTE6")) &&
+            (tag(expected, "CTE5") || tag(expected, "CTE6")) && prior[3] != expected[3])) return false;
     if (tag5(prior, "CTRE5") && tag5(expected, "CTRE5")) {
         if (prior.size() < 5 + 8 + 4 + 4 + 4 + 8 + 4 + 45 || expected.size() < 5 + 8 + 4 + 4 + 4 + 8 + 4 + 45) return false;
         const size_t text_at = 5 + 8;
@@ -101,7 +173,8 @@ bool same_terminal_except_exit_observation(const Bytes& prior, const Bytes& expe
             std::equal(prior.begin() + prior_at, prior.end(), expected.begin() + expected_at) &&
             prior.size() - prior_at == expected.size() - expected_at;
     }
-    if (tag(prior, "CTE5") && tag(expected, "CTE5")) {
+    if (((tag(prior, "CTE5") && tag(expected, "CTE5")) ||
+         (tag(prior, "CTE6") && tag(expected, "CTE6")))) {
         constexpr size_t exits_at = 4 + 8 + 32 + 32;
         if (prior.size() < exits_at + 4 || expected.size() < exits_at + 4 ||
             u32_at(prior, exits_at) == 0 || u32_at(prior, exits_at) > u32_at(expected, exits_at) ||
@@ -195,8 +268,80 @@ struct ControlCleanupFileTreeRecovery::Impl {
             return slot.source_resource == id && slot.resolved && slot.terminal;
         });
     }
+    bool native_member_matches(const Slot& candidate, const CleanupBarrierMember& member) const {
+        if ((candidate.type != Slot::Type::File && candidate.type != Slot::Type::Directory) ||
+            candidate.source_resource != member.resource || !candidate.history ||
+            candidate.history->preparation().object_id != member.object) return false;
+        return (member.kind == CleanupBarrierMemberKind::File && candidate.type == Slot::Type::File) ||
+            (member.kind == CleanupBarrierMemberKind::Directory && candidate.type == Slot::Type::Directory);
+    }
+    bool receive_barrier_ref(const Slot& candidate, CleanupBarrierRef& reference, std::string* error) const {
+        if (candidate.receive) {
+            reference = candidate.receive->checkpoint().binding.barrier;
+            return true;
+        }
+        const auto history = claim->lineage().source()->resource_history(
+            claim->lineage().original().context.session_id, candidate.source_resource, error);
+        FileReceiveBinding binding;
+        if (!history || !decode_receive_preparation(history->resource().prepared, binding))
+            return fail(error, "receiver preparation cannot be attributed to an exact barrier generation");
+        reference = binding.barrier;
+        return true;
+    }
+    bool barrier_dependencies(const ControlCleanupBarrierHistory& barrier, std::vector<const Slot*>& result,
+        std::string* error) const {
+        result.clear();
+        std::set<uint64_t> participant_ids;
+        for (const auto& member : barrier.members()) {
+            if (member.kind != CleanupBarrierMemberKind::File && member.kind != CleanupBarrierMemberKind::Directory)
+                return fail(error, "ClipboardStaging barrier has a member kind outside its file tree coordinator");
+            const Slot* match = nullptr;
+            for (const auto& candidate : slots) if (native_member_matches(candidate, member)) {
+                if (match) return fail(error, "lifetime barrier member maps to multiple native participants");
+                match = &candidate;
+            }
+            if (!match) return fail(error, "lifetime barrier member has no exact native file/directory participant");
+            if (participant_ids.insert(match->participant_resource).second) result.push_back(match);
+        }
+        for (const auto& candidate : slots) {
+            bool related = false;
+            if (candidate.type == Slot::Type::Receive) {
+                CleanupBarrierRef reference;
+                if (!receive_barrier_ref(candidate, reference, error)) return false;
+                related = reference == barrier.reference();
+            } else if (candidate.type == Slot::Type::Borrow) {
+                if (!candidate.logical_history)
+                    return fail(error, "a parent borrow lacks immutable preparation for barrier attribution");
+                DirectoryBorrowBinding binding;
+                if (!decode_directory_borrow_preparation(candidate.logical_history->resource().prepared, binding))
+                    return fail(error, "a parent borrow has malformed canonical preparation for barrier attribution");
+                related = std::any_of(barrier.members().begin(), barrier.members().end(), [&](const auto& member) {
+                    return member.kind == CleanupBarrierMemberKind::Directory &&
+                        member.resource == binding.parent_resource && member.object == binding.parent_object;
+                });
+            }
+            if (related && participant_ids.insert(candidate.participant_resource).second) result.push_back(&candidate);
+        }
+        std::sort(result.begin(), result.end(), [](const Slot* left, const Slot* right) {
+            if (left->source_resource != right->source_resource) return left->source_resource < right->source_resource;
+            return left->participant_resource < right->participant_resource;
+        });
+        return true;
+    }
+    bool slot_terminal_evidence(const Slot& slot, Bytes& evidence, std::string* error) const {
+        if (slot.native) {
+            evidence = slot.native->evidence();
+            return !evidence.empty();
+        }
+        const auto saved = current_resource(slot.participant_resource);
+        if (!saved || saved->disposition != ControlCleanupDisposition::Verified || saved->retirement_evidence.empty())
+            return fail(error, "logical barrier child has no durable verified terminal proof");
+        evidence = saved->retirement_evidence;
+        return true;
+    }
     bool validate_predecessor_logical_terminal(uint64_t participant, const Bytes& preparation,
-        const Bytes& proof, const Bytes& legacy, Bytes* inherited_terminal, std::string* error) const {
+        const Bytes& proof, const Bytes& legacy, Bytes* inherited_terminal, std::string* error,
+        const Bytes* alternate = nullptr) const {
         for (const auto* prior : claim->lineage().sessions()) {
             for (const auto& resource : prior->resources) {
                 if (resource.id != participant) continue;
@@ -204,7 +349,8 @@ struct ControlCleanupFileTreeRecovery::Impl {
                     return fail(error, "predecessor logical participant preparation conflicts with the sealed source");
                 if (resource.disposition == ControlCleanupDisposition::Verified) {
                     if (!same_terminal_except_exit_observation(resource.retirement_evidence, proof, claim->lineage()) &&
-                        !same_terminal_except_exit_observation(resource.retirement_evidence, legacy, claim->lineage()))
+                        !same_terminal_except_exit_observation(resource.retirement_evidence, legacy, claim->lineage()) &&
+                        (!alternate || !same_terminal_except_exit_observation(resource.retirement_evidence, *alternate, claim->lineage())))
                         return fail(error, "predecessor logical terminal proof conflicts with its exact source and child evidence");
                     if (inherited_terminal) *inherited_terminal = resource.retirement_evidence;
                 } else if (resource.disposition != ControlCleanupDisposition::Open || resource.effect_sequence ||
@@ -328,6 +474,11 @@ struct ControlCleanupFileTreeRecovery::Impl {
                 slot.error = history_error.empty() ? "lifetime barrier registrations are incomplete" : history_error;
                 return false;
             }
+            std::vector<const Slot*> children;
+            if (!barrier_dependencies(*barrier, children, error)) {
+                slot.error = error && !error->empty() ? *error : "lifetime barrier members cannot be attributed to this generation";
+                return false;
+            }
             const auto& exits = claim->producer_observation().exits();
             bool exits_valid = exits.size() == claim->lineage().sessions().size();
             for (size_t index = 0; exits_valid && index < exits.size(); ++index) {
@@ -342,14 +493,11 @@ struct ControlCleanupFileTreeRecovery::Impl {
                 slot.error = "lifetime barrier recovery lacks an independent exact producer exit proof";
                 return false;
             }
-            const bool children_done = std::all_of(slots.begin(), slots.end(), [&](const auto& child) {
-                if (&child == &slot) return true;
-                if (child.type != Slot::Type::File && child.type != Slot::Type::Directory && child.type != Slot::Type::Receive && child.type != Slot::Type::Borrow)
-                    return true;
-                return child.terminal && child.resolved;
+            const bool children_done = std::all_of(children.begin(), children.end(), [](const auto* child) {
+                return child->terminal && child->resolved;
             });
             if (!children_done) {
-                slot.error = "lifetime barrier waits for every ClipboardStaging participant";
+                slot.error = "lifetime barrier waits for its registered members and related receiver/borrow participants";
                 return false;
             }
             const auto preparation = participant_preparation(*slot.logical_history, slot.participant_resource, 4, "CBT2");
@@ -369,28 +517,44 @@ struct ControlCleanupFileTreeRecovery::Impl {
                 else if (child.receive) hash(legacy, child.receive->evidence());
                 else if (child.logical_history) hash(legacy, child.logical_history->resource().retirement_evidence);
             }
-            Bytes proof{'C','T','E','5'}; number(proof, slot.source_resource); hash(proof, barrier->evidence()); hash(proof, barrier->terminal());
-            number(proof, exits.size(), 4);
+            Bytes legacy_v5{'C','T','E','5'}; number(legacy_v5, slot.source_resource);
+            hash(legacy_v5, barrier->evidence()); hash(legacy_v5, barrier->terminal());
+            number(legacy_v5, exits.size(), 4);
             for (const auto& exit : exits) {
-                text(proof, exit->original().session_id); blob(proof, exit_observation(*exit));
+                text(legacy_v5, exit->original().session_id); blob(legacy_v5, exit_observation(*exit));
             }
             for (const auto& child : slots) if (&child != &slot && child.terminal && child.resolved &&
                 (child.type == Slot::Type::File || child.type == Slot::Type::Directory ||
                  child.type == Slot::Type::Receive || child.type == Slot::Type::Borrow)) {
-                number(proof, child.source_resource); number(proof, child.participant_resource);
-                if (child.native) hash(proof, child.native->evidence());
+                number(legacy_v5, child.source_resource); number(legacy_v5, child.participant_resource);
+                if (child.native) hash(legacy_v5, child.native->evidence());
                 else {
                     const auto child_saved = current_resource(child.participant_resource);
                     if (!child_saved || child_saved->disposition != ControlCleanupDisposition::Verified || child_saved->retirement_evidence.empty())
                         return fail(error, "lifetime barrier child participant lacks its exact durable terminal proof");
-                    hash(proof, child_saved->retirement_evidence);
+                    hash(legacy_v5, child_saved->retirement_evidence);
                 }
+            }
+            Bytes proof{'C','T','E','6'}; number(proof, slot.source_resource);
+            hash(proof, barrier->evidence()); hash(proof, barrier->terminal()); number(proof, exits.size(), 4);
+            for (const auto& exit : exits) {
+                text(proof, exit->original().session_id); blob(proof, exit_observation(*exit));
+            }
+            number(proof, children.size(), 4);
+            for (const auto* child : children) {
+                Bytes child_evidence;
+                if (!child->terminal || !child->resolved || !slot_terminal_evidence(*child, child_evidence, error))
+                    return fail(error, "lifetime barrier member lacks its exact resolved participant proof");
+                number(proof, static_cast<uint8_t>(child->type), 1);
+                number(proof, child->source_resource); number(proof, child->participant_resource);
+                hash(proof, child_evidence);
             }
             Bytes inherited_terminal;
             if (!validate_predecessor_logical_terminal(slot.participant_resource, preparation, proof, legacy,
-                &inherited_terminal, error)) return false;
+                &inherited_terminal, error, &legacy_v5)) return false;
             if (saved->disposition == ControlCleanupDisposition::Verified) {
-                if (saved->retirement_evidence != proof && saved->retirement_evidence != legacy)
+                if (saved->retirement_evidence != proof && saved->retirement_evidence != legacy &&
+                    saved->retirement_evidence != legacy_v5)
                     return fail(error, "verified lifetime barrier participant proof conflicts with its exact exits and children");
                 slot.terminal = true; slot.resolved = true; return true;
             }
@@ -403,16 +567,34 @@ struct ControlCleanupFileTreeRecovery::Impl {
             }
             slot.terminal = true; slot.resolved = true; return true;
         }
-        const bool children_done = std::all_of(slots.begin(), slots.end(), [&](const auto& child) {
-            if (&child == &slot) return true;
-            if (child.type != Slot::Type::File && child.type != Slot::Type::Directory && child.type != Slot::Type::Receive)
-                return true;
-            return child.terminal && child.resolved;
-        });
-        if (!children_done) {
-            slot.error = slot.type == Slot::Type::Borrow ?
-                "parent borrow waits for every child participant" : "lifetime barrier waits for every ClipboardStaging participant";
-            return false;
+        DirectoryBorrowBinding borrow_binding;
+        const Slot* borrowed_child = nullptr;
+        if (slot.type == Slot::Type::Borrow) {
+            if (!decode_directory_borrow_preparation(slot.logical_history->resource().prepared, borrow_binding))
+                return fail(error, "parent borrow has malformed canonical source preparation");
+            for (const auto& candidate : slots) {
+                const bool same_type = borrow_binding.child.kind == DirectoryChildKind::Directory ?
+                    candidate.type == Slot::Type::Directory : candidate.type == Slot::Type::File;
+                if (!same_type || candidate.source_resource != borrow_binding.child.resource || !candidate.history ||
+                    candidate.history->preparation().object_id != borrow_binding.child.object) continue;
+                if (borrowed_child) return fail(error, "parent borrow child maps to multiple recovery participants");
+                borrowed_child = &candidate;
+            }
+            if (borrowed_child) {
+                if (!borrowed_child->terminal || !borrowed_child->resolved) {
+                    slot.error = "parent borrow waits for its exact native child participant";
+                    return false;
+                }
+            } else {
+                const bool child_was_never_prepared = std::none_of(claim->lineage().original().resources.begin(),
+                    claim->lineage().original().resources.end(), [&](const auto& resource) {
+                        return resource.id == borrow_binding.child.resource;
+                    });
+                if (!child_was_never_prepared) {
+                    slot.error = "parent borrow child exists in source history but has no exact native participant";
+                    return false;
+                }
+            }
         }
         const auto role = slot.type == Slot::Type::Borrow ? uint8_t{5} : uint8_t{4};
         const auto preparation = participant_preparation(*slot.logical_history, slot.participant_resource,
@@ -429,14 +611,29 @@ struct ControlCleanupFileTreeRecovery::Impl {
         Bytes legacy{static_cast<uint8_t>('C'), static_cast<uint8_t>(slot.type == Slot::Type::Borrow ? 'B' : 'T'), 'E', '2'};
         number(legacy, slot.source_resource); hash(legacy, slot.logical_history->resource().prepared);
         for (const auto& child : slots) if (&child != &slot && child.native) hash(legacy, child.native->evidence());
-        Bytes proof = legacy;
-        proof[3] = '3';
-        hash(proof, source_key(*slot.logical_history, slot.type == Slot::Type::Borrow ? 5 : 4));
-        for (const auto& child : slots) if (&child != &slot && child.native) hash(proof, child.native->evidence());
-        if (!validate_predecessor_logical_terminal(slot.participant_resource, preparation, proof, legacy, nullptr, error)) return false;
+        Bytes legacy_v3 = legacy; legacy_v3[3] = '3';
+        hash(legacy_v3, source_key(*slot.logical_history, 5));
+        for (const auto& child : slots) if (&child != &slot && child.native) hash(legacy_v3, child.native->evidence());
+        Bytes proof{'C','B','E','4'}; number(proof, slot.source_resource);
+        hash(proof, source_key(*slot.logical_history, 5)); number(proof, borrowed_child ? 1 : 0, 1);
+        if (borrowed_child) {
+            Bytes child_evidence;
+            if (!slot_terminal_evidence(*borrowed_child, child_evidence, error)) return false;
+            number(proof, static_cast<uint8_t>(borrow_binding.child.kind), 1);
+            number(proof, borrowed_child->source_resource); number(proof, borrowed_child->participant_resource);
+            hash(proof, child_evidence);
+        } else {
+            // The sealed source shows that this lease never published a child
+            // preparation; it does not resolve any failed or unknown effect.
+            number(proof, static_cast<uint8_t>(borrow_binding.child.kind), 1);
+            number(proof, borrow_binding.child.resource); text(proof, borrow_binding.child.object);
+        }
+        if (!validate_predecessor_logical_terminal(slot.participant_resource, preparation, proof, legacy,
+            nullptr, error, &legacy_v3)) return false;
         if (saved->disposition == ControlCleanupDisposition::Verified) {
-            if (saved->retirement_evidence != proof && saved->retirement_evidence != legacy)
-                return fail(error, "verified borrow participant proof conflicts with its exact source and native children");
+            if (saved->retirement_evidence != proof && saved->retirement_evidence != legacy &&
+                saved->retirement_evidence != legacy_v3)
+                return fail(error, "verified parent-borrow proof conflicts with its exact source and child participant");
             slot.terminal = true; slot.resolved = true; return true;
         }
         if (saved->disposition == ControlCleanupDisposition::Open &&
@@ -578,17 +775,40 @@ bool ControlCleanupFileTreeRecovery::reconcile(std::string* error) {
         impl_->set_status(false); return fail(error, detail.empty() ? "adjudication claim is no longer current" : detail);
     }
     for (auto& slot : impl_->slots) {
-        if (slot.terminal && slot.resolved) continue;
+        if (slot.terminal && slot.resolved) {
+            const uint8_t role = slot.type == Impl::Slot::Type::File ? 1 :
+                slot.type == Impl::Slot::Type::Directory ? 2 :
+                slot.type == Impl::Slot::Type::Receive ? 3 :
+                slot.type == Impl::Slot::Type::Barrier ? 4 : 5;
+            const auto& source = impl_->claim->lineage().original().context.session_id;
+            if (!impl_->claim->record_resolved_resource(source, slot.source_resource, slot.participant_resource,
+                source, slot.source_resource, role, &detail)) {
+                slot.error = detail; detail.clear();
+            }
+            continue;
+        }
         bool done = false;
         if (slot.prior_blocked) { detail = slot.error; }
         else if (slot.type == Impl::Slot::Type::File || slot.type == Impl::Slot::Type::Directory) done = impl_->settle_native(slot, &detail);
         else if (slot.type == Impl::Slot::Type::Receive) done = impl_->settle_logical(slot, &detail);
         else done = impl_->settle_aux(slot, &detail);
+        if (done) {
+            const uint8_t role = slot.type == Impl::Slot::Type::File ? 1 :
+                slot.type == Impl::Slot::Type::Directory ? 2 :
+                slot.type == Impl::Slot::Type::Receive ? 3 :
+                slot.type == Impl::Slot::Type::Barrier ? 4 : 5;
+            const auto& source = impl_->claim->lineage().original().context.session_id;
+            done = impl_->claim->record_resolved_resource(source, slot.source_resource, slot.participant_resource,
+                source, slot.source_resource, role, &detail);
+        }
         if (!done && slot.error.empty()) slot.error = detail;
         detail.clear();
     }
     const auto current = impl_->claim->current(*impl_->security, impl_->clock(), &detail);
     impl_->set_status(current);
+    if (impl_->last.complete && !impl_->claim->record_exit_only_resources(&detail)) {
+        impl_->last.complete = false; impl_->last.error = detail.empty() ? "transport exit participants remain pending" : detail;
+    }
     if (!impl_->last.complete && error && error->empty()) *error = impl_->last.error.empty() ? "ClipboardStaging participants remain pending" : impl_->last.error;
     return impl_->last.complete;
 }
