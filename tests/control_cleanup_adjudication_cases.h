@@ -2,6 +2,17 @@ static_assert(!std::is_default_constructible_v<ControlCleanupAdjudicationGrant>)
 static_assert(!std::is_copy_constructible_v<ControlCleanupAdjudicationGrant>);
 static_assert(!std::is_default_constructible_v<ControlCleanupAdjudicationClaim>);
 static_assert(!std::is_copy_constructible_v<ControlCleanupAdjudicationClaim>);
+bool produce_adjudication_verified_receiver(const std::filesystem::path& base) {
+    chast_test_receive::Fixture f({}, base / "producer");
+    auto receiver = f.receive(payload, 77, {}, {}, {}, true, true);
+    FileReceiveCheckpoint checkpoint; std::string error, final;
+    if (!receiver || !receiver->receiver || !receiver->receiver->checkpoint(checkpoint, &error) ||
+        !receiver->receiver->write(reinterpret_cast<const uint8_t*>(payload.data()), payload.size(), &error) ||
+        !receiver->receiver->finish(final, &error)) return false;
+    f.life->publication_closed = false; f.stop();
+    if (!chast_test_receive::wait_original([&] { return receiver->journal->verified(); })) return false;
+    ExitProcess(0);
+}
 struct AdjudicationFixture {
     Scratch scratch;
     Process child;
@@ -38,6 +49,34 @@ struct AdjudicationFixture {
         DWORD code = 99;
         return child.launch(std::wstring(flag) + L" \"" + scratch.base.wstring() + L"\" " + std::to_wstring(mode)) &&
             WaitForSingleObject(child.value.hProcess, 15000) == WAIT_OBJECT_0 && GetExitCodeProcess(child.value.hProcess, &code) && !code && source(std::move(options));
+    }
+    bool ready_barrier_only(bool pid_reused) {
+        const auto root = scratch.base / "producer" / "journal";
+        std::filesystem::create_directories(root.parent_path());
+        ControlCleanupContext original;
+        if (!capture_control_cleanup_process(original, &error)) return false;
+        original.store.host_id = "observed-receiver-fixture"; original.store.host_fingerprint = std::string(64, 'a');
+        original.runtime_id = std::string(32, '1'); original.session_id = std::string(32, '2'); original.connection_id = 129;
+        original.subject = "alice"; original.revision.fill(9); original.policy_serial = 17;
+        if (pid_reused) --original.process_created; else original.process_id = UINT32_MAX;
+        if (!harden_machine_state_directory(root.wstring(), &error)) return false;
+        std::shared_ptr<ControlCleanupJournal> journal = ControlCleanupJournal::open(root.wstring(), original.store, &error);
+        const auto kind = ControlCleanupResourceKind::ClipboardStaging;
+        const auto application = 16 + static_cast<uint8_t>(kind);
+        const bool begun = journal && journal->begin(original, &error) && journal->prepare(original.session_id, application, kind, {1}, &error) &&
+            journal->effect_intent(original.session_id, application, 1, {'C','S','I','1',static_cast<uint8_t>(kind)}, &error);
+        auto barrier = begun ? ControlCleanupBarrierJournal::allocate(journal, original, 77,
+            ControlCleanupResourceKind::ClipboardStaging, 1, [] { return CleanupBarrierProof{true, true, Bytes{'T','E','S','T'}}; }, &error) : nullptr;
+        if (!barrier || !barrier->prepare(&error)) return false;
+        barrier->seal();
+        if (!barrier->poll(&error)) return false;
+        barrier.reset(); journal.reset();
+        return source();
+    }
+    bool ready_verified_receiver() {
+        DWORD code = 99;
+        return child.launch(L"--produce-verified-receiver \"" + scratch.base.wstring() + L"\"") &&
+            WaitForSingleObject(child.value.hProcess, 15000) == WAIT_OBJECT_0 && GetExitCodeProcess(child.value.hProcess, &code) && !code && source();
     }
     Hello ticket(const ControlCleanupAdjudicationRequest& r, const std::string& id, uint32_t mask = permissions, bool legacy = false) {
         ControlCleanupReceiveRecoveryRequest input; input.owner = r.owner; return hello(input, id, mask, "alice", legacy);
@@ -220,6 +259,91 @@ void adjudication_departed_successors() {
             record.claim->predecessor == previous && record.claim->source_sessions.size() == 2 && lineage->pending_effects() == source.pending_effects(),
             "successor source retains the exact predecessor, complete claim scope and all original pending effects");
     }
+}
+void adjudication_barrier_departed_producer_outcomes() {
+    for (const bool pid_reused : {false, true}) {
+        AdjudicationFixture f;
+        if (!f.ready_barrier_only(pid_reused)) { std::printf("barrier-only source: %s\n", f.error.c_str()); check(false, "terminal barrier-only source and producer observation reconstruct"); continue; }
+        const auto& observed = f.request.producers->exits().front();
+        const auto expected = pid_reused ? Outcome::PidReused : Outcome::Absent;
+        auto claim = f.request.journal->claim_adjudication(*f.security, f.grant(pid_reused ? "barrier-pid-reused" : "barrier-pid-absent"), now, &f.error);
+        std::string tree_error;
+        auto tree = claim ? ControlCleanupFileTreeRecovery::allocate(claim, f.security, [] { return now; }, &tree_error) : nullptr;
+        const bool complete = tree && tree->reconcile(&tree_error);
+        const auto state = tree ? tree->status() : ControlCleanupFileTreeRecoveryStatus{};
+        const auto participant = claim ? ControlCleanupAdjudicationClaim::participant_resource_id(
+            claim->lineage().original().context.session_id, 77, 4) : 0;
+        const auto owner = claim ? f.request.journal->sessions() : std::vector<ControlCleanupSession>{};
+        const auto successor = claim ? std::find_if(owner.begin(), owner.end(), [&](const auto& session) {
+            return session.context.session_id == claim->owner().session_id;
+        }) : owner.end();
+        const auto resource = successor == owner.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
+            std::find_if(successor->resources.begin(), successor->resources.end(), [participant](const auto& value) { return value.id == participant; });
+        const bool terminal = successor != owner.end() && resource != successor->resources.end() &&
+            resource->disposition == ControlCleanupDisposition::Verified && resource->retirement_evidence.size() > 4 &&
+            std::equal(resource->retirement_evidence.begin(), resource->retirement_evidence.begin() + 4, "CTE3");
+        std::array<uint8_t, 32> exit_digest{};
+        if (observed) SHA256(observed->evidence().data(), observed->evidence().size(), exit_digest.data());
+        const bool bound = terminal && std::search(resource->retirement_evidence.begin(), resource->retirement_evidence.end(),
+            exit_digest.begin(), exit_digest.end()) != resource->retirement_evidence.end();
+        check(observed && observed->outcome() == expected && complete && state.complete && state.pending == 0 && bound,
+            "barrier recovery accepts absent or PID-reused originals only with their exact bound exit evidence");
+    }
+}
+void adjudication_verified_receiver_successor() {
+    AdjudicationFixture f;
+    if (!f.ready_verified_receiver()) { std::printf("verified receiver source: %s\n", f.error.c_str()); check(false, "verified original receiver with pending native participants reconstructs"); return; }
+    const auto& lineage = *f.request.producers->lineage();
+    const auto receiver = std::find_if(lineage.original().resources.begin(), lineage.original().resources.end(), [](const auto& resource) {
+        return resource.prepared.size() >= 4 && std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CRP2");
+    });
+    if (receiver == lineage.original().resources.end()) { check(false, "verified original receive resource exists"); return; }
+    const auto history = ControlCleanupReceiveHistory::read(f.request.journal, lineage.original().context.session_id, receiver->id, 0, &f.error);
+    const bool other_open = std::any_of(lineage.original().resources.begin(), lineage.original().resources.end(), [](const auto& resource) {
+        return resource.disposition == ControlCleanupDisposition::Open;
+    });
+    if (!history || receiver->disposition != ControlCleanupDisposition::Verified || !history->independently_terminalizable() || !other_open)
+        std::printf("verified receiver history: %s, disposition=%u, independent=%u, other-open=%u\n", f.error.c_str(),
+            static_cast<unsigned>(receiver->disposition), history && history->independently_terminalizable(), other_open);
+    if (history && !history->independently_terminalizable()) for (const auto& resource : lineage.original().resources)
+        if (resource.prepared.size() >= 4 && (std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CBP1") ||
+            std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CLP1")))
+            std::printf("  lineage resource %llu disposition=%u pending=%u ended=%u\n", resource.id,
+                static_cast<unsigned>(resource.disposition), resource.effect_pending, lineage.original().ended);
+    check(history && receiver->disposition == ControlCleanupDisposition::Verified && history->independently_terminalizable() && other_open,
+        "a receiver's exact verified terminal proof remains independently reusable while other original participants are open");
+    if (!history || !history->independently_terminalizable()) return;
+    auto claim = f.request.journal->claim_adjudication(*f.security, f.grant("verified-receiver-successor"), now, &f.error);
+    std::string tree_error;
+    const auto tree = claim ? ControlCleanupFileTreeRecovery::allocate(claim, f.security, [] { return now; }, &tree_error) : nullptr;
+    const bool complete = tree && tree->reconcile(&tree_error);
+    const auto state = tree ? tree->status() : ControlCleanupFileTreeRecoveryStatus{};
+    const auto participant = claim ? ControlCleanupAdjudicationClaim::participant_resource_id(
+        lineage.original().context.session_id, receiver->id, 3) : 0;
+    const auto sessions = f.request.journal->sessions();
+    const auto successor = claim ? std::find_if(sessions.begin(), sessions.end(), [&](const auto& session) {
+        return session.context.session_id == claim->owner().session_id;
+    }) : sessions.end();
+    const auto saved = successor == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
+        std::find_if(successor->resources.begin(), successor->resources.end(), [participant](const auto& resource) { return resource.id == participant; });
+    check(tree && !complete && state.pending > 0 && successor != sessions.end() && saved != successor->resources.end() &&
+        saved->disposition == ControlCleanupDisposition::Verified && saved->prepared.size() >= 4 &&
+        std::equal(saved->prepared.begin(), saved->prepared.begin() + 4, "CTR2"),
+        "successor recovery verifies the precisely bound receiver participant while the original lifetime barrier remains pending");
+    std::string rebuild_error;
+    const auto rebuilt = claim ? ControlCleanupFileTreeRecovery::allocate(claim, f.security, [] { return now; }, &rebuild_error) : nullptr;
+    const bool rebuilt_complete = rebuilt && rebuilt->reconcile(&rebuild_error);
+    const auto rebuilt_state = rebuilt ? rebuilt->status() : ControlCleanupFileTreeRecoveryStatus{};
+    const auto refreshed = f.request.journal->sessions();
+    const auto refreshed_owner = claim ? std::find_if(refreshed.begin(), refreshed.end(), [&](const auto& session) {
+        return session.context.session_id == claim->owner().session_id;
+    }) : refreshed.end();
+    const auto refreshed_resource = refreshed_owner == refreshed.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
+        std::find_if(refreshed_owner->resources.begin(), refreshed_owner->resources.end(), [participant](const auto& resource) { return resource.id == participant; });
+    check(rebuilt && !rebuilt_complete && rebuilt_state.pending > 0 && refreshed_owner != refreshed.end() &&
+        refreshed_resource != refreshed_owner->resources.end() && refreshed_resource->disposition == ControlCleanupDisposition::Verified &&
+        refreshed_resource->retirement_evidence == saved->retirement_evidence,
+        "rebuilding the same successor validates and reuses the receiver participant's exact terminal evidence");
 }
 void adjudication_scope_replay() {
     AdjudicationFixture f; if (!f.ready(2)) { check(false, "semantic adjudication source opens"); return; }

@@ -347,7 +347,7 @@ struct ControlCleanupReceiveHistory::Impl {
     DirectoryIdentity payload_identity, sidecar_identity;
     Bytes proof;
     uint64_t count = 0;
-    bool unresolved = false, final_digest = false;
+    bool unresolved = false, final_digest = false, verified_terminal = false;
 };
 ControlCleanupReceiveHistory::ControlCleanupReceiveHistory(std::shared_ptr<const Impl> p) : impl_(std::move(p)) {}
 std::shared_ptr<const ControlCleanupReceiveHistory> ControlCleanupReceiveHistory::read(
@@ -394,8 +394,10 @@ std::shared_ptr<const ControlCleanupReceiveHistory> ControlCleanupReceiveHistory
         metadata.payload_preparation != digest(p->payload->resource().prepared) || metadata.payload_parent != p->payload_preparation.parent)
         return reject("original native history or sidecar payload link is invalid");
     std::vector<Pair> effects; if (!pairs(logical, effects)) return reject("original logical confirmation history is incomplete");
-    bool sidecar_ack = false, selected = false; uint64_t sidecar_global = 0, last_offset = 0, last_flush = 0;
-    Bytes previous;
+    bool sidecar_ack = false, selected = false, final_digest_matches = false;
+    uint64_t sidecar_global = 0, last_offset = 0, last_flush = 0;
+    Bytes previous, sidecar_proof, digest_intent, latest_checkpoint_result;
+    FileReceiveCheckpoint latest_checkpoint;
     for (const auto& pair : effects) {
         if (!pair.result) { p->unresolved = true; continue; }
         if (pair.intent->kind != Kind::Intent) return reject("original receiver used an unexpected cleanup confirmation");
@@ -409,7 +411,8 @@ std::shared_ptr<const ControlCleanupReceiveHistory> ControlCleanupReceiveHistory
             if (!match) return reject("original sidecar acknowledgment has no exact native Write/Flush proof");
             Bytes acknowledgment{'C','R','A','1'}; hash(acknowledgment, pair.intent->data);
             if (acknowledgment != pair.result->data) return reject("original sidecar acknowledgment changed its intent");
-            p->sidecar_identity = match->identity; sidecar_global = pair.result->sequence; sidecar_ack = true; continue;
+            p->sidecar_identity = match->identity; sidecar_proof = match->proof;
+            sidecar_global = pair.result->sequence; sidecar_ack = true; continue;
         }
         if (p->final_digest) return reject("original receiver has an effect after final digest");
         if (tagged(pair.intent->data, "CCI1")) {
@@ -423,6 +426,7 @@ std::shared_ptr<const ControlCleanupReceiveHistory> ControlCleanupReceiveHistory
                 intervening_native_effect(*p->payload, found->second.global, pair.intent->sequence))
                 return reject("original checkpoint chain does not match its exact prefix and native Flush history");
             ++p->count; last_offset = cp.offset; last_flush = cp.flush_sequence; previous = pair.result->data;
+            latest_checkpoint = cp; latest_checkpoint_result = pair.result->data;
             if (!ordinal || ordinal == cp.ordinal) {
                 p->checkpoint = cp; p->payload_identity = found->second.identity; p->proof = {'C','C','P','1'};
                 number(p->proof, pair.intent->data.size(), 2); p->proof.insert(p->proof.end(), pair.intent->data.begin(), pair.intent->data.end());
@@ -433,7 +437,8 @@ std::shared_ptr<const ControlCleanupReceiveHistory> ControlCleanupReceiveHistory
             Bytes acknowledgment{'C','R','R','1', static_cast<uint8_t>(size == receive.offer.size && bytes == receive.offer.digest)}; hash(acknowledgment, pair.intent->data);
             if (!r.done() || binding_hash != digest(encoded) || acknowledgment != pair.result->data || pair.intent->effect_sequence != p->count + 2)
                 return reject("original final digest history is not canonical or ordered");
-            p->final_digest = true;
+            p->final_digest = true; final_digest_matches = size == receive.offer.size && bytes == receive.offer.digest;
+            digest_intent = pair.intent->data;
         } else return reject("unknown original receiver confirmation format");
     }
     if (!selected) return reject("requested original checkpoint has no acknowledged durable confirmation");
@@ -441,6 +446,22 @@ std::shared_ptr<const ControlCleanupReceiveHistory> ControlCleanupReceiveHistory
     for (const auto& h : p->lineage) {
         p->unresolved = p->unresolved || h->resource().effect_pending;
         if (!journal->history_current(*h)) return reject("original checkpoint lineage advanced during reconstruction");
+    }
+    if (logical.resource().disposition == ControlCleanupDisposition::Verified && p->final_digest &&
+        final_digest_matches && sidecar_ack && !p->unresolved) {
+        Bytes terminal{'C','R','T','1'}; hash(terminal, encoded);
+        number(terminal, 1, 1); number(terminal, 1, 1); hash(terminal, digest_intent);
+        number(terminal, 1, 1); number(terminal, 1, 1);
+        if (receive.sidecar_required) {
+            terminal[3] = '2'; number(terminal, 1, 1); number(terminal, 1, 1); hash(terminal, sidecar_proof);
+        }
+        if (p->count) {
+            terminal[3] = '3'; number(terminal, p->count); hash(terminal, latest_checkpoint_result);
+            number(terminal, 1, 1); number(terminal, latest_checkpoint.ordinal); number(terminal, latest_checkpoint.offset);
+            number(terminal, latest_checkpoint.flush_sequence); terminal.insert(terminal.end(), latest_checkpoint.prefix_digest.begin(), latest_checkpoint.prefix_digest.end());
+        }
+        number(terminal, 1, 1); number(terminal, 1, 1); number(terminal, 1, 1);
+        p->verified_terminal = terminal == logical.resource().retirement_evidence;
     }
     if (!journal->history_current(logical) || !journal->history_current(*p->payload) || !journal->history_current(*p->sidecar))
         return reject("original checkpoint chain advanced during reconstruction; read again at one chain point");
@@ -484,12 +505,17 @@ bool ControlCleanupReceiveHistory::original_data_open() const {
         });
 }
 bool ControlCleanupReceiveHistory::independently_terminalizable() const {
-    return !impl_->unresolved && impl_->final_digest && !impl_->logical->session_ended() &&
-        impl_->logical->resource().disposition == ControlCleanupDisposition::Open &&
-        !impl_->logical->resource().effect_pending &&
-        std::all_of(impl_->lineage.begin(), impl_->lineage.end(), [](const auto& h) {
-            return !h->session_ended() && h->resource().disposition == ControlCleanupDisposition::Open && !h->resource().effect_pending;
-        });
+    const auto disposition = impl_->logical->resource().disposition;
+    if (impl_->unresolved || !impl_->final_digest || impl_->logical->session_ended() || impl_->logical->resource().effect_pending) return false;
+    if (disposition == ControlCleanupDisposition::Open) return std::all_of(impl_->lineage.begin(), impl_->lineage.end(), [](const auto& h) {
+        return !h->session_ended() && h->resource().disposition == ControlCleanupDisposition::Open && !h->resource().effect_pending;
+    });
+    if (disposition != ControlCleanupDisposition::Verified || !impl_->verified_terminal) return false;
+    return std::all_of(impl_->lineage.begin(), impl_->lineage.end(), [](const auto& h) {
+        return !h->session_ended() && h->resource().disposition != ControlCleanupDisposition::Abandoned &&
+            !h->resource().effect_pending && (h->resource().disposition != ControlCleanupDisposition::Verified ||
+                !h->resource().retirement_evidence.empty());
+    });
 }
 bool ControlCleanupReceiveHistory::preserved_for_claim(const ControlCleanupJournal& journal, const std::string& owner) const {
     return journal.history_preserved(*impl_->logical, owner) && journal.history_preserved(*impl_->payload, owner) &&

@@ -7,6 +7,7 @@
 #include "chast/control_cleanup_receive_resume_history.h"
 #include "chast/control_cleanup_recovery_lineage.h"
 #include "chast/control_cleanup_adjudication.h"
+#include "chast/control_cleanup_barrier.h"
 #include "chast/control_cleanup_file_adjudication.h"
 #include "chast/control_cleanup_file_tree_recovery.h"
 #include "chast/host_security.h"
@@ -17,6 +18,7 @@
 #include "control_cleanup_receive_fixture.h"
 #include "access_ticket_vector.h"
 #include "../src/host/file_send_source.h"
+#include <openssl/sha.h>
 #include <type_traits>
 
 namespace {
@@ -559,6 +561,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-restarted-checkpoint") return produce_restarted_checkpoint(argv[2]) ? 0 : 2;
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-lineage") return produce_lineage(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-adjudication") return produce_adjudication(argv[2], _wtoi(argv[3])) ? 0 : 2;
+    if (argc == 3 && std::wstring(argv[1]) == L"--produce-verified-receiver") return produce_adjudication_verified_receiver(argv[2]) ? 0 : 2;
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-native-file") return produce_native_file(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-native-source") return produce_native_source(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 5 && std::wstring(argv[1]) == L"--produce-host") {
@@ -583,7 +586,9 @@ int wmain(int argc, wchar_t** argv) {
         lineage_all_resources_and_participants(); lineage_early_unknown_and_lost_claim(); lineage_legacy_binding(); lineage_live_participant(); return failures ? 1 : 0;
     }
     if (argc == 2 && std::wstring(argv[1]) == L"--adjudication-tests") {
-        adjudication_authority(); adjudication_claims(); adjudication_faults_and_stale(); adjudication_departed_successors(); adjudication_scope_replay(); return failures ? 1 : 0;
+        adjudication_authority(); adjudication_claims(); adjudication_faults_and_stale(); adjudication_departed_successors();
+        adjudication_barrier_departed_producer_outcomes(); adjudication_verified_receiver_successor();
+        adjudication_scope_replay(); return failures ? 1 : 0;
     }
     if (argc == 2 && std::wstring(argv[1]) == L"--source-history-tests") {
         native_source_reconstruction(); return failures ? 1 : 0;

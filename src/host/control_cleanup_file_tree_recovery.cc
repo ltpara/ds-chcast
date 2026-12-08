@@ -122,16 +122,17 @@ struct ControlCleanupFileTreeRecovery::Impl {
         if (!prepare_logical(slot, error)) return false;
         const auto saved = current_resource(slot.participant_resource);
         if (!saved) return fail(error, "durable receive participant disappeared after preparation");
-        if (saved->disposition == ControlCleanupDisposition::Verified) {
-            slot.terminal = true; slot.resolved = true; return true;
-        }
-        if (saved->disposition == ControlCleanupDisposition::Open &&
-            !claim->journal()->retire(claim->owner().session_id, slot.participant_resource, error)) return false;
         Bytes proof{'C','T','R','E','3'}; number(proof, slot.source_resource);
         hash(proof, slot.receive->evidence());
         for (const auto& child : slots) if (child.source_resource == checkpoint.file_resource || child.source_resource == slot.receive->sidecar_resource())
             if (child.native) hash(proof, child.native->evidence());
         number(proof, slot.receive->acknowledged_checkpoints()); number(proof, slot.receive->final_digest_observed(), 1);
+        if (saved->disposition == ControlCleanupDisposition::Verified) {
+            if (saved->retirement_evidence != proof) return fail(error, "verified receive participant terminal proof does not match its exact original history");
+            slot.terminal = true; slot.resolved = true; return true;
+        }
+        if (saved->disposition == ControlCleanupDisposition::Open &&
+            !claim->journal()->retire(claim->owner().session_id, slot.participant_resource, error)) return false;
         if (!claim->journal()->verify(claim->owner().session_id, slot.participant_resource, proof, error)) {
             const auto after = current_resource(slot.participant_resource);
             if (!after || after->disposition != ControlCleanupDisposition::Verified || after->retirement_evidence != proof) return false;
@@ -177,10 +178,16 @@ struct ControlCleanupFileTreeRecovery::Impl {
                 return false;
             }
             const auto& exits = claim->producer_observation().exits();
-            if (exits.size() != claim->lineage().sessions().size() ||
-                std::any_of(exits.begin(), exits.end(), [](const auto& exit) {
-                    return !exit || exit->outcome() != ControlCleanupProducerExit::Outcome::Exited;
-                })) {
+            bool exits_valid = exits.size() == claim->lineage().sessions().size();
+            for (size_t index = 0; exits_valid && index < exits.size(); ++index) {
+                const auto& exit = exits[index];
+                const auto& original = claim->lineage().sessions()[index]->context;
+                exits_valid = exit && exit->original() == original && exit->matches(original) &&
+                    (exit->outcome() == ControlCleanupProducerExit::Outcome::Exited ||
+                     exit->outcome() == ControlCleanupProducerExit::Outcome::PidReused ||
+                     exit->outcome() == ControlCleanupProducerExit::Outcome::Absent);
+            }
+            if (!exits_valid) {
                 slot.error = "lifetime barrier recovery lacks an independent exact producer exit proof";
                 return false;
             }
