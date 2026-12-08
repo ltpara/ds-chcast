@@ -4,6 +4,14 @@
 
 代码修复继续推进。**S04 与 H02 整体尚未完成，默认生产持久恢复入口仍按启动角色和可信 producer 条件限制。**服务 worker 已完成机器 producer 的固定根 provisioning、factory 接线、只读恢复扫描，以及基于当前授权和完整 producer 退出证据发布原子 recovery claim 的 broker 接线。本轮完成 ClipboardStaging/file tree participant coordinator，并补足已确认完整摘要/发布场景下 receiver 与 lifetime barrier 的独立恢复 terminal proof、borrow-before-barrier 次序及同 claim proof 重建。原事务终态、完整多列表生产接线、跨 SID 真实服务故障恢复、持久回执和 UI 仍未完成。本清单依据当前工作区、阶段测试日志及[总体功能台账](remaining-features-and-plan-2026-12-05.md)，不代表重新做过全仓或 RustDesk 对照审计。
 
+## 2026-12-08 暂停交接
+
+本次 HostServer 暂存树接线、回归测试与进度记录基于 `6482595`，交付分支为 `codex/s04-recovery-receipts-2026-12-07`。
+
+当前正在处理可信准入下的剪贴板文件列表。HostServer 配置文件列表路径写入回调时，每个列表使用独立的持久目录树和寿命屏障。补上撤权分支和定长屏障证据后，Windows Release 重建通过，主机定向回归 **2/2** 通过，覆盖单列表的 QUIC 上传、路径发布和会话结束后清理。[实现与验证记录](control-role-file-tree-recovery-2026-12-08.md#hostserver-暂存树接线与验证)
+
+晚间从同一会话内列表替换、撤权和后台发布时的逐列表收尾继续。当前原 owner 的清理重试以会话进入退役为条件，需要验证会话仍在线时旧列表的目录和句柄能否独立清理。随后推进原事务最终 disposition、所有参加者退役和签名回执确认后的归档。
+
 ## 最新已完成范围
 
 原文件来源读取、完整父目录身份核查、记录过的恢复发布名称核对、新实际文件 owner 的暂存文件处置与独立句柄清理已有实现。已发布 Temporary 和普通 Source 保留，替换、多链接或身份不明对象拒绝删除；日志确认丢失由原实际 owner 协调，Delete 确认后再次核对权限。全部原来源会话的资源、上下文、End 和未知效果保持不变。
@@ -25,7 +33,7 @@
 | 1 | CFO6 原 reader/source/hash/access 的生产闭环 | 来源重建和逐项关联组件已完成；仍需把真实发送/读取生命周期、确认丢失后的最终处置和原事务退役接入完整生产流程。不采用日志里的旧数值 HANDLE |
 | 2 | 原目录树、父子次序、借用与寿命屏障 | coordinator 已覆盖 native 文件/目录、子到父顺序及 borrow-before-barrier；已确认摘要/发布后的 receiver、缺少原 barrier terminal 的 successor exit proof，以及 borrow `CBE3` proof 的跨 successor 字节复用已完成受控阶段验证。仍需完整多列表生产路径、逐列表退役和最终归档。身份不明、外部占用或残留对象必须保留明确状态 |
 | 3 | 其余资源的持久恢复与最终裁决 | 继续覆盖输入/BlockInput、壁纸、电源、媒体、录制、helper、显示及连接等资源的原身份、实际效果与独立恢复义务。已有进程内清理结果和 producer 退出证据不能统一解释为系统状态已恢复 |
-| 4 | 完整 ClipboardStaging 与 HostServer 持久树 | participant coordinator、HostServer claim 后接线、双 transfer generation 及已确认未发布取消终态已完成阶段验证；未确认取消保持 pending；仍需覆盖不同列表、后台调用、撤权、实际发送路径和每个原列表的独立终态 |
+| 4 | 完整 ClipboardStaging 与 HostServer 持久树 | 恢复 participant、双 transfer generation 和已确认取消已有阶段验证。可信 HostServer 文件列表接收已接入持久树并通过单列表回归。待验证多列表替换、撤权和后台调用期间的独立退役，补齐默认原生虚拟文件及实际发送路径。未确认效果保持 pending |
 | 5 | 机器 producer、受限 broker 与边界覆盖 | 已完成 service worker 固定机器根、目录 provisioning、实际 identity factory、只读恢复扫描、完整 lineage/producer 退出重建、当前授权核验和原子 recovery claim；另有跨 worker successor fixture。仍需真实 SYSTEM/SCM、跨 SID 接管、broker 撤销/持久操作查询、长期运行、容量预留、日志增长及恢复再次崩溃验证 |
 | 6 | 未知原效果及异常恢复的整事务处置 | 现有代码已能保留无检查点、历史 CRQ2、申领 ACK 丢失和相关发布名称，但还需解决其全部资源义务及最终裁决。发布不确定时不能重复 Rename；旧备份或全部可信状态回退时需要明确协调路径 |
 | 7 | 原事务及全部恢复参加者的终态与退役 | 在逐资源实际证据成立后形成原 root 和全部恢复参加者的终态。原未知 API 结果保持可审计，不补造成功或 NotSubmitted；新协调资源完成不能替代旧事务完成 |
@@ -71,7 +79,7 @@
 
 ## 交付状态与范围约定
 
-本次继续补写未完成清单、最新文件裁决阶段记录和当前台账，并提交现有源码、测试及文档；真实服务/跨 SID/物理桌面验收仍未执行。提交不改变上述功能缺口及验收状态。
+本次暂停时的分支和验证结果见文首。真实服务、跨 SID 和物理桌面验收仍待执行。
 
 跨平台完整客户端、官方 RustDesk 无修改协议兼容、远程打印、Switch Sides、软件 VP8/AV1、AV1 4:4:4、MaxMind 自动选路及 LDAP 组同步沿用原规划的条件或范围外状态；在线自动更新仍暂停，不列为本轮修复阻断项。
 

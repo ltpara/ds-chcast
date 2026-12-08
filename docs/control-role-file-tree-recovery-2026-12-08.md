@@ -67,6 +67,16 @@ receiver history 现在可识别一种可安全终态化的取消：原 producer
 
 新增 Windows 回归覆盖已确认的半文件取消后 successor 删除实际未发布 partial 并终态化 receiver/barrier，以及 producer 在 receiver terminal 落盘前崩溃时保持 pending。恢复前还从同一 sealed journal 检查 ReceiveResume/Restart claim：若旧 receiver 已有后来代次，取消 proof 不得越过后继写入。最新 Release 构建 `chast-control-cleanup-receive-recovery-test` 成功；当前代码版本的 `control_cleanup_receive_restart` **1/1（117.47 秒）**通过；另一批 `control_cleanup_receive_history`、`control_cleanup_receive_publication`、`control_cleanup_adjudication`、`control_cleanup_file_adjudication` **4/4（159.08 秒）**通过。此前另一批 `control_cleanup_receive_recovery`、`control_cleanup_receive_resume`、`control_cleanup_receive_resume_history` 也通过，分别记录，不合并为全量验收。该阶段不覆盖撤权期间的真实 SYSTEM worker、HostServer 后台接收或所有多个剪贴板列表。
 
+## HostServer 暂存树接线与验证
+
+受 `ControlCleanupAdmission` 管理的 HostServer 在配置文件列表路径写入回调时，为每个传入列表建立独立的 `ControlCleanupFileTree` 和 `CBP1` 寿命屏障。空目录、文件接收和 sidecar 归属该列表。持久接收从偏移 0 开始，依赖原树中的对象身份。列表退出时保留剪贴板发布取消观察，屏障等待发布回调结束及接收调用和哈希状态释放。当前源码已将撤权检查扩展到持久树，并将屏障实证压缩为接收绑定的 SHA-256 摘要，以满足屏障记录大小上限。
+
+补上撤权检查和定长证据后，Windows Release 的 `chast-host-control-test` 与 `chast-service` 重建通过。`control_cleanup_host`（67.45 秒）和 `control_cleanup_clipboard_tree_host`（3.66 秒）定向回归 **2/2** 通过。专项覆盖实际 loopback QUIC 单列表上传、模拟剪贴板回调收到已发布的文件路径，以及会话结束后暂存资源进入 `Verified`。先前主机接线缺少 transfer ID 绑定，测试夹具也漏发 `finish_file_upload`，修正后将剪贴板用例移入独立测试。独立测试保留在定向 CTest 中，现有 `reviewed_non_destructive` allowlist 为 132 项。
+
+此前在独立批次中重建了 `chast-control-cleanup-file-tree-test` 与 `chast-control-cleanup-receive-recovery-test`。当前分支上的 `control_cleanup_adjudication`（63.94 秒）、`control_cleanup_file_adjudication`（69.36 秒）和 `control_cleanup_file_tree`（25.20 秒）均通过。
+
+续接时补多列表替换、撤权和后台发布回调仍在运行时的用例，验证会话仍在线时每代树的独立清理。`ControlCleanupAdmission::retry()` 目前在会话进入退役后才处理原 owner 的清理。还需核对恢复阶段的 barrier 是否只等待其所属列表的成员，以及多列表下的聚合证据和日志容量。默认原生虚拟文件路径和真实系统剪贴板均待验收。原事务最终裁决、签名回执和归档状态见[当前未完成清单](unfinished-work-2026-12-07.md#当前修复主线s04)。
+
 ## 尚未完成
 
 receiver/barrier proof 目前覆盖已确认完整摘要/native publication 和精确确认的未发布取消，不等同于真实剪贴板公开可见性、所有不同列表、撤权及后台发送路径的完整 receiver 生命周期验收。未知 native effect、效果确认丢失但无法重建的对象、外部占用和身份不明仍保持 blocked/unknown。borrow predecessor terminal proof 已在受控 successor fixture 中验证；原 root 最终裁决/全部 session 退役/claim 关闭/归档压缩仍未完成。

@@ -373,6 +373,119 @@ void durable_admission_flow(const std::filesystem::path& dir) {
         coordinator.reset(); journal.reset();
     }
 }
+void durable_clipboard_tree_flow(const std::filesystem::path& dir) {
+    const auto root = dir / ("durable-clipboard-tree-" + chast::random_token(16));
+    std::string error;
+    check(chast::harden_machine_state_directory(root.wstring(), &error),
+        "durable clipboard tree test owns a protected journal root");
+    std::shared_ptr<chast::ControlCleanupJournal> journal;
+    std::shared_ptr<chast::ControlCleanupCoordinator> coordinator;
+    struct Publication {
+        std::mutex mutex;
+        std::vector<std::string> paths;
+        bool prepared = false;
+        bool files_exist = false;
+    };
+    auto publication = std::make_shared<Publication>();
+    auto control = std::make_shared<ControlState>();
+    auto clipboard = std::make_shared<ClipboardState>(); clipboard->close();
+    const auto port = free_udp_port();
+    auto host = start_host(port, dir, control, clipboard, &error, 1, {}, {}, [&](auto& config) {
+        host_test::use_media(config);
+        config.settings.tunnel_id = "durable-clipboard-tree-fixture";
+        config.settings.keep_awake = false;
+        config.settings.remove_wallpaper = false;
+        config.clipboard_write_virtual_files = {};
+        config.clipboard_write_files = [&, publication](const std::vector<std::string>& paths) {
+            const auto sessions = journal ? journal->sessions() : std::vector<chast::ControlCleanupSession>{};
+            const bool prepared = sessions.size() == 1 &&
+                std::any_of(sessions[0].resources.begin(), sessions[0].resources.end(), [](const auto& resource) {
+                    return resource.kind == chast::ControlCleanupResourceKind::ClipboardStaging &&
+                        resource.prepared.size() >= 4 && std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CBP1");
+                }) && std::any_of(sessions[0].resources.begin(), sessions[0].resources.end(), [](const auto& resource) {
+                    return resource.kind == chast::ControlCleanupResourceKind::ClipboardStaging &&
+                        resource.prepared.size() >= 3 && std::equal(resource.prepared.begin(), resource.prepared.begin() + 3, "CDA");
+                });
+            bool files_exist = !paths.empty();
+            for (const auto& path : paths) files_exist = files_exist &&
+                std::filesystem::exists(std::filesystem::path(std::u8string(path.begin(), path.end())));
+            std::lock_guard lock(publication->mutex);
+            publication->paths = paths;
+            publication->prepared = prepared;
+            publication->files_exist = files_exist;
+            return files_exist;
+        };
+        config.cleanup_coordinator_factory = [&](const chast::ControlCleanupStoreIdentity& identity, std::string* failure) {
+            journal = chast::ControlCleanupJournal::open(root.wstring(), identity, failure);
+            if (journal) coordinator = std::make_shared<chast::ControlCleanupCoordinator>(journal);
+            return coordinator;
+        };
+    });
+    check(host && journal && coordinator, "durable clipboard tree host starts with the trusted journal producer");
+    if (!host || !journal || !coordinator) return;
+    chast::ServerInfo info;
+    auto viewer = connect_viewer(port, host->status().fingerprint, &info, &error);
+    check(viewer != nullptr, "durable clipboard tree viewer connects through QUIC");
+    if (viewer) {
+        check(wait_for([&] { return host->status().stats.clipboard_sent > 0; }, std::chrono::seconds(5)),
+            "durable clipboard tree waits for the outbound baseline");
+        const std::string bytes = "persistent clipboard bytes";
+        std::array<uint8_t, 32> digest{};
+        check(chast::sha256(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), digest),
+            "durable clipboard payload digest is computed");
+        chast::ClipboardContent list;
+        list.seq = 1;
+        list.formats.push_back({chast::ClipboardFormat::FileList,
+            chast::encode_clipboard_file_list({{"payload.bin", bytes.size(), {}, false}})});
+        check(viewer->send_clipboard_content(std::move(list)).ok(), "actual file list reaches HostServer");
+        check(wait_for([&] {
+            const auto sessions = journal->sessions();
+            return sessions.size() == 1 && std::any_of(sessions[0].resources.begin(), sessions[0].resources.end(), [](const auto& resource) {
+                return resource.kind == chast::ControlCleanupResourceKind::ClipboardStaging &&
+                    resource.prepared.size() >= 4 && std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CBP1");
+            });
+        }, std::chrono::seconds(5)), "each received clipboard list has a durable generation barrier before offers");
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        chast::FileOffer offer;
+        offer.transfer_id = 7171;
+        offer.size = bytes.size();
+        offer.clipboard = true;
+        offer.name = "payload.bin";
+        offer.sha256 = digest;
+        chast::FileAnswer answer;
+        check(viewer->offer_file(offer).ok() && wait_for([&] { return viewer->take_file_answer(answer); },
+                std::chrono::seconds(5)) && answer.code == chast::FileCode::Ok,
+            "clipboard offer is accepted by its persistent file-tree receiver");
+        chast::FileResult result;
+        check(viewer->send_file_data(offer.transfer_id, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()).ok() &&
+                viewer->finish_file_upload(offer.transfer_id).ok() &&
+                wait_for([&] { return viewer->take_file_result(result); }, std::chrono::seconds(5)) && result.code == chast::FileCode::Ok,
+            "persistent receiver durably verifies and publishes the clipboard payload");
+        check(wait_for([&] { std::lock_guard lock(publication->mutex); return !publication->paths.empty(); }, std::chrono::seconds(5)),
+            "the clipboard backend receives the published staging paths");
+        {
+            std::lock_guard lock(publication->mutex);
+            check(publication->prepared && publication->files_exist,
+                "tree/receiver/barrier preparations exist before the clipboard backend sees real payload paths");
+        }
+        viewer->finish_client({}, std::chrono::seconds(1));
+        viewer.reset();
+        check(wait_for([&] { return host->viewers().empty(); }, std::chrono::seconds(5)),
+            "persistent clipboard producer exits its viewer lifecycle");
+        check(wait_for([&] {
+            const auto sessions = journal->sessions();
+            return sessions.size() == 1 && std::all_of(sessions[0].resources.begin(), sessions[0].resources.end(), [](const auto& resource) {
+                return resource.kind != chast::ControlCleanupResourceKind::ClipboardStaging ||
+                    resource.disposition == chast::ControlCleanupDisposition::Verified;
+            });
+        }, std::chrono::seconds(8)), "actual clipboard tree, file, receive, and generation barrier settle independently");
+    }
+    host->stop();
+    host.reset();
+    coordinator.reset();
+    journal.reset();
+}
+
 void durable_denied_handshake(const std::filesystem::path& dir) {
     for (const unsigned max_viewers : {1u, 2u}) for (const unsigned fail_record : {3u, 15u}) {
         const auto root = dir / ("durable-veto-" + chast::random_token(16)); std::string error;
@@ -1884,6 +1997,12 @@ int main(int argc, char** argv) {
         durable_custom_power_requires_observer(dir);
         durable_block_result_retry(dir);
         durable_custom_block_requires_observer(dir);
+        WSACleanup();
+        std::error_code ec; std::filesystem::remove_all(dir, ec);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--durable-clipboard-tree") {
+        durable_clipboard_tree_flow(dir);
         WSACleanup();
         std::error_code ec; std::filesystem::remove_all(dir, ec);
         return failures ? 1 : 0;

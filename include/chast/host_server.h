@@ -67,6 +67,9 @@
 
 namespace chast {
 
+struct DurableClipboardFileTreeState;
+class ControlCleanupFileTree;
+
 class AudioReference;
 class IAudioDecoder;
 class IAudioPlayer;
@@ -1202,6 +1205,11 @@ private:
         bool active = false;
         std::string directory;  // staging root (UTF-8)
         std::shared_ptr<ClipboardStaging> staging;
+        std::shared_ptr<ControlCleanupFileTree> durable_tree;
+        std::shared_ptr<ControlCleanupBarrierJournal> durable_barrier;
+        std::shared_ptr<DurableClipboardFileTreeState> durable_state;
+        std::vector<FileCleanupObservation> durable_receivers;
+        bool has_tree() const { return staging || durable_state; }
         std::vector<ClipboardFileEntry> entries;
         std::vector<std::string> landed;  // final path per entry
         // Per entry: the staging directory below the root and the CF_HDROP

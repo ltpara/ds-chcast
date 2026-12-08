@@ -5,6 +5,7 @@
 #include "chast/host_server.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cctype>
 #include <condition_variable>
@@ -36,6 +37,7 @@
 #include "host/file_send_source.h"
 #include "host/block_input_owner.h"
 #include "chast/clipboard_staging.h"
+#include "chast/control_cleanup_file_tree.h"
 #include "chast/user_context.h"
 #include "host/display_selection.h"
 #include "host/display_topology.h"
@@ -58,6 +60,51 @@
 #include "chast/wallpaper.h"
 
 namespace chast {
+
+struct DurableClipboardFileTreeState {
+    mutable std::mutex mutex;
+    std::vector<FileReceiveCallObservation> receive_calls;
+    ClipboardWorker::Cancellation publication;
+    bool retired = false;
+
+    void add_receive_call(FileReceiveCallObservation observation) {
+        std::lock_guard lock(mutex);
+        receive_calls.push_back(std::move(observation));
+    }
+
+    void retire(ClipboardWorker::Cancellation cancellation) {
+        std::lock_guard lock(mutex);
+        publication = std::move(cancellation);
+        retired = true;
+    }
+
+    CleanupBarrierProof observe() const {
+        std::vector<FileReceiveCallObservation> calls;
+        {
+            std::lock_guard lock(mutex);
+            if (!retired || !publication.complete()) return {retired, false, {}};
+            calls = receive_calls;
+        }
+        std::vector<uint8_t> bindings{'C', 'H', 'S', '1'}, encoded;
+        const auto append_size = [&](size_t value) {
+            for (unsigned index = 0; index != 4; ++index)
+                bindings.push_back(static_cast<uint8_t>(value >> (index * 8)));
+        };
+        append_size(calls.size());
+        for (const auto& call : calls) {
+            const auto status = call.status();
+            if (!status.complete() || !encode_file_receive_binding(status.binding, encoded, nullptr))
+                return {true, false, {}};
+            append_size(encoded.size());
+            bindings.insert(bindings.end(), encoded.begin(), encoded.end());
+        }
+        std::array<uint8_t, 32> digest{};
+        if (!sha256(bindings.data(), bindings.size(), digest)) return {true, false, {}};
+        std::vector<uint8_t> evidence{'C', 'H', 'S', '1'};
+        evidence.insert(evidence.end(), digest.begin(), digest.end());
+        return {true, true, std::move(evidence)};
+    }
+};
 
 namespace {
 uint64_t next_native_connection_id() {
@@ -8272,12 +8319,24 @@ bool HostServer::clipboard_transfer_allowed() const {
 
 void HostServer::reset_clipboard_incoming(bool remove_directory) {
     ClipboardWorker::Cancellation publication;
-    if ((clipboard_write_pending_ && clipboard_write_is_files_) ||
-        (remove_directory && clipboard_incoming_.staging)) publication = cancel_clipboard_work();
-    if (remove_directory && clipboard_incoming_.staging) {
-        const auto observation = clipboard_incoming_.staging->observe();
-        clipboard_incoming_.staging->retire(std::move(publication));
-        session_clipboard_staging_cleanup_.push_back(observation);
+    const bool retire_tree = remove_directory && clipboard_incoming_.has_tree();
+    if ((clipboard_write_pending_ && clipboard_write_is_files_) || retire_tree)
+        publication = cancel_clipboard_work();
+    if (retire_tree) {
+        std::vector<FileCleanupObservation> observations;
+        if (clipboard_incoming_.staging) {
+            const auto observation = clipboard_incoming_.staging->observe();
+            clipboard_incoming_.staging->retire(publication);
+            observations.push_back(observation);
+        }
+        if (clipboard_incoming_.durable_state)
+            clipboard_incoming_.durable_state->retire(publication);
+        if (clipboard_incoming_.durable_barrier) clipboard_incoming_.durable_barrier->seal();
+        observations.insert(observations.end(), clipboard_incoming_.durable_receivers.begin(),
+            clipboard_incoming_.durable_receivers.end());
+        for (const auto& observation : observations) {
+            if (observation.status().observed) session_clipboard_staging_cleanup_.push_back(observation);
+        }
         if (cleanup_connection_id_) {
             std::lock_guard lock(cleanup_ledger_->mutex);
             cleanup_ledger_->prune_locked();
@@ -8286,7 +8345,8 @@ void HostServer::reset_clipboard_incoming(bool remove_directory) {
             entry.resource.subject = pending_security_.ticket_subject;
             entry.resource.control_role_revision = pending_security_.ticket_control_role_revision;
             std::erase_if(entry.clipboard_staging, [](const auto& old) { return old.complete(); });
-            entry.clipboard_staging.push_back(observation);
+            for (const auto& observation : observations)
+                if (observation.status().observed) entry.clipboard_staging.push_back(observation);
             if (entry.complete()) cleanup_ledger_->entries.erase(cleanup_connection_id_);
         }
     }
@@ -8324,10 +8384,38 @@ bool HostServer::begin_clipboard_incoming(const std::vector<ClipboardFileEntry>&
         *error = "no temporary directory is available";
         return false;
     }
-    clipboard_incoming_.staging = ClipboardStaging::create(base, error);
-    if (!clipboard_incoming_.staging) return false;
-    if (!error->empty()) { reset_clipboard_incoming(true); return false; }
-    clipboard_incoming_.directory = clipboard_incoming_.staging->directory();
+    const auto admission = std::dynamic_pointer_cast<ControlCleanupAdmission>(session_->client_admission());
+    if (admission) {
+        const auto generation_id = generate_control_cleanup_id();
+        uint64_t barrier_generation = 0;
+        std::from_chars_result parsed_generation{};
+        if (generation_id.size() == 32)
+            parsed_generation = std::from_chars(generation_id.data(), generation_id.data() + 16, barrier_generation, 16);
+        if (generation_id.size() != 32 || parsed_generation.ec != std::errc{} || !barrier_generation) {
+            *error = "a persistent clipboard tree generation could not be allocated";
+            return false;
+        }
+        clipboard_incoming_.durable_state = std::make_shared<DurableClipboardFileTreeState>();
+        if (!admission->prepare_cleanup_barrier(ControlCleanupResourceKind::ClipboardStaging, barrier_generation,
+                [state = clipboard_incoming_.durable_state] { return state->observe(); },
+                clipboard_incoming_.durable_barrier, error)) {
+            reset_clipboard_incoming(true);
+            return false;
+        }
+        clipboard_incoming_.durable_tree = ControlCleanupFileTree::create(admission, base,
+            clipboard_incoming_.durable_barrier, error);
+        if (!clipboard_incoming_.durable_tree || !clipboard_incoming_.durable_tree->ready()) {
+            if (error->empty()) *error = "the persistent clipboard staging tree is not ready";
+            reset_clipboard_incoming(true);
+            return false;
+        }
+        clipboard_incoming_.directory = clipboard_incoming_.durable_tree->directory();
+    } else {
+        clipboard_incoming_.staging = ClipboardStaging::create(base, error);
+        if (!clipboard_incoming_.staging) return false;
+        if (!error->empty()) { reset_clipboard_incoming(true); return false; }
+        clipboard_incoming_.directory = clipboard_incoming_.staging->directory();
+    }
     clipboard_incoming_.entries = entries;
     clipboard_incoming_.landed.assign(entries.size(), std::string());
     clipboard_incoming_.relative.resize(entries.size());
@@ -8368,7 +8456,10 @@ bool HostServer::begin_clipboard_incoming(const std::vector<ClipboardFileEntry>&
     for (size_t index = 0; index < entries.size(); ++index) {
         if (!entries[index].directory) continue;
         const auto relative = clipboard_incoming_.relative[index] + "/" + entries[index].name;
-        if (!create_receive_directory(clipboard_incoming_.directory, relative, error)) {
+        const bool created = clipboard_incoming_.durable_tree
+            ? clipboard_incoming_.durable_tree->ensure_directory(relative, error)
+            : create_receive_directory(clipboard_incoming_.directory, relative, error);
+        if (!created) {
             reset_clipboard_incoming(true);
             return false;
         }
@@ -8568,16 +8659,27 @@ void HostServer::drain_file_offers(HostServerStats& stats) {
             options.directory = clipboard_incoming_.directory;
             options.relative_path = clipboard_incoming_.relative[index];
             options.name = expected.name;
+            options.transfer_id = offer.transfer_id;
             options.size = offer.size;
             options.sha256 = offer.sha256;
-            options.allow_resume = offer.resume;
-            // A staging tree belongs to this list alone, so a leftover name is
-            // ours to replace rather than something the viewer must decide.
-            options.overwrite = true;
+            options.allow_resume = clipboard_incoming_.durable_tree ? false : offer.resume;
+            options.overwrite = !clipboard_incoming_.durable_tree;
             uint64_t resume_offset = 0;
             std::string receive_error;
-            std::unique_ptr<FileReceiver> receiver =
-                make_file_receiver(options, offer.transfer_id, true, &resume_offset, &receive_error);
+            std::unique_ptr<FileReceiver> receiver;
+            if (clipboard_incoming_.durable_tree) {
+                options.cancelled = [this, transfer_id = offer.transfer_id] {
+                    return stopping_.load() || disconnect_requested_.load() || Clock::now() >= ticket_deadline_ ||
+                        !clipboard_transfer_allowed() || !session_->incoming_file_offer_live(transfer_id);
+                };
+                FileCleanupObservation cleanup;
+                receiver = clipboard_incoming_.durable_tree->receive(options, &receive_error, &cleanup);
+                if (cleanup.status().observed) clipboard_incoming_.durable_receivers.push_back(cleanup);
+                if (receiver && clipboard_incoming_.durable_state)
+                    clipboard_incoming_.durable_state->add_receive_call(receiver->observe_receive_calls());
+            } else {
+                receiver = make_file_receiver(options, offer.transfer_id, true, &resume_offset, &receive_error);
+            }
             if (!receiver) {
                 ++stats.file_failures;
                 (void)session_->send_file_answer(offer.transfer_id, FileCode::Refused, 0,
@@ -9854,7 +9956,7 @@ void HostServer::poll_files(HostServerStats& stats) {
                                          "file transfer was disabled");
         held_upload_.reset();
     }
-    if (clipboard_incoming_.staging && !clipboard_transfer_allowed()) {
+    if (clipboard_incoming_.has_tree() && !clipboard_transfer_allowed()) {
         reset_clipboard_incoming(true);
     }
     drain_file_cancel(stats);
@@ -10574,7 +10676,7 @@ void HostServer::apply_peer_clipboard(ClipboardContent content, HostServerStats&
             log("clipboard: the viewer sent an unusable file list: " + list_error);
             return;
         }
-        cancel_clipboard_work();
+        if (!clipboard_incoming_.has_tree()) cancel_clipboard_work();
         clear_clipboard_file_share();
         last_clipboard_hash_ = clipboard_content_hash(content);
         last_clipboard_ = ClipboardContent{};
@@ -10606,13 +10708,18 @@ void HostServer::apply_peer_clipboard(ClipboardContent content, HostServerStats&
         return;
     }
     // New peer content supersedes a queued retry and invalidates older reads.
-    cancel_clipboard_work();
-    clear_clipboard_file_share();
-    if (clipboard_channel_) clipboard_channel_->ClearLocal();
+    bool cancelled_old_work = false;
     if (upload_ && upload_->offer.clipboard) {
         end_upload(FileCode::Cancelled, "the viewer replaced its clipboard list", true, true, stats);
+        cancelled_old_work = true;
     }
-    if (clipboard_incoming_.staging) reset_clipboard_incoming(true);
+    if (!cancelled_old_work && clipboard_incoming_.has_tree()) {
+        reset_clipboard_incoming(true);
+        cancelled_old_work = true;
+    }
+    if (!cancelled_old_work) cancel_clipboard_work();
+    clear_clipboard_file_share();
+    if (clipboard_channel_) clipboard_channel_->ClearLocal();
     pending_clipboard_content_ = std::move(content);
     clipboard_write_pending_ = true;
     clipboard_write_is_files_ = false;
