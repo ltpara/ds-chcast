@@ -113,6 +113,7 @@ struct WallpaperApiReturn {
 using WallpaperApiProvider = std::function<WallpaperApiReturn(const WallpaperIntent&)>;
 using WallpaperDesktopProvider = std::function<bool(WallpaperDesktopContext&, std::string*)>;
 bool capture_wallpaper_desktop(WallpaperDesktopContext&, std::string* error);
+WallpaperApiReturn invoke_wallpaper_api(const WallpaperIntent&);
 // The durable journal holds the original path. No legacy writable backup is
 // created or deleted, and destruction never runs an unobserved desktop API.
 std::shared_ptr<IObservedWallpaperRemoval> create_observed_wallpaper_removal(

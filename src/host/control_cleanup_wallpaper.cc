@@ -61,6 +61,70 @@ bool encode_control_cleanup_wallpaper_result(const WallpaperResult& r, Bytes& ou
     Bytes b{'C', 'W', 'R', '1'}; number(b, r.sequence); number(b, static_cast<uint8_t>(r.api), 1);
     number(b, r.return_value, 4); number(b, r.last_error, 4); path(b, r.current); out.swap(b); return true;
 }
+namespace {
+struct WallpaperReader {
+    const Bytes& bytes;
+    size_t at = 0;
+    bool good = true;
+    uint64_t number(size_t width) {
+        if (width > 8 || at > bytes.size() || bytes.size() - at < width) { good = false; return 0; }
+        uint64_t value = 0;
+        for (size_t i = 0; i < width; ++i) value |= uint64_t(bytes[at++]) << (8 * i);
+        return value;
+    }
+    std::string text(size_t maximum) {
+        const auto length = number(2);
+        if (!good || length > maximum || at > bytes.size() || bytes.size() - at < length) { good = false; return {}; }
+        std::string value(bytes.begin() + at, bytes.begin() + at + static_cast<size_t>(length));
+        at += static_cast<size_t>(length);
+        if (value.find('\0') != std::string::npos) good = false;
+        return value;
+    }
+    std::wstring path() {
+        const auto length = number(2);
+        if (!good || length > 15000 || length > (bytes.size() - std::min(at, bytes.size())) / 2) { good = false; return {}; }
+        std::wstring value; value.reserve(static_cast<size_t>(length));
+        for (uint64_t i = 0; i < length; ++i) value.push_back(static_cast<wchar_t>(number(2)));
+        return good ? value : std::wstring{};
+    }
+    bool tag(const char* value) {
+        if (at > bytes.size() || bytes.size() - at < 4 || !std::equal(bytes.begin() + at, bytes.begin() + at + 4, value)) {
+            good = false; return false;
+        }
+        at += 4; return true;
+    }
+    bool done() const { return good && at == bytes.size(); }
+};
+}
+bool decode_control_cleanup_wallpaper_intent(const Bytes& data, WallpaperIntent& out, std::string* error) {
+    if (error) error->clear(); out = {};
+    WallpaperReader r{data};
+    if (!r.tag("CWI1")) return fail(error, "wallpaper intent tag is invalid");
+    constexpr size_t object_id_size = 32;
+    if (r.at > data.size() || data.size() - r.at < object_id_size) return fail(error, "wallpaper intent object ID is truncated");
+    out.object_id.assign(data.begin() + r.at, data.begin() + r.at + object_id_size); r.at += object_id_size;
+    out.desktop.process_id = static_cast<uint32_t>(r.number(4));
+    out.desktop.os_session_id = static_cast<uint32_t>(r.number(4));
+    out.desktop.process_created = r.number(8);
+    out.desktop.owner_sid = r.text(512); out.desktop.window_station = r.text(512); out.desktop.desktop = r.text(512);
+    out.sequence = r.number(8); out.api = static_cast<WallpaperApi>(r.number(1));
+    out.cleanup = r.number(1) != 0; out.target = r.path();
+    Bytes canonical;
+    if (!r.done() || !encode_control_cleanup_wallpaper_intent(out, canonical, error) || canonical != data)
+        return fail(error, "wallpaper intent is malformed or non-canonical");
+    return true;
+}
+bool decode_control_cleanup_wallpaper_result(const Bytes& data, WallpaperResult& out, std::string* error) {
+    if (error) error->clear(); out = {};
+    WallpaperReader r{data};
+    if (!r.tag("CWR1")) return fail(error, "wallpaper result tag is invalid");
+    out.sequence = r.number(8); out.api = static_cast<WallpaperApi>(r.number(1));
+    out.return_value = static_cast<uint32_t>(r.number(4)); out.last_error = static_cast<uint32_t>(r.number(4));
+    out.current = r.path(); Bytes canonical;
+    if (!r.done() || !encode_control_cleanup_wallpaper_result(out, canonical, error) || canonical != data)
+        return fail(error, "wallpaper result is malformed or non-canonical");
+    return true;
+}
 struct ControlCleanupWallpaperJournal::Impl {
     std::shared_ptr<ControlCleanupJournal> journal;
     ControlCleanupContext context;

@@ -105,6 +105,7 @@
     controlRolesLoading: false,
     controlRolesBusy: false,
     controlRoleEpoch: 0,
+    controlRoleReceiptQueryGen: 0,
   };
 
   class ApiError extends Error {
@@ -374,6 +375,10 @@
       // Role visibility also depends on the credential's permission ceiling.
       // Invalidate responses and drafts captured before the grants changed.
       resetRoleConsole();
+      if (!permissions.includes('control_roles.read')) {
+        resetControlRoleConsole();
+        if (typeof document !== 'undefined') clearControlRolePanels();
+      }
       if (typeof document !== 'undefined') {
         clearRolePanels();
         stopConnectionPoll();
@@ -3332,6 +3337,7 @@
 
   function resetControlRoleConsole() {
     state.controlRoleEpoch++;
+    state.controlRoleReceiptQueryGen++;
     state.controlRoles = [];
     state.controlRoleBindings = [];
     state.controlRoleGroupBindings = [];
@@ -3594,14 +3600,24 @@
 
   async function loadControlRoleReceipts() {
     if (!canPermission('control_roles.read')) return;
+    const auth = state.auth;
+    const epoch = state.controlRoleEpoch;
+    const queryGen = ++state.controlRoleReceiptQueryGen;
+    const current = () => state.auth === auth && state.controlRoleEpoch === epoch &&
+      state.controlRoleReceiptQueryGen === queryGen && canPermission('control_roles.read');
     const peerID = $('control-role-receipt-peer').value.trim();
     if (!peerID) return;
     const params = new URLSearchParams({peer_id: peerID, limit: '100'});
     const subject = $('control-role-receipt-subject').value.trim();
     if (subject) params.set('subject', subject);
-    const data = await api('/v1/control-role-receipts?' + params.toString());
-    state.controlRoleReceipts = Array.isArray(data && data.receipts) ? data.receipts : [];
-    renderControlRoleReceipts();
+    try {
+      const data = await api('/v1/control-role-receipts?' + params.toString());
+      if (!current()) return;
+      state.controlRoleReceipts = Array.isArray(data && data.receipts) ? data.receipts : [];
+      renderControlRoleReceipts();
+    } catch (err) {
+      if (current()) throw err;
+    }
   }
 
   function renderControlRoleReceipts() {

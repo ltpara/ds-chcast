@@ -106,7 +106,8 @@ private:
 // JSON. Old process obligations block admission until trusted recovery exists.
 class ControlCleanupCoordinator {
 public:
-    explicit ControlCleanupCoordinator(std::shared_ptr<ControlCleanupJournal>);
+    explicit ControlCleanupCoordinator(std::shared_ptr<ControlCleanupJournal>,
+        WallpaperApiProvider wallpaper_api = {}, WallpaperDesktopProvider wallpaper_desktop = {});
     ~ControlCleanupCoordinator();
     ControlCleanupCoordinator(const ControlCleanupCoordinator&) = delete;
     ControlCleanupCoordinator& operator=(const ControlCleanupCoordinator&) = delete;

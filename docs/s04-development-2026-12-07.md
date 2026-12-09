@@ -109,6 +109,12 @@ Windows Release 重建 `chast-control-cleanup-receive-recovery-test` 和 `chast-
 
 这关闭了受支持 file-tree/source 场景里的 coordinator 自动结案和严格零副作用 participant 缺口。其他原生资源的实际系统恢复、CFO6 全局 namespace/effect 处置、真实 SYSTEM/SCM/跨 SID 服务接管、设备签名回执上报及服务端确认后归档、管理台/客户端 UI 和真实外部应用互通仍未完成；S04 整体仍未完成。
 
+## 首个 native effect 的持久 NotSubmitted 证明（2026-12-09）
+
+在原有 `CIP1/CIP2/CSP1` 零效果路径之外，恢复裁决现在只识别三种精确首操作：Power `Create`、BlockInput `block=true`、Wallpaper `Capture`。participant 要求 source 已持久记录 `CIV1` NotSubmitted、effect sequence 为 1、intent 与生产 preparation 的对象/线程/桌面身份完全一致，并且同 session 存在精确的 `CSP1/CSI1` 应用 scope parent；重放 `CJR1/CJF1` 时会再次解析并核验这些字节及原 producer exit。普通 `CPL1/CBL1/CWL1` preparation、ID 错配、后续序号、已提交或未知结果都不获 participant。
+
+子进程 fixture 通过三种正向首操作，并验证 malformed identity、错配对象、Power 后续序号及缺少 app scope parent 时不获 participant。Wallpaper `CWS1` lease 与三个 app scope parent 继续 pending，receipt 仍为 `cleanup_pending`，整事务不能 finalization。Windows Release CTest `control_cleanup_adjudication` **1/1（89.42 秒）通过**；此前 `control_cleanup_power`、`control_cleanup_block_input`、`control_cleanup_wallpaper`、`control_cleanup_wallpaper_host` **4/4（56.82 秒）通过**。本轮没有调用真实 Power/BlockInput/Wallpaper API，也没有验证真实系统状态的 successor 恢复；PostgreSQL 实测按要求跳过。
+
 ## 设备回执确认消费与 spool 容量（2026-12-09）
 
 Go agent 上传原生回执后，现在要求成功响应回显相同的 subject、revision、policy serial、runtime、sequence、source head、state 和规范回执摘要；空响应、损坏响应或不同摘要都保留快照并进入重试，只有与已签名快照完全匹配的服务端持久记录确认才删除本地 JSON。新增回归覆盖服务端不可用、HTTP 200 但摘要错误、正确确认、确认后本地删除失败时重放的幂等路径。Windows publisher 的容量扫描现在把中断留下的 `.tmp` 和其他常规文件一并计入 4,096 文件/64 MiB 边界，防止未完成 staging 文件绕过配额；超限时保留来源 journal 并拒绝新发布。
@@ -121,8 +127,62 @@ Go agent 上传原生回执后，现在要求成功响应回显相同的 subject
 
 验证：SQLite/PostgreSQL 账号组绑定、成员变化、绑定权限和回执历史定向用例通过；最终 `go test ./...` 全部通过（account 47.734 秒、API 78.080 秒、agent 141.518 秒，其他 Go 包均通过），Node `--check` 和 `git diff --check` 通过。真实浏览器 UI 自动化、Flutter 客户端回执展示、回执与原 journal 归档的原子关联、其他 native resource、CFO6 全局 source/effect 裁决，以及 SCM/SYSTEM/跨 SID 验收仍未完成，S04 整体仍未完成。
 
+**2026-12-09 回执权限撤销竞态补充**：同账号权限轮询移除 `control_roles.read` 时，现在会递增回执查询代次并清理已加载的回执 DOM/state；若权限在旧请求返回前恢复，旧响应仍会被丢弃。Node `app_session_test.cjs` **57 项通过**，新增覆盖“撤权后重新授权再收到旧响应”的回归。该逻辑测试不替代真实浏览器端到端验收。
+
+**2026-12-09 v39 migration 与查询排序复核补充**：迁移版本号与 schema 改动分开提交，因此进程可能在表替换成功后、版本登记前退出。v39 复跑会重建 receipt 表；稳定命名的复合唯一索引在旧表被删除后创建，避免与旧表索引同名冲突，并继续支持 receipt 写入的 `ON CONFLICT`。管理台的设备级回执列表排序补上 subject 作为最终 tie-breaker，固定同毫秒、同序号及同策略字段下的跨账号顺序。SQLite v38→v39、回执持久化/排序定向测试通过；按要求未执行 PostgreSQL 实测，本机也未配置 `CHAST_TEST_POSTGRES_DSN`。
+
 ## Flutter 账号自助回执状态（2026-12-09）
 
 新增账号登录态读取接口 `GET /v1/account/hosts/{peer}/control-role-receipt`。服务端从 bearer account session 派生 subject，只返回该账号在指定受管设备上的最新回执；没有回执时返回空值，不能通过请求参数读取其他账号的回执。Flutter 远控工具栏仅在服务端托管且账号已登录的会话显示“远控清理状态”入口，弹窗显示设备回执状态、当前策略版本是否匹配、已确认/待确认资源数与序号，并说明回执不代表原始 journal 已归档。
 
 验证：`go test ./internal/api -count=1` 通过；`flutter analyze --no-pub` 无问题；`flutter test test/server_api_test.dart` **120 项通过**，`flutter test test/l10n_test.dart` **7 项通过**。这些是账号自助 API 和 Flutter 定向验证，不代表真实浏览器联测、服务端确认与原 journal 的归档闭环、其他 native resource 或真实 SYSTEM/SCM/跨 SID 验收已完成。S04 整体仍未完成。
+
+## Wallpaper lease 首次 acquisition 未提交恢复（2026-12-09）
+
+恢复裁决现在能从 sealed lineage 严格解码 `CWS1`，并核对其 lease nonce、原 baseline resource/object、完整会话策略身份及同 session Wallpaper `CSP1/CSI1` parent。只有两种状态可由精确 producer-exit participant 单独结算 lease：acquisition intent 尚未写入；或 sequence 1 的 acquisition `CWA1` 精确绑定该 lease/baseline、计数起点为 0、generation 为 1，且 source 已持久记录 `CIV1` NotSubmitted。已成功 acquisition、未知/缺失结果、释放或后续计数效果均不满足条件。原 source resource 不被改写，participant 与 `CJR1` certificate 在重放时再次核验格式和身份。
+
+子进程回归覆盖未提交 intent 和持久 NotSubmitted 两种正例；两者都验证 lease certificate 可重放，但 app scope parent 仍 pending、receipt 保持 `cleanup_pending`、原 session 不会 finalization。新增 Release 构建 `cmake --build build/root --config Release --target chast-control-cleanup-receive-recovery-test --parallel 4` 成功，CTest `ctest --test-dir build/root -C Release -R "^control_cleanup_adjudication$" --output-on-failure` **1/1（92.19 秒）通过**，`git diff --check` 通过。该阶段没有调用真实 Wallpaper API，也未解决成功 lease 的 release 计数、baseline successor 查询/恢复或 app scope 聚合 proof；PostgreSQL 实测按要求跳过。
+
+## Application scope 聚合退出证明（2026-12-09）
+
+新增 role 16 application-scope participant：只对同 session 中精确 `CSP1/CSI1` 父资源签发，并要求该 kind 的每个子资源已有直接 terminal proof，或有经过验证的 `CJR1` participant resolution。`CSP2` 将父资源状态、按 resource ID 规范排序的完整同 kind 子资源清单（包含低于 64 的合法 ID）、各 terminal proof 及精确 `CPE1` producer-exit evidence 绑定在一起；`CSE2` terminal 和父资源 `CJR1` certificate 在 finalization replay 时重新核验。存在任一未决 child 时不产生 scope participant。前后 successor claim 各自留下的有效 `CJR1` 可并存；重放按 scope participant 所属 adjudication session 选择其 child resolution，避免把跨代证书误判为重复或相互替代。
+
+回归覆盖全部 11 种 application scope：全部子资源已由零效果 participant 结算时，11 份 scope participant/certificate 可重放并允许整条合成 lineage finalization；另外的低 ID BlockInput 子资源必须出现在完整 inventory。NotSubmitted 夹具中 BlockInput 与 Wallpaper 的所有子项可结算并产生 scope proof，而 Power 的错配/后续效果仍未决，因此 Power scope 不产生证明且整条事务保持 pending。`--application-scope-tests` 单项通过。后续复核允许多个 successor claim 各自留下对同一 source 的有效 `CJR1`，并加强 tree-finalization 回归：在前代恢复前注入真正未决的 `CIN1`，确认前后代 tree certificate 可重放，最终仍因精确 Input source resource 阻止 finalization；避免用未终态但已有合法 zero-effect certificate 的 `CIP1` 占位制造假阳性。最新 Release CTest `control_cleanup_adjudication` **1/1（98.01 秒）通过**。构建仍有既有 MSVC `LNK4098` 警告。该项证明的是已终态子资源的聚合，不代表成功 Wallpaper lease 计数/释放、baseline successor 恢复或其他真实 native effect 已解决；本轮未调用 PostgreSQL。
+
+## 首次成功 Wallpaper acquisition 的进程退出证明（2026-12-09）
+
+新增 role 17 `CWP1/CWE1`，仅在精确 `CWS1` lease 与 `CWL1` baseline 同源、sequence 1 `CWA1` acquisition 的 `CWB1` 计数结果匹配、且原 producer 有精确退出观察时签发 lease terminal participant。participant 绑定完整原始 resource state 摘要及退出证据，journal finalization replay 会重新解析并核验；该证明只说明进程内 lease owner 已退出，不声称 baseline wallpaper 已恢复。
+
+子进程正例记录真实格式的成功 `CWL1 Capture`、sequence 1 `CWA1/CWB1` 和 producer exit，确认 lease 可经 `CJR1` 重放结算；原 baseline、Wallpaper scope 仍未决，receipt 保持 `cleanup_pending`。负例将 `CWB1` after count 改为与 acquisition intent 不一致，确认不产生 role 17 participant。另将原 malformed `CWS1` 负例改为确实损坏 baseline ID 且先进入 Retiring 状态，避免它仅因状态不适用而通过。Release `cmake --build build/root --config Release --target chast-control-cleanup-receive-recovery-test --parallel 4` 成功；CTest `ctest --test-dir build/root -C Release -R "^control_cleanup_adjudication$" --output-on-failure` **1/1（101.12 秒）通过**，既有 MSVC `LNK4098` 警告保留。fixture 只写合成 journal 记录，没有调用 Wallpaper API；sequence 2+、释放结果不确定时的 reconciliation、baseline successor 查询/恢复及真实桌面验收仍待完成。
+
+## Wallpaper lease sequence 2 完整历史证明（2026-12-10）
+
+新增 role 17 `CWP2/CWE2`，仅对精确连续的 source resource 历史签发：真实 `CWS1` preparation、sequence 1 acquire intent/result、retire、sequence 2 release cleanup-intent/result 必须齐全；lease/baseline nonce 必须一致，acquire 从 `0→1`，release 的 before/after/generation 必须匹配且计数递减。participant 绑定该六条原始 journal 记录的 digest 和 producer exit；journal 从头 replay 及 `AdjudicationFinalize` replay 都重建同一历史并重新核验 digest、计数及退出证据。多于两次 effect、缺失/重复记录、未知/NotSubmitted 结果和错配 after-count 继续 fail closed。
+
+子进程正例使用合成记录覆盖 acquire `0→1` 后 release `1→0`，检查 `CWP2/CWE2`、`CJR1` 与 finalization replay；finalization 明确先拒绝未结算的 Wallpaper `CSP1` scope，且 journal sequence 不变。负例将 release result 改为不匹配的 `1→2`，确认不签发 participant。成功 lease 仅代表该 session 的计数 lease 已释放；Wallpaper scope 与 `CWL1` baseline 仍 pending，receipt 保持 `cleanup_pending`，原 session 不结案。Release `cmake --build build/root --config Release --target chast-control-cleanup-receive-recovery-test --parallel 4` 成功；定向 `--wallpaper-lease-history-tests` **4/4 通过**；完整 CTest `ctest --test-dir build/root -C Release -R "^control_cleanup_adjudication$" --output-on-failure` **1/1（104.89 秒）通过**；`git diff --check` 通过。既有 MSVC `LNK4098` 警告仍存在。没有调用真实 Wallpaper API。跨 session baseline 引用尚未被 lineage/fence 闭包覆盖，baseline successor 的桌面当前状态查询/恢复、三次及更多计数操作、未知 release 对账和真实桌面验收仍待完成。
+
+**2026-12-10 跨 session baseline fail-closed 回归**：新增合成第二 session 的 `CWL1`，让 root `CWS1` lease 精确引用该外部 session，同时保留 root 自己的 Capture/scope history。测试确认外部 session 不进入 root claim lineage/fence，外部 baseline 资源仍为 Open，root lease 不获得 participant/certificate，receipt 保持 `cleanup_pending`，finalization 不推进 journal。Wallpaper lease history 定向用例 **5/5 通过**；Release `control_cleanup_adjudication` **1/1（117.40 秒）通过**；Release 测试目标构建成功，`git diff --check` 通过。此回归证明跨 session 引用会 fail closed，不代表依赖闭包、外部 baseline fence 或 successor 查询/恢复已经实现。未调用真实 Wallpaper API；PostgreSQL 实测继续按要求跳过。
+
+## 跨 session Wallpaper baseline 依赖闭包（2026-12-10）
+
+将 `CWS1` 引用解析纳入 recovery lineage 和 journal claim/finalization 的共同依赖闭包。闭包核对 `CWL1` 所属 session/resource 与完整上下文，并把所有引用同一 baseline 的 lease owner 一起纳入 claim `source_sessions`、lineage 摘要和 producer-exit 观察；subject、store、recovery root 或 claim fence 冲突，以及不可解码的 `CWS1` inventory 均拒绝建立新依赖 claim。依赖 session 保持自己的 `recovery_root`，但由当前 adjudicator fence；claim replay 与 finalization replay 重新计算相同闭包。旧格式的 transaction-only claim 可重放，动态 current 和 finalization 校验仍要求完整依赖及 fence。
+
+扩展合成回归：一个外部 `CWL1` 被两个 session 的 `CWS1` lease 共用；root claim 必须同时 fence baseline owner 和两个 lease owner。root 中从未提交的 lease 可凭精确 producer-exit 证据取得独立 lease terminal/certificate，但 baseline 与 Wallpaper scope 仍 pending，receipt 保持 `cleanup_pending`，finalization 不推进 journal。另验证 malformed shared-reference inventory 拒绝依赖 claim。Release 测试目标 `chast-control-cleanup-receive-recovery-test` 和生产 `chast-service` 构建成功；`--wallpaper-lease-history-tests` **5/5 通过**；最新 CTest `control_cleanup_adjudication` **1/1（105.26 秒）通过**；`git diff --check` 通过。构建保留既有 MSVC `LNK4098` 警告。没有调用真实 Wallpaper API；PostgreSQL 实测按要求跳过。
+
+跨 session fence/lineage 闭包已覆盖合成共享-baseline 和多 lease owner 场景；baseline 当前桌面状态查询与 successor 恢复及未知 release owner 的条件式结算现已覆盖；sequence 3+、未知 baseline/query/setter 边界、重叠 claim/subject 边界的额外负例和真实桌面验收仍待完成。
+
+## Wallpaper baseline successor 查询与恢复（2026-12-10）
+
+在现有跨 session baseline 依赖闭包上接入 successor recovery。只有原 `CWL1` 的 Capture/Remove 历史完整且每个 API 结果已知时，才进入桌面状态对账；若壁纸已经等于捕获的 baseline，则记录已恢复结果；若当前壁纸为空，才设置原 baseline 并再次查询确认；若当前存在其他非空壁纸，则保留该外部更改，不覆盖。Capture 已成功且 Remove 持久记录为 `CIV1` NotSubmitted 时，可在不调用 API 的情况下生成对应 proof。
+
+恢复操作先持久写入 `CWO1` intent/result。已知终态可在 journal replay 后重建 role 18 `CWP3/CWE3` proof；持久 `CIV1` NotSubmitted 尝试会先核验并纳入 proof，后续在同一精确桌面重新授权后创建新的操作 intent；未知 query/setter 结果保持 pending，重试不会重放未知 setter。proof 绑定原始 baseline 历史、精确桌面身份、producer exit 和全部 successor 操作尝试，并在 finalization replay 时重新核验。Coordinator 在最终化重试中调用该恢复流程；Wallpaper API 与桌面上下文 provider 可注入，生产默认仍使用 native provider。
+
+Release 合成 provider 定向测试：`--wallpaper-baseline-tests` **10/10**、`--wallpaper-lease-history-tests` **5/5**；当时完整 CTest `control_cleanup_adjudication` **1/1（105.52 秒通过）**。`chast-service` 与 recovery test Release 构建成功。所有 wallpaper 测试只用合成 API provider，没有调用真实 Wallpaper API；PostgreSQL 实测按要求跳过。真实交互桌面/session 验收仍未完成。sequence 3+、未知 baseline/query/setter 边界、重叠 claim/subject 边界额外负例及其余 native resource/effect 矩阵仍待处理。
+
+## 未知 Wallpaper release 的 owner 结算（2026-12-10）
+
+新增 role 19 `CWP4/CWE4`，用于精确处理 sequence 2 release intent 已持久化但结果丢失的 lease。前置条件是完整的五条 source history、producer exit 已验证、对应 `CWL1` baseline 已由同一 claim 的 role 18 `CWP3/CWE3` 独立结算，并在 replay 中找到精确匹配的 role 18 `CJR1`。Role 19 participant 同时绑定原 lease state digest、完整 unknown-release history digest、baseline source/participant、baseline terminal digest 和 producer-exit evidence；replay 重新核验这些字段及 certificate 链。
+
+该证明只结算随 producer 进程消失的 lease owner。原 `CWS1` 的 sequence 2 release intent 仍为 pending，result 仍为空，receipt 仍显示 pending；代码不推断计数 decrement 成功或 `NotSubmitted`。为允许 Wallpaper scope 聚合这一已由 `CJR1` 独立证明的 child，scope inventory 允许 pending effect child 仅在关联 participant resolution 存在时进入；没有 resolution 的直接 child 仍必须已 terminal。合成负例把 baseline Remove 留为未知，确认 role 18/19 都不生成、Wallpaper API provider 调用数为零、finalization 保持阻塞。
+
+Release recovery test 与生产 `chast-service` 构建成功，`--wallpaper-lease-history-tests` **8/8**、`--wallpaper-baseline-tests` **10/10** 通过；完整 CTest `control_cleanup_adjudication` **1/1（111.18 秒通过）**。`git diff --check` 通过。构建保留 MSVC `LNK4098` 警告，生产 build 还报告 `LNK4199` delay-load warning。所有 Wallpaper API 测试使用合成 provider，未调用真实 API；PostgreSQL 实测按要求跳过。Sequence 3+、未知 baseline/query/setter、重叠 claim/subject 额外边界及真实交互桌面验收仍未完成。

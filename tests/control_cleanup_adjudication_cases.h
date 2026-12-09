@@ -259,14 +259,37 @@ bool produce_unended_verified_adjudication_lineage(const std::filesystem::path& 
 bool produce_never_submitted_adjudication_lineage(const std::filesystem::path& base, int unknown_effect) {
     const auto root = base / "producer" / "journal";
     std::error_code ec; std::filesystem::create_directories(root.parent_path(), ec);
-    if (ec) return false;
+    if (ec) { std::printf("never-submitted producer directories: %s\n", ec.message().c_str()); return false; }
     ControlCleanupContext original; std::string error;
     if (!capture_control_cleanup_process(original, &error)) return false;
     original.store.host_id = "observed-receiver-fixture"; original.store.host_fingerprint = std::string(64, 'a');
     original.runtime_id = std::string(32, '1'); original.session_id = std::string(32, '2');
     original.connection_id = 131; original.subject = "alice"; original.revision.fill(9); original.policy_serial = 17;
-    if (!harden_machine_state_directory(root.wstring(), &error)) return false;
+    if (!harden_machine_state_directory(root.wstring(), &error)) {
+        std::printf("never-submitted producer hardening: %s\n", error.c_str()); return false;
+    }
     auto journal = ControlCleanupJournal::open(root.wstring(), original.store, &error);
+    ControlCleanupContext cross_session_baseline = original;
+    cross_session_baseline.session_id = std::string(32, '3'); cross_session_baseline.connection_id = 132;
+    if (unknown_effect == 16) {
+        Bytes baseline_preparation{'C','W','L','1'};
+        adjudication_number(baseline_preparation, 28);
+        baseline_preparation.insert(baseline_preparation.end(), 32, 'c');
+        adjudication_number(baseline_preparation, cross_session_baseline.process_id, 4);
+        adjudication_number(baseline_preparation, cross_session_baseline.os_session_id, 4);
+        adjudication_number(baseline_preparation, cross_session_baseline.process_created);
+        const auto append_baseline_field = [&](const std::string& value) {
+            adjudication_number(baseline_preparation, value.size(), 2);
+            baseline_preparation.insert(baseline_preparation.end(), value.begin(), value.end());
+        };
+        append_baseline_field(cross_session_baseline.store.owner_sid);
+        append_baseline_field("WinSta0"); append_baseline_field("Default");
+        if (!journal || !journal->begin(cross_session_baseline, &error) ||
+            !journal->prepare_with_cleanup(cross_session_baseline.session_id, 204,
+                ControlCleanupResourceKind::Wallpaper, baseline_preparation, 64, &error)) {
+            std::printf("cross-session wallpaper baseline setup: %s\n", error.c_str()); return false;
+        }
+    }
     constexpr uint64_t transport = 1, input_placeholder = 2, input_observed = 3;
     const auto input = ControlCleanupResourceKind::Input;
     if (!journal || !journal->begin(original, &error) ||
@@ -288,6 +311,159 @@ bool produce_never_submitted_adjudication_lineage(const std::filesystem::path& b
             std::printf("never-submitted application setup: %s\n", error.c_str()); return false;
         }
     }
+    const auto prepare_actual = [&](uint64_t id, ControlCleanupResourceKind kind, const Bytes& data) {
+        return unknown_effect >= 7 ? journal->prepare_with_cleanup(original.session_id, id, kind, data, 64, &error) :
+            journal->prepare(original.session_id, id, kind, data, &error);
+    };
+    if (unknown_effect == 7 || unknown_effect == 9 || unknown_effect == 10 ||
+        unknown_effect == 12 || unknown_effect == 13 || unknown_effect == 14 || unknown_effect == 15 ||
+        unknown_effect == 16 || unknown_effect == 17 || unknown_effect == 18 || unknown_effect == 19) {
+        for (const auto kind : {ControlCleanupResourceKind::BlockInput, ControlCleanupResourceKind::Wallpaper,
+                ControlCleanupResourceKind::Power}) {
+            const auto raw = static_cast<uint8_t>(kind); const auto parent = 16 + raw;
+            if (!journal->prepare(original.session_id, parent, kind, {'C','S','P','1',raw}, &error) ||
+                !journal->effect_intent(original.session_id, parent, 1, {'C','S','I','1',raw}, &error)) {
+                std::printf("application scope setup: %s\n", error.c_str()); return false;
+            }
+        }
+    }
+    if (unknown_effect == 11) {
+        if (!journal->prepare(original.session_id, 4, ControlCleanupResourceKind::BlockInput,
+                {'C','S','P','1',static_cast<uint8_t>(ControlCleanupResourceKind::BlockInput)}, &error)) {
+            std::printf("low-id application child setup: %s\n", error.c_str()); return false;
+        }
+        for (uint8_t raw = static_cast<uint8_t>(ControlCleanupResourceKind::BlockInput);
+             raw <= static_cast<uint8_t>(ControlCleanupResourceKind::Power); ++raw) {
+            const auto kind = static_cast<ControlCleanupResourceKind>(raw);
+            if (kind == ControlCleanupResourceKind::Transport) continue;
+            const uint64_t parent = 16 + raw;
+            if (!journal->prepare(original.session_id, parent, kind, {'C','S','P','1',raw}, &error) ||
+                !journal->effect_intent(original.session_id, parent, 1, {'C','S','I','1',raw}, &error)) {
+                std::printf("empty application scope setup: %s\n", error.c_str()); return false;
+            }
+        }
+    }
+    if (unknown_effect >= 3 && unknown_effect != 11) {
+        Bytes unused_power{'C','P','L','1'};
+        adjudication_number(unused_power, 16 + static_cast<uint8_t>(ControlCleanupResourceKind::Power));
+        unused_power.insert(unused_power.end(), 32, 'a');
+        adjudication_number(unused_power, 1, 1);
+        adjudication_number(unused_power, sizeof(void*), 1);
+        if (!prepare_actual(200, ControlCleanupResourceKind::Power, unused_power)) {
+            std::printf("never-submitted power setup: %s\n", error.c_str()); return false;
+        }
+        if (unknown_effect == 3) {
+            auto malformed_power = unused_power;
+            malformed_power[12] = 'A'; // CPL1 object IDs are canonical lowercase hex.
+            if (!prepare_actual(201, ControlCleanupResourceKind::Power, malformed_power)) {
+                std::printf("malformed power setup: %s\n", error.c_str()); return false;
+            }
+        }
+        Bytes unused_block_input{'C','B','L','1'};
+        adjudication_number(unused_block_input, 18);
+        unused_block_input.insert(unused_block_input.end(), 32, 'b');
+        adjudication_number(unused_block_input, 1234, 4);
+        adjudication_number(unused_block_input, 777);
+        const auto append_name = [&](const std::string& value) {
+            const size_t length = value.size();
+            adjudication_number(unused_block_input, length, 2);
+            unused_block_input.insert(unused_block_input.end(), value.begin(), value.end());
+        };
+        append_name("WinSta0"); append_name("Default");
+        if (!prepare_actual(202, ControlCleanupResourceKind::BlockInput, unused_block_input)) {
+            std::printf("never-submitted block input setup: %s\n", error.c_str()); return false;
+        }
+        if (unknown_effect == 4) {
+            auto malformed_block_input = unused_block_input;
+            malformed_block_input[12] = 'B'; // CBL1 object IDs are canonical lowercase hex.
+            if (!prepare_actual(203, ControlCleanupResourceKind::BlockInput, malformed_block_input)) {
+                std::printf("malformed block input setup: %s\n", error.c_str()); return false;
+            }
+        }
+        Bytes unused_wallpaper{'C','W','L','1'};
+        adjudication_number(unused_wallpaper, 28);
+        unused_wallpaper.insert(unused_wallpaper.end(), 32, 'c');
+        adjudication_number(unused_wallpaper, original.process_id, 4);
+        adjudication_number(unused_wallpaper, original.os_session_id, 4);
+        adjudication_number(unused_wallpaper, original.process_created);
+        const auto append_wallpaper_field = [&](const std::string& value) {
+            adjudication_number(unused_wallpaper, value.size(), 2);
+            unused_wallpaper.insert(unused_wallpaper.end(), value.begin(), value.end());
+        };
+        append_wallpaper_field(original.store.owner_sid);
+        append_wallpaper_field("WinSta0"); append_wallpaper_field("Default");
+        if (!prepare_actual(204, ControlCleanupResourceKind::Wallpaper, unused_wallpaper)) {
+            std::printf("never-submitted wallpaper setup: %s\n", error.c_str()); return false;
+        }
+        Bytes unused_wallpaper_lease{'C','W','S','1'};
+        adjudication_number(unused_wallpaper_lease, 28);
+        const auto append_lease_field = [&](const std::string& value) {
+            adjudication_number(unused_wallpaper_lease, value.size(), 2);
+            unused_wallpaper_lease.insert(unused_wallpaper_lease.end(), value.begin(), value.end());
+        };
+        append_lease_field(std::string(32, 'd')); append_lease_field(std::string(32, 'c'));
+        adjudication_number(unused_wallpaper_lease, 204);
+        const auto& lease_baseline_context = unknown_effect == 16 ? cross_session_baseline : original;
+        append_lease_field(lease_baseline_context.store.host_id); append_lease_field(lease_baseline_context.store.host_fingerprint);
+        append_lease_field(lease_baseline_context.store.owner_sid); append_lease_field(lease_baseline_context.runtime_id);
+        append_lease_field(lease_baseline_context.session_id); adjudication_number(unused_wallpaper_lease, lease_baseline_context.connection_id);
+        append_lease_field(lease_baseline_context.subject);
+        unused_wallpaper_lease.insert(unused_wallpaper_lease.end(), lease_baseline_context.revision.begin(), lease_baseline_context.revision.end());
+        adjudication_number(unused_wallpaper_lease, lease_baseline_context.policy_serial);
+        adjudication_number(unused_wallpaper_lease, lease_baseline_context.os_session_id, 4);
+        adjudication_number(unused_wallpaper_lease, lease_baseline_context.process_id, 4);
+        adjudication_number(unused_wallpaper_lease, lease_baseline_context.process_created);
+        if (!prepare_actual(206, ControlCleanupResourceKind::Wallpaper, unused_wallpaper_lease)) {
+            std::printf("never-submitted wallpaper lease setup: %s\n", error.c_str()); return false;
+        }
+        if ((unknown_effect == 9 || unknown_effect == 16) && !journal->retire(original.session_id, 206, &error)) {
+            std::printf("never-acquired wallpaper lease retirement: %s\n", error.c_str()); return false;
+        }
+        if (unknown_effect == 16) {
+            ControlCleanupContext shared_lease_owner = original;
+            shared_lease_owner.session_id = std::string(32, '4'); shared_lease_owner.connection_id = 133;
+            Bytes shared_lease{'C','W','S','1'};
+            adjudication_number(shared_lease, 28);
+            const auto append_shared_lease_field = [&](const std::string& value) {
+                adjudication_number(shared_lease, value.size(), 2);
+                shared_lease.insert(shared_lease.end(), value.begin(), value.end());
+            };
+            append_shared_lease_field(std::string(32, 'e')); append_shared_lease_field(std::string(32, 'c'));
+            adjudication_number(shared_lease, 204);
+            append_shared_lease_field(cross_session_baseline.store.host_id);
+            append_shared_lease_field(cross_session_baseline.store.host_fingerprint);
+            append_shared_lease_field(cross_session_baseline.store.owner_sid);
+            append_shared_lease_field(cross_session_baseline.runtime_id);
+            append_shared_lease_field(cross_session_baseline.session_id);
+            adjudication_number(shared_lease, cross_session_baseline.connection_id);
+            append_shared_lease_field(cross_session_baseline.subject);
+            shared_lease.insert(shared_lease.end(), cross_session_baseline.revision.begin(), cross_session_baseline.revision.end());
+            adjudication_number(shared_lease, cross_session_baseline.policy_serial);
+            adjudication_number(shared_lease, cross_session_baseline.os_session_id, 4);
+            adjudication_number(shared_lease, cross_session_baseline.process_id, 4);
+            adjudication_number(shared_lease, cross_session_baseline.process_created);
+            if (!journal->begin(shared_lease_owner, &error) ||
+                !journal->prepare(shared_lease_owner.session_id, 207, ControlCleanupResourceKind::Wallpaper,
+                    shared_lease, &error)) {
+                std::printf("second shared-baseline lease setup: %s\n", error.c_str()); return false;
+            }
+        }
+        if (unknown_effect == 5) {
+            auto malformed_wallpaper = unused_wallpaper;
+            malformed_wallpaper[12] = 'C'; // CWL1 object IDs are canonical lowercase hex.
+            if (!prepare_actual(205, ControlCleanupResourceKind::Wallpaper, malformed_wallpaper)) {
+                std::printf("malformed wallpaper setup: %s\n", error.c_str()); return false;
+            }
+        }
+        if (unknown_effect == 6) {
+            auto malformed_wallpaper_lease = unused_wallpaper_lease;
+            malformed_wallpaper_lease[48] = 'D'; // CWS1 baseline object IDs are canonical lowercase hex.
+            if (!prepare_actual(207, ControlCleanupResourceKind::Wallpaper, malformed_wallpaper_lease) ||
+                !journal->retire(original.session_id, 207, &error)) {
+                std::printf("malformed wallpaper lease setup: %s\n", error.c_str()); return false;
+            }
+        }
+    }
     // A syntactically valid placeholder must not hide a committed native
     // effect. The successor test checks that this source stays unresolved.
     if (unknown_effect == 1 && !journal->effect_intent(original.session_id, input_observed, 1, {'C','I','N','1'}, &error)) {
@@ -300,6 +476,181 @@ bool produce_never_submitted_adjudication_lineage(const std::filesystem::path& b
             if (!journal->effect_intent(original.session_id, 100 + raw, 1, {'C','E','F',raw}, &error)) {
                 std::printf("unknown application native effect setup: %s\n", error.c_str()); return false;
             }
+        }
+    }
+    if (unknown_effect == 3 && !journal->effect_intent(original.session_id, 200, 1, {'C','P','I','1'}, &error)) {
+        std::printf("unknown power request effect setup: %s\n", error.c_str()); return false;
+    }
+    if (unknown_effect == 4 && !journal->effect_intent(original.session_id, 202, 1, {'C','B','I','1'}, &error)) {
+        std::printf("unknown block input effect setup: %s\n", error.c_str()); return false;
+    }
+    if (unknown_effect == 5 && !journal->effect_intent(original.session_id, 204, 1, {'C','W','I','1'}, &error)) {
+        std::printf("unknown wallpaper effect setup: %s\n", error.c_str()); return false;
+    }
+    if (unknown_effect == 6 && !journal->effect_intent(original.session_id, 206, 1, {'C','W','A','1'}, &error)) {
+        std::printf("unknown wallpaper lease effect setup: %s\n", error.c_str()); return false;
+    }
+    if (unknown_effect >= 7 && unknown_effect != 11) {
+        PowerRequestIntent power_create; power_create.object_id = std::string(32, 'a'); power_create.sequence = 1;
+        power_create.api = PowerRequestApi::Create; power_create.requirement = PowerRequestRequirement::None;
+        power_create.context_version = POWER_REQUEST_CONTEXT_VERSION; power_create.context_flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
+        power_create.reason = "chast: an authenticated remote session is active [" + power_create.object_id + "]";
+        Bytes power_create_intent;
+        if (!encode_control_cleanup_power_intent(power_create, power_create_intent, &error) ||
+            !journal->retire(original.session_id, 200, &error) ||
+            !journal->effect_not_submitted(original.session_id, 200, 1, power_create_intent, &error)) {
+            std::printf("power NotSubmitted setup: %s\n", error.c_str()); return false;
+        }
+
+        BlockInputIntent block_enable; block_enable.object_id = std::string(32, 'b');
+        block_enable.thread = {1234, 777, "WinSta0", "Default"}; block_enable.sequence = 1; block_enable.block = true;
+        Bytes block_enable_intent;
+        if (!encode_control_cleanup_block_input_intent(block_enable, block_enable_intent, &error) ||
+            !journal->effect_intent(original.session_id, 202, 1, block_enable_intent, &error) ||
+            !journal->retire(original.session_id, 202, &error) ||
+            !journal->effect_not_submitted(original.session_id, 202, 1, block_enable_intent, &error)) {
+            std::printf("BlockInput NotSubmitted setup: %s\n", error.c_str()); return false;
+        }
+
+        WallpaperDesktopContext wallpaper_desktop{original.process_id, original.os_session_id,
+            original.process_created, original.store.owner_sid, "WinSta0", "Default"};
+        WallpaperIntent wallpaper_capture{std::string(32, 'c'), wallpaper_desktop, 1, WallpaperApi::Capture, {}, false};
+        Bytes wallpaper_capture_intent;
+        if (!encode_control_cleanup_wallpaper_intent(wallpaper_capture, wallpaper_capture_intent, &error) ||
+            !journal->effect_intent(original.session_id, 204, 1, wallpaper_capture_intent, &error)) {
+            std::printf("wallpaper capture setup: %s\n", error.c_str()); return false;
+        }
+        if (unknown_effect == 12 || unknown_effect == 13 || unknown_effect == 14 || unknown_effect == 15 ||
+            unknown_effect == 17 || unknown_effect == 18 || unknown_effect == 19) {
+            Bytes wallpaper_capture_result;
+            if (!encode_control_cleanup_wallpaper_result(
+                    {1, WallpaperApi::Capture, 2, 0, L"C:\\wallpaper-baseline.jpg"}, wallpaper_capture_result, &error) ||
+                !journal->effect_result(original.session_id, 204, 1, wallpaper_capture_result, &error)) {
+                std::printf("wallpaper capture result setup: %s\n", error.c_str()); return false;
+            }
+        } else if (!journal->retire(original.session_id, 204, &error) ||
+            !journal->effect_not_submitted(original.session_id, 204, 1, wallpaper_capture_intent, &error)) {
+            std::printf("wallpaper NotSubmitted setup: %s\n", error.c_str()); return false;
+        }
+        if (unknown_effect == 12 || unknown_effect == 13 || unknown_effect == 14 || unknown_effect == 15 ||
+            unknown_effect == 17 || unknown_effect == 18 || unknown_effect == 19) {
+            Bytes lease_acquire{'C','W','A','1'};
+            const auto append_field = [&](const std::string& value) {
+                adjudication_number(lease_acquire, value.size(), 2);
+                lease_acquire.insert(lease_acquire.end(), value.begin(), value.end());
+            };
+            append_field(std::string(32, 'd')); append_field(std::string(32, 'c'));
+            adjudication_number(lease_acquire, 1, 1); adjudication_number(lease_acquire, 0); adjudication_number(lease_acquire, 1);
+            Bytes lease_result{'C','W','B','1'};
+            adjudication_number(lease_result, 1, 1); adjudication_number(lease_result, 0);
+            adjudication_number(lease_result, unknown_effect == 13 ? 2 : 1); adjudication_number(lease_result, 1);
+            if (!journal->effect_intent(original.session_id, 206, 1, lease_acquire, &error) ||
+                !journal->effect_result(original.session_id, 206, 1, lease_result, &error)) {
+                std::printf("wallpaper successful lease setup: %s\n", error.c_str()); return false;
+            }
+            if (unknown_effect == 14 || unknown_effect == 15 || unknown_effect == 17 ||
+                unknown_effect == 18 || unknown_effect == 19) {
+                Bytes lease_release{'C','W','A','1'};
+                const auto append_release_field = [&](const std::string& value) {
+                    adjudication_number(lease_release, value.size(), 2);
+                    lease_release.insert(lease_release.end(), value.begin(), value.end());
+                };
+                append_release_field(std::string(32, 'd')); append_release_field(std::string(32, 'c'));
+                adjudication_number(lease_release, 0, 1); adjudication_number(lease_release, 1); adjudication_number(lease_release, 2);
+                Bytes release_result{'C','W','B','1'};
+                adjudication_number(release_result, 0, 1); adjudication_number(release_result, 1);
+                adjudication_number(release_result, unknown_effect == 15 ? 2 : 0); adjudication_number(release_result, 2);
+                if (!journal->retire(original.session_id, 206, &error) ||
+                    !journal->cleanup_intent(original.session_id, 206, 2, lease_release, &error) ||
+                    ((unknown_effect != 18 && unknown_effect != 19) &&
+                        !journal->effect_result(original.session_id, 206, 2, release_result, &error))) {
+                    std::printf("wallpaper successful lease release setup: %s\n", error.c_str()); return false;
+                }
+                if (unknown_effect == 17) {
+                    Bytes reacquire{'C','W','A','1'};
+                    const auto append_reacquire_field = [&](const std::string& value) {
+                        adjudication_number(reacquire, value.size(), 2);
+                        reacquire.insert(reacquire.end(), value.begin(), value.end());
+                    };
+                    append_reacquire_field(std::string(32, 'd')); append_reacquire_field(std::string(32, 'c'));
+                    adjudication_number(reacquire, 1, 1); adjudication_number(reacquire, 0); adjudication_number(reacquire, 3);
+                    Bytes reacquire_result{'C','W','B','1'};
+                    adjudication_number(reacquire_result, 1, 1); adjudication_number(reacquire_result, 0);
+                    adjudication_number(reacquire_result, 1); adjudication_number(reacquire_result, 3);
+                    if (!journal->cleanup_intent(original.session_id, 206, 3, reacquire, &error) ||
+                        !journal->effect_result(original.session_id, 206, 3, reacquire_result, &error)) {
+                        std::printf("wallpaper sequence 3 setup: %s\n", error.c_str()); return false;
+                    }
+                }
+            }
+        }
+        if (unknown_effect == 19) {
+            WallpaperIntent remove{std::string(32, 'c'), wallpaper_desktop, 2, WallpaperApi::Remove, {}, false};
+            Bytes remove_intent;
+            if (!encode_control_cleanup_wallpaper_intent(remove, remove_intent, &error) ||
+                !journal->effect_intent(original.session_id, 204, 2, remove_intent, &error)) {
+                std::printf("unknown Wallpaper baseline setter setup: %s\n", error.c_str()); return false;
+            }
+        }
+        if (unknown_effect == 10) {
+            Bytes lease_acquire{'C','W','A','1'};
+            const auto append_field = [&](const std::string& value) {
+                adjudication_number(lease_acquire, value.size(), 2);
+                lease_acquire.insert(lease_acquire.end(), value.begin(), value.end());
+            };
+            append_field(std::string(32, 'd')); append_field(std::string(32, 'c'));
+            adjudication_number(lease_acquire, 1, 1); adjudication_number(lease_acquire, 0); adjudication_number(lease_acquire, 1);
+            if (!journal->effect_intent(original.session_id, 206, 1, lease_acquire, &error) ||
+                !journal->retire(original.session_id, 206, &error) ||
+                !journal->effect_not_submitted(original.session_id, 206, 1, lease_acquire, &error)) {
+                std::printf("wallpaper lease acquire NotSubmitted setup: %s\n", error.c_str()); return false;
+            }
+        }
+        if ((unknown_effect == 9 || unknown_effect == 10) && (!journal->retire(original.session_id, 18, &error) ||
+            !journal->retire(original.session_id, 28, &error) || !journal->retire(original.session_id, 29, &error))) {
+            std::printf("application scope retirement: %s\n", error.c_str()); return false;
+        }
+
+        const auto power_preparation_for = [&](char id) {
+            Bytes preparation{'C','P','L','1'};
+            adjudication_number(preparation, 16 + static_cast<uint8_t>(ControlCleanupResourceKind::Power));
+            preparation.insert(preparation.end(), 32, static_cast<uint8_t>(id));
+            adjudication_number(preparation, 1, 1); adjudication_number(preparation, sizeof(void*), 1);
+            return preparation;
+        };
+        const auto mismatched_power_preparation = power_preparation_for('e');
+        if (!prepare_actual(208, ControlCleanupResourceKind::Power, mismatched_power_preparation)) {
+            std::printf("mismatched power preparation setup: %s\n", error.c_str()); return false;
+        }
+        auto mismatched_power = power_create; mismatched_power.object_id = std::string(32, 'f');
+        mismatched_power.reason = "chast: an authenticated remote session is active [" + mismatched_power.object_id + "]";
+        Bytes mismatched_power_intent;
+        if (!encode_control_cleanup_power_intent(mismatched_power, mismatched_power_intent, &error) ||
+            !journal->retire(original.session_id, 208, &error) ||
+            !journal->effect_not_submitted(original.session_id, 208, 1, mismatched_power_intent, &error)) {
+            std::printf("mismatched power NotSubmitted setup: %s\n", error.c_str()); return false;
+        }
+
+        const auto later_power_preparation = power_preparation_for('d');
+        if (!prepare_actual(209, ControlCleanupResourceKind::Power, later_power_preparation)) {
+            std::printf("later power preparation setup: %s\n", error.c_str()); return false;
+        }
+        auto prior_create = power_create; prior_create.object_id = std::string(32, 'd');
+        prior_create.reason = "chast: an authenticated remote session is active [" + prior_create.object_id + "]";
+        Bytes prior_create_intent; Bytes prior_create_result;
+        if (!encode_control_cleanup_power_intent(prior_create, prior_create_intent, &error) ||
+            !journal->effect_intent(original.session_id, 209, 1, prior_create_intent, &error) ||
+            !encode_control_cleanup_power_result({1, PowerRequestApi::Create, 0x1234, 0, true}, prior_create_result, &error) ||
+            !journal->effect_result(original.session_id, 209, 1, prior_create_result, &error)) {
+            std::printf("prior power result setup: %s\n", error.c_str()); return false;
+        }
+        PowerRequestIntent later_set; later_set.object_id = prior_create.object_id; later_set.sequence = 2;
+        later_set.api = PowerRequestApi::Set; later_set.requirement = PowerRequestRequirement::System;
+        later_set.handle_value = 0x1234; Bytes later_set_intent;
+        if (!encode_control_cleanup_power_intent(later_set, later_set_intent, &error) ||
+            !journal->retire(original.session_id, 209, &error) ||
+            !journal->effect_not_submitted(original.session_id, 209, 2, later_set_intent, &error)) {
+            std::printf("later power NotSubmitted setup: %s\n", error.c_str()); return false;
         }
     }
     ExitProcess(0);
@@ -341,6 +692,12 @@ struct AdjudicationFixture {
         DWORD code = 99;
         return child.launch(std::wstring(flag) + L" \"" + scratch.base.wstring() + L"\" " + std::to_wstring(mode)) &&
             WaitForSingleObject(child.value.hProcess, 15000) == WAIT_OBJECT_0 && GetExitCodeProcess(child.value.hProcess, &code) && !code && source(std::move(options));
+    }
+    bool ready_wallpaper_baseline(unsigned mode = 0) {
+        DWORD code = 99;
+        return child.launch(L"--produce-wallpaper-baseline \"" + scratch.base.wstring() + L"\" " + std::to_wstring(mode)) &&
+            WaitForSingleObject(child.value.hProcess, 15000) == WAIT_OBJECT_0 &&
+            GetExitCodeProcess(child.value.hProcess, &code) && !code && source();
     }
     bool ready_clean_lineage() {
         DWORD code = 99;
@@ -409,9 +766,10 @@ struct AdjudicationFixture {
         if (code) { std::printf("multiple receiver producer exit code: %lu\n", code); return false; }
         return source();
     }
-    bool ready_predecessor_tree() {
+    bool ready_predecessor_tree(bool unknown_input = false) {
         DWORD code = 99;
-        return child.launch(L"--produce-complete-multiple-tree \"" + scratch.base.wstring() + L"\"") &&
+        return child.launch(L"--produce-complete-multiple-tree \"" + scratch.base.wstring() + L"\" " +
+            std::to_wstring(unknown_input ? 1 : 0)) &&
             WaitForSingleObject(child.value.hProcess, 30000) == WAIT_OBJECT_0 && GetExitCodeProcess(child.value.hProcess, &code) && !code && source();
     }
     bool ready_scoped_barriers() {
@@ -434,9 +792,344 @@ struct AdjudicationFixture {
         return security->authorize_cleanup_adjudication(r, h.value, "127.0.0.1:49300", now, &h.ticket, &error);
     }
 };
-bool produce_adjudication_complete_multiple_tree(const std::filesystem::path& base) {
+bool produce_wallpaper_baseline(const std::filesystem::path& base, unsigned mode) {
+    const auto producer = base / "producer"; const auto root = producer / "journal";
+    std::error_code ec; std::filesystem::create_directories(producer, ec);
+    ControlCleanupContext context; std::string error;
+    context.store.host_id = "observed-receiver-fixture"; context.store.host_fingerprint = std::string(64, 'a');
+    context.runtime_id = std::string(32, '1'); context.session_id = std::string(32, '2'); context.connection_id = 1;
+    context.subject = "alice"; context.revision.fill(8); context.policy_serial = 17;
+    if (ec || !capture_control_cleanup_process(context, &error) || !harden_machine_state_directory(root.wstring(), &error)) return false;
+    auto journal = ControlCleanupJournal::open(root.wstring(), context.store, &error);
+    if (!journal || !journal->begin(context, &error) ||
+        !journal->prepare(context.session_id, 28, ControlCleanupResourceKind::Wallpaper, {'C','S','P','1',12}, &error) ||
+        !journal->effect_intent(context.session_id, 28, 1, {'C','S','I','1',12}, &error) ||
+        !journal->effect_result(context.session_id, 28, 1, {'C','S','R','1',12}, &error)) return false;
+    const auto object = generate_control_cleanup_id();
+    WallpaperDesktopContext desktop{context.process_id, context.os_session_id, context.process_created,
+        context.store.owner_sid, "WinSta0", "Default"};
+    Bytes preparation{'C','W','L','1'}; adjudication_number(preparation, 28);
+    preparation.insert(preparation.end(), object.begin(), object.end());
+    adjudication_number(preparation, desktop.process_id, 4); adjudication_number(preparation, desktop.os_session_id, 4);
+    adjudication_number(preparation, desktop.process_created);
+    const auto field = [&](const std::string& value) {
+        adjudication_number(preparation, value.size(), 2); preparation.insert(preparation.end(), value.begin(), value.end());
+    };
+    field(desktop.owner_sid); field(desktop.window_station); field(desktop.desktop);
+    if (!journal->prepare_with_cleanup(context.session_id, 204, ControlCleanupResourceKind::Wallpaper, preparation, 64, &error)) return false;
+    const std::wstring baseline = L"C:\\synthetic\\wallpaper-baseline.png";
+    WallpaperIntent capture{object, desktop, 1, WallpaperApi::Capture, {}, false}; Bytes intent, result;
+    if (!encode_control_cleanup_wallpaper_intent(capture, intent, &error) ||
+        !journal->effect_intent(context.session_id, 204, 1, intent, &error) ||
+        !encode_control_cleanup_wallpaper_result({1, WallpaperApi::Capture, 1, 0, baseline}, result, &error) ||
+        !journal->effect_result(context.session_id, 204, 1, result, &error)) return false;
+    if (mode == 2) ExitProcess(0); // Capture succeeded, but no Remove intent was submitted.
+    WallpaperIntent remove{object, desktop, 2, WallpaperApi::Remove, {}, false};
+    if (!encode_control_cleanup_wallpaper_intent(remove, intent, &error) ||
+        !journal->effect_intent(context.session_id, 204, 2, intent, &error)) return false;
+    if (mode == 1) ExitProcess(0); // Leave the original setter result unknown.
+    if (!encode_control_cleanup_wallpaper_result({2, WallpaperApi::Remove, 1, 0, {}}, result, &error) ||
+        !journal->effect_result(context.session_id, 204, 2, result, &error)) return false;
+    ExitProcess(0);
+    return true;
+}
+void wallpaper_baseline_successor_recovery() {
+    const std::wstring baseline = L"C:\\synthetic\\wallpaper-baseline.png";
+    {
+        AdjudicationFixture f;
+        if (!f.ready_wallpaper_baseline()) { std::printf("Wallpaper baseline source: %s\n", f.error.c_str()); check(false, "synthetic exited CWL1 baseline history opens"); return; }
+        auto grant = f.grant("wallpaper-baseline-successor");
+        auto claim = grant ? f.request.journal->claim_adjudication(*f.security, grant, now, &f.error) : nullptr;
+        std::wstring live; std::vector<WallpaperApi> calls;
+        WallpaperApiProvider api = [&](const WallpaperIntent& intent) {
+            calls.push_back(intent.api);
+            if (intent.api == WallpaperApi::Restore) { live = intent.target; return WallpaperApiReturn{1, 0, {}}; }
+            return WallpaperApiReturn{1, 0, live};
+        };
+        WallpaperDesktopProvider desktop = [&](WallpaperDesktopContext& out, std::string*) {
+            if (!claim) return false;
+            out = {claim->owner().process_id, claim->owner().os_session_id, claim->owner().process_created,
+                claim->owner().store.owner_sid, "WinSta0", "Default"}; return true;
+        };
+        const bool recovered = claim && claim->recover_wallpaper_baselines(*f.security, now, api, desktop, &f.error);
+        const bool finalized = recovered && claim->finalize(*f.security, now, &f.error);
+        const bool replayed = finalized && f.request.journal->reconcile(&f.error);
+        const auto sessions = f.request.journal->sessions();
+        const auto original = std::find_if(sessions.begin(), sessions.end(), [](const auto& session) {
+            return session.context.session_id == std::string(32, '2');
+        });
+        const auto claimant = claim ? std::find_if(sessions.begin(), sessions.end(), [&](const auto& session) {
+            return session.context == claim->owner();
+        }) : sessions.end();
+        const auto proof = claimant == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
+            std::find_if(claimant->resources.begin(), claimant->resources.end(), [&](const auto& resource) {
+                return resource.id == ControlCleanupAdjudicationClaim::participant_resource_id(std::string(32, '2'), 204, 18);
+            });
+        check(replayed && live == baseline && calls == std::vector<WallpaperApi>{WallpaperApi::QueryCurrent,
+                WallpaperApi::Restore, WallpaperApi::QueryCurrent} && original != sessions.end() && original->verified() &&
+            claimant != sessions.end() && claimant->verified() && proof != claimant->resources.end() &&
+            proof->prepared.size() >= 4 && std::equal(proof->prepared.begin(), proof->prepared.begin() + 4, "CWP3"),
+            "successor queries the exact desktop, restores only an empty wallpaper, verifies it, and replays finalization");
+    }
+    {
+        AdjudicationFixture f;
+        if (!f.ready_wallpaper_baseline(1)) { check(false, "unknown original wallpaper result fixture opens"); return; }
+        auto grant = f.grant("wallpaper-baseline-unknown-original");
+        auto claim = grant ? f.request.journal->claim_adjudication(*f.security, grant, now, &f.error) : nullptr;
+        unsigned calls = 0;
+        WallpaperApiProvider api = [&](const WallpaperIntent&) { ++calls; return WallpaperApiReturn{1, 0, baseline}; };
+        WallpaperDesktopProvider desktop = [&](WallpaperDesktopContext& out, std::string*) {
+            if (!claim) return false;
+            out = {claim->owner().process_id, claim->owner().os_session_id, claim->owner().process_created,
+                claim->owner().store.owner_sid, "WinSta0", "Default"}; return true;
+        };
+        const auto before = f.request.journal->sequence();
+        const bool accepted = claim && claim->recover_wallpaper_baselines(*f.security, now, api, desktop, &f.error);
+        const auto sessions = f.request.journal->sessions();
+        const auto original = std::find_if(sessions.begin(), sessions.end(), [](const auto& session) {
+            return session.context.session_id == std::string(32, '2');
+        });
+        const auto source = original == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
+            std::find_if(original->resources.begin(), original->resources.end(), [](const auto& resource) { return resource.id == 204; });
+        check(accepted && calls == 0 && f.request.journal->sequence() == before && original != sessions.end() &&
+            source != original->resources.end() && source->effect_pending,
+            "unknown original Wallpaper setter result remains pending and is never replayed by a successor");
+    }
+    {
+        AdjudicationFixture f;
+        if (!f.ready_wallpaper_baseline()) { check(false, "known successor query restart fixture opens"); return; }
+        auto grant = f.grant("wallpaper-baseline-known-query-restart");
+        auto claim = grant ? f.request.journal->claim_adjudication(*f.security, grant, now, &f.error) : nullptr;
+        std::wstring live; std::vector<WallpaperApi> calls; unsigned desktop_calls = 0;
+        bool allow_desktop = false;
+        WallpaperApiProvider api = [&](const WallpaperIntent& intent) {
+            calls.push_back(intent.api);
+            if (intent.api == WallpaperApi::Restore) { live = intent.target; return WallpaperApiReturn{1, 0, {}}; }
+            return WallpaperApiReturn{1, 0, live};
+        };
+        WallpaperDesktopProvider desktop = [&](WallpaperDesktopContext& out, std::string*) {
+            if (!claim) return false;
+            ++desktop_calls;
+            out = {claim->owner().process_id, claim->owner().os_session_id, claim->owner().process_created,
+                claim->owner().store.owner_sid, "WinSta0", "Default"};
+            return allow_desktop || desktop_calls != 3;
+        };
+        const bool first_attempt = claim && claim->recover_wallpaper_baselines(*f.security, now, api, desktop, &f.error);
+        const bool replayed = f.request.journal->reconcile(&f.error);
+        allow_desktop = true;
+        const bool resumed = replayed && claim && claim->recover_wallpaper_baselines(*f.security, now, api, desktop, &f.error);
+        const bool finalized = resumed && claim->finalize(*f.security, now, &f.error);
+        check(!first_attempt && replayed && resumed && finalized && live == baseline && calls ==
+            std::vector<WallpaperApi>{WallpaperApi::QueryCurrent, WallpaperApi::Restore, WallpaperApi::QueryCurrent},
+            "retry rebuilds a known terminal query and continues without repeating it");
+    }
+    {
+        AdjudicationFixture f;
+        if (!f.ready_wallpaper_baseline()) { check(false, "not-submitted successor query retry fixture opens"); return; }
+        auto grant = f.grant("wallpaper-baseline-not-submitted-query-retry");
+        auto claim = grant ? f.request.journal->claim_adjudication(*f.security, grant, now, &f.error) : nullptr;
+        std::wstring live; std::vector<WallpaperApi> calls; unsigned desktop_calls = 0;
+        WallpaperApiProvider api = [&](const WallpaperIntent& intent) {
+            calls.push_back(intent.api);
+            if (intent.api == WallpaperApi::Restore) { live = intent.target; return WallpaperApiReturn{1, 0, {}}; }
+            return WallpaperApiReturn{1, 0, live};
+        };
+        WallpaperDesktopProvider desktop = [&](WallpaperDesktopContext& out, std::string*) {
+            if (!claim) return false;
+            ++desktop_calls;
+            out = {claim->owner().process_id, claim->owner().os_session_id, claim->owner().process_created,
+                claim->owner().store.owner_sid, "WinSta0", "Default"};
+            if (desktop_calls == 2) { out.desktop = "ChangedDuringIntent"; return true; }
+            return true;
+        };
+        const bool first_attempt = claim && claim->recover_wallpaper_baselines(*f.security, now, api, desktop, &f.error);
+        const auto after_first_attempt = f.request.journal->sessions();
+        const auto first_owner = claim ? std::find_if(after_first_attempt.begin(), after_first_attempt.end(), [&](const auto& session) {
+            return session.context == claim->owner();
+        }) : after_first_attempt.end();
+        const bool persisted_not_submitted = first_owner != after_first_attempt.end() &&
+            std::any_of(first_owner->resources.begin(), first_owner->resources.end(), [](const auto& resource) {
+                return resource.prepared.size() >= 4 && std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CWO1") &&
+                    resource.effect_not_submitted && resource.disposition == ControlCleanupDisposition::Verified;
+            });
+        const bool replayed = f.request.journal->reconcile(&f.error);
+        const bool resumed = replayed && claim && claim->recover_wallpaper_baselines(*f.security, now, api, desktop, &f.error);
+        const bool finalized = resumed && claim->finalize(*f.security, now, &f.error);
+        const bool final_replay = finalized && f.request.journal->reconcile(&f.error);
+        check(!first_attempt && persisted_not_submitted && replayed && resumed && final_replay && live == baseline && calls ==
+            std::vector<WallpaperApi>{WallpaperApi::QueryCurrent, WallpaperApi::Restore, WallpaperApi::QueryCurrent},
+            "known not-submitted successor intent remains terminal and a fresh fenced attempt completes after replay");
+    }
+    {
+        AdjudicationFixture f;
+        if (!f.ready_wallpaper_baseline()) { check(false, "external-change Wallpaper fixture opens"); return; }
+        auto grant = f.grant("wallpaper-baseline-external-change");
+        auto claim = grant ? f.request.journal->claim_adjudication(*f.security, grant, now, &f.error) : nullptr;
+        const std::wstring external = L"C:\\synthetic\\external.png"; std::vector<WallpaperApi> calls;
+        WallpaperApiProvider api = [&](const WallpaperIntent& intent) {
+            calls.push_back(intent.api); return WallpaperApiReturn{1, 0, external};
+        };
+        WallpaperDesktopProvider desktop = [&](WallpaperDesktopContext& out, std::string*) {
+            if (!claim) return false;
+            out = {claim->owner().process_id, claim->owner().os_session_id, claim->owner().process_created,
+                claim->owner().store.owner_sid, "WinSta0", "Default"}; return true;
+        };
+        const bool recovered = claim && claim->recover_wallpaper_baselines(*f.security, now, api, desktop, &f.error);
+        const bool finalized = recovered && claim->finalize(*f.security, now, &f.error);
+        check(finalized && calls == std::vector<WallpaperApi>{WallpaperApi::QueryCurrent},
+            "successor preserves a nonempty external Wallpaper change without invoking the setter");
+    }
+    {
+        AdjudicationFixture f;
+        if (!f.ready_wallpaper_baseline()) { check(false, "unknown successor setter fixture opens"); return; }
+        auto grant = f.grant("wallpaper-baseline-unknown-successor-setter");
+        auto claim = grant ? f.request.journal->claim_adjudication(*f.security, grant, now, &f.error) : nullptr;
+        std::wstring live; std::vector<WallpaperApi> calls;
+        WallpaperApiProvider api = [&](const WallpaperIntent& intent) -> WallpaperApiReturn {
+            calls.push_back(intent.api);
+            if (intent.api == WallpaperApi::Restore) throw std::runtime_error("synthetic lost setter result");
+            return {1, 0, live};
+        };
+        WallpaperDesktopProvider desktop = [&](WallpaperDesktopContext& out, std::string*) {
+            if (!claim) return false;
+            out = {claim->owner().process_id, claim->owner().os_session_id, claim->owner().process_created,
+                claim->owner().store.owner_sid, "WinSta0", "Default"}; return true;
+        };
+        const bool recovered = claim && claim->recover_wallpaper_baselines(*f.security, now, api, desktop, &f.error);
+        const auto sessions = f.request.journal->sessions();
+        const auto claimant = claim ? std::find_if(sessions.begin(), sessions.end(), [&](const auto& session) {
+            return session.context == claim->owner();
+        }) : sessions.end();
+        const bool unknown_restore = claimant != sessions.end() && std::any_of(claimant->resources.begin(), claimant->resources.end(),
+            [](const auto& resource) {
+                if (resource.prepared.size() < 4 || !std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CWO1")) return false;
+                WallpaperIntent intent;
+                return resource.effect_pending && decode_control_cleanup_wallpaper_intent(resource.effect_intent, intent, nullptr) &&
+                    intent.api == WallpaperApi::Restore;
+            });
+        const bool reconciled = f.request.journal->reconcile(&f.error);
+        const bool retried = claim && claim->recover_wallpaper_baselines(*f.security, now, api, desktop, &f.error);
+        const auto before_finalize = f.request.journal->sequence();
+        const bool finalized = claim && claim->finalize(*f.security, now, &f.error);
+        check(!recovered && reconciled && !retried && calls == std::vector<WallpaperApi>{WallpaperApi::QueryCurrent, WallpaperApi::Restore} &&
+            unknown_restore && !finalized &&
+            f.request.journal->sequence() == before_finalize,
+            "lost successor setter result remains pending across replay and retry without repeating the setter");
+    }
+    {
+        AdjudicationFixture f;
+        if (!f.ready_wallpaper_baseline()) { check(false, "unknown successor query fixture opens"); return; }
+        auto grant = f.grant("wallpaper-baseline-unknown-query");
+        auto claim = grant ? f.request.journal->claim_adjudication(*f.security, grant, now, &f.error) : nullptr;
+        std::vector<WallpaperApi> calls;
+        WallpaperApiProvider api = [&](const WallpaperIntent& intent) -> WallpaperApiReturn {
+            calls.push_back(intent.api); throw std::runtime_error("synthetic lost query result");
+        };
+        WallpaperDesktopProvider desktop = [&](WallpaperDesktopContext& out, std::string*) {
+            if (!claim) return false;
+            out = {claim->owner().process_id, claim->owner().os_session_id, claim->owner().process_created,
+                claim->owner().store.owner_sid, "WinSta0", "Default"}; return true;
+        };
+        const bool recovered = claim && claim->recover_wallpaper_baselines(*f.security, now, api, desktop, &f.error);
+        const bool reconciled = f.request.journal->reconcile(&f.error);
+        const bool retried = claim && claim->recover_wallpaper_baselines(*f.security, now, api, desktop, &f.error);
+        const auto before_finalize = f.request.journal->sequence();
+        const bool finalized = claim && claim->finalize(*f.security, now, &f.error);
+        check(!recovered && reconciled && !retried && calls == std::vector<WallpaperApi>{WallpaperApi::QueryCurrent} && !finalized &&
+            f.request.journal->sequence() == before_finalize,
+            "unknown successor query remains pending across replay and is not treated as a restored baseline");
+    }
+    {
+        AdjudicationFixture f;
+        if (!f.ready_wallpaper_baseline()) { check(false, "Wallpaper identity mismatch fixture opens"); return; }
+        auto grant = f.grant("wallpaper-baseline-identity-mismatch");
+        auto claim = grant ? f.request.journal->claim_adjudication(*f.security, grant, now, &f.error) : nullptr;
+        unsigned api_calls = 0, desktop_calls = 0;
+        WallpaperApiProvider api = [&](const WallpaperIntent&) { ++api_calls; return WallpaperApiReturn{1, 0, {}}; };
+        WallpaperDesktopProvider desktop = [&](WallpaperDesktopContext& out, std::string*) {
+            if (!claim) return false;
+            out = {claim->owner().process_id, claim->owner().os_session_id, claim->owner().process_created,
+                claim->owner().store.owner_sid, "WinSta0", "OtherDesktop"};
+            ++desktop_calls; return true;
+        };
+        const auto before = f.request.journal->sequence();
+        const bool recovered = claim && claim->recover_wallpaper_baselines(*f.security, now, api, desktop, &f.error);
+        const bool finalized = claim && claim->finalize(*f.security, now, &f.error);
+        check(!recovered && !finalized && api_calls == 0 && desktop_calls == 1 &&
+            f.request.journal->sequence() == before,
+            "successor refuses a mismatched interactive desktop before persisting or invoking any wallpaper API");
+    }
+    {
+        AdjudicationFixture f;
+        if (!f.ready_wallpaper_baseline(2)) { check(false, "Capture-only Wallpaper source fixture opens"); return; }
+        auto grant = f.grant("wallpaper-baseline-capture-only");
+        auto claim = grant ? f.request.journal->claim_adjudication(*f.security, grant, now, &f.error) : nullptr;
+        unsigned api_calls = 0, desktop_calls = 0;
+        WallpaperApiProvider api = [&](const WallpaperIntent&) { ++api_calls; return WallpaperApiReturn{1, 0, {}}; };
+        WallpaperDesktopProvider desktop = [&](WallpaperDesktopContext&, std::string*) { ++desktop_calls; return false; };
+        const bool recovered = claim && claim->recover_wallpaper_baselines(*f.security, now, api, desktop, &f.error);
+        const bool finalized = recovered && claim->finalize(*f.security, now, &f.error);
+        const bool replayed = finalized && f.request.journal->reconcile(&f.error);
+        const auto sessions = f.request.journal->sessions();
+        const auto original = std::find_if(sessions.begin(), sessions.end(), [](const auto& session) {
+            return session.context.session_id == std::string(32, '2');
+        });
+        check(replayed && api_calls == 0 && desktop_calls == 0 && original != sessions.end() && original->verified(),
+            "Capture with no submitted Remove closes from producer exit proof without querying or changing the desktop");
+    }
+    {
+        AdjudicationFixture f;
+        if (!f.ready_wallpaper_baseline()) { check(false, "coordinator Wallpaper source fixture opens"); return; }
+        std::mutex api_mutex;
+        std::wstring live;
+        std::vector<WallpaperApi> calls;
+        std::shared_ptr<ControlCleanupAdjudicationClaim> claim;
+        WallpaperApiProvider api = [&](const WallpaperIntent& intent) {
+            std::lock_guard guard(api_mutex);
+            calls.push_back(intent.api);
+            if (intent.api == WallpaperApi::Restore) { live = intent.target; return WallpaperApiReturn{1, 0, {}}; }
+            return WallpaperApiReturn{1, 0, live};
+        };
+        WallpaperDesktopProvider desktop = [&](WallpaperDesktopContext& out, std::string*) {
+            if (!claim) return false;
+            out = {claim->owner().process_id, claim->owner().os_session_id, claim->owner().process_created,
+                claim->owner().store.owner_sid, "WinSta0", "Default"};
+            return true;
+        };
+        ControlCleanupCoordinator coordinator(f.request.journal, api, desktop);
+        auto h = f.ticket(f.request, "wallpaper-baseline-coordinator-retry");
+        const auto original = f.request.producers->lineage()->original().context.session_id;
+        claim = coordinator.adjudicate(original, h.value, "127.0.0.1:49329", h.ticket, *f.security, now, &f.error);
+        std::string recovery_error;
+        const auto tree = claim ? coordinator.recover_file_tree(claim, f.security, [] { return now; }, &recovery_error) : nullptr;
+        const auto sources = claim ? coordinator.recover_file_sources(claim, f.security, [] { return now; }, &recovery_error) : nullptr;
+        if (tree && sources) coordinator.retry();
+        const auto sessions = f.request.journal->sessions();
+        const bool finalized = claim && !claim->current(*f.security, now, nullptr) && sessions.size() == 2 &&
+            std::all_of(sessions.begin(), sessions.end(), [](const auto& session) { return session.ended && session.verified(); });
+        std::vector<WallpaperApi> observed_calls;
+        std::wstring observed_live;
+        {
+            std::lock_guard guard(api_mutex);
+            observed_calls = calls; observed_live = live;
+        }
+        check(tree && sources && tree->status().complete && sources->status().complete && finalized &&
+            observed_live == baseline && observed_calls == std::vector<WallpaperApi>{WallpaperApi::QueryCurrent,
+                WallpaperApi::Restore, WallpaperApi::QueryCurrent},
+            "coordinator retries Wallpaper baseline recovery with injected APIs before atomic finalization");
+    }
+}
+bool produce_adjudication_complete_multiple_tree(const std::filesystem::path& base, bool unknown_input = false) {
     AdjudicationFixture f(base);
     if (!f.ready_multiple_final_receivers()) { std::printf("predecessor receiver tree source: %s\n", f.error.c_str()); return false; }
+    if (unknown_input && !f.request.journal->effect_intent(
+        f.request.producers->lineage()->original().context.session_id, 2, 1, {'C','I','N','1'}, &f.error)) {
+        std::printf("predecessor unknown Input setup: %s\n", f.error.c_str()); return false;
+    }
+    if (unknown_input) {
+        f.request.journal.reset();
+        if (!f.source()) { std::printf("predecessor unknown Input lineage refresh: %s\n", f.error.c_str()); return false; }
+    }
     const auto claim = f.request.journal->claim_adjudication(*f.security, f.grant("predecessor-complete-receiver-tree"), now, &f.error);
     std::string tree_error;
     const auto tree = claim ? ControlCleanupFileTreeRecovery::allocate(claim, f.security, [] { return now; }, &tree_error) : nullptr;
@@ -719,21 +1412,45 @@ void adjudication_receipts_across_policy_change() {
             "both complete policy receipts survive journal close and reopen unchanged");
     }
 }
-void adjudication_never_submitted_and_unknown_effects() {
-    for (const int unknown_effect : {0, 1, 2}) {
+void adjudication_never_submitted_and_unknown_effects(const std::vector<int>& cases = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}) {
+    for (const int unknown_effect : cases) {
         const bool unknown_input = unknown_effect == 1;
         AdjudicationFixture f;
         if (!f.ready_never_submitted(unknown_effect)) {
+            if (unknown_effect == 6 && f.error == "Wallpaper shared-baseline inventory contains an undecodable CWS1 reference") {
+                check(true, "an undecodable CWS1 anywhere in the shared-baseline inventory blocks dependency claims");
+                continue;
+            }
+            std::printf("never-submitted case %d setup failed: %s\n", unknown_effect, f.error.c_str());
             check(false, "never-submitted source and exact departed producer evidence reconstruct"); continue;
         }
-        ControlCleanupCoordinator coordinator(f.request.journal);
+        std::shared_ptr<ControlCleanupAdjudicationClaim> wallpaper_claim;
+        unsigned wallpaper_api_calls = 0;
+        WallpaperApiProvider wallpaper_api = [&](const WallpaperIntent&) {
+            ++wallpaper_api_calls; return WallpaperApiReturn{1, 0, {}};
+        };
+        WallpaperDesktopProvider wallpaper_desktop = [&](WallpaperDesktopContext& desktop, std::string*) {
+            if (!wallpaper_claim) return false;
+            const auto& owner = wallpaper_claim->owner();
+            desktop = {owner.process_id, owner.os_session_id, owner.process_created,
+                owner.store.owner_sid, "WinSta0", "Default"};
+            return true;
+        };
+        ControlCleanupCoordinator coordinator(f.request.journal, wallpaper_api, wallpaper_desktop);
         auto h = f.ticket(f.request, unknown_input ? "unknown-input-effect" :
-            unknown_effect == 2 ? "unknown-application-effects" : "never-submitted-effects");
+            unknown_effect == 2 ? "unknown-application-effects" :
+            unknown_effect >= 7 ? "unsubmitted-native-preparations" : "never-submitted-effects");
         const auto root = f.request.producers->lineage()->original().context.session_id;
         auto claim = coordinator.adjudicate(root, h.value, "127.0.0.1:49324", h.ticket, *f.security, now, &f.error);
+        wallpaper_claim = claim;
         std::string recovery_error;
         const auto tree = claim ? coordinator.recover_file_tree(claim, f.security, [] { return now; }, &recovery_error) : nullptr;
         const auto sources = claim ? coordinator.recover_file_sources(claim, f.security, [] { return now; }, &recovery_error) : nullptr;
+        bool unknown_release_baseline_recovery = unknown_effect != 18 && unknown_effect != 19;
+        std::string unknown_release_recovery_error;
+        if ((unknown_effect == 18 || unknown_effect == 19) && claim)
+            unknown_release_baseline_recovery = claim->recover_wallpaper_baselines(
+                *f.security, now, wallpaper_api, wallpaper_desktop, &unknown_release_recovery_error);
         if (tree && sources) coordinator.retry();
         const bool replayed = f.request.journal->reconcile(&recovery_error);
         const auto sessions = f.request.journal->sessions();
@@ -753,15 +1470,31 @@ void adjudication_never_submitted_and_unknown_effects() {
                     resource.disposition == ControlCleanupDisposition::Verified && resource.retirement_evidence.size() == 36 &&
                     std::equal(resource.retirement_evidence.begin(), resource.retirement_evidence.begin() + 4, "CNE1");
             });
-            const bool certificates = claimant != sessions.end() && std::count_if(claimant->resources.begin(), claimant->resources.end(), [](const auto& resource) {
+            const size_t certificate_count = claimant == sessions.end() ? 0 : std::count_if(claimant->resources.begin(), claimant->resources.end(), [](const auto& resource) {
                 return resource.prepared.size() >= 4 && std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CJR1") &&
                     resource.disposition == ControlCleanupDisposition::Verified;
-            }) == 14;
+            });
+            const bool certificates = certificate_count == 14;
+            const bool no_native_participants = claimant != sessions.end() && std::none_of(
+                claimant->resources.begin(), claimant->resources.end(), [&](const auto& resource) {
+                    return resource.id == ControlCleanupAdjudicationClaim::participant_resource_id(root, 200, 15) ||
+                        resource.id == ControlCleanupAdjudicationClaim::participant_resource_id(root, 202, 15) ||
+                        resource.id == ControlCleanupAdjudicationClaim::participant_resource_id(root, 204, 15) ||
+                        resource.id == ControlCleanupAdjudicationClaim::participant_resource_id(root, 206, 15);
+                });
+            const bool all_finalized = std::all_of(sessions.begin(), sessions.end(), [](const auto& session) { return session.ended && session.verified(); });
+            const bool receipt_complete = receipt != receipts.end() && receipt->state == "complete" &&
+                std::all_of(receipt->resources.begin(), receipt->resources.end(), [](const auto& resource) { return resource.state == "verified"; });
+            if (!(claim && tree && sources && tree->status().complete && sources->status().complete && replayed &&
+                never_submitted == 13 && certificates && no_native_participants && all_finalized &&
+                !claim->current(*f.security, now, nullptr) && receipt_complete)) {
+                std::printf("zero-effect fixture diagnostics: CNP=%zu CJR=%zu no-native=%d finalized=%d receipt=%s\n",
+                    never_submitted, certificate_count, no_native_participants, all_finalized,
+                    receipt == receipts.end() ? "missing" : receipt->state.c_str());
+            }
             check(claim && tree && sources && tree->status().complete && sources->status().complete && replayed && never_submitted == 13 && certificates &&
-                std::all_of(sessions.begin(), sessions.end(), [](const auto& session) { return session.ended && session.verified(); }) &&
-                !claim->current(*f.security, now, nullptr) && receipt != receipts.end() && receipt->state == "complete" &&
-                std::all_of(receipt->resources.begin(), receipt->resources.end(), [](const auto& resource) { return resource.state == "verified"; }),
-                "all 11 CSP1 application kinds, CIP1, untouched CIP2 and transport settle only through exact durable zero-effect proofs bound to producer exit evidence");
+                no_native_participants && all_finalized && !claim->current(*f.security, now, nullptr) && receipt_complete,
+                "supported CIP1/CIP2 and all CSP1 resources settle only through exact durable zero-effect proofs bound to producer exit evidence");
         } else if (unknown_input) {
             check(claim && tree && sources && tree->status().complete && sources->status().complete && replayed && original != sessions.end() &&
                 input_effect != original->resources.end() && input_effect->effect_pending && input_effect->effect_sequence == 1 &&
@@ -774,7 +1507,7 @@ void adjudication_never_submitted_and_unknown_effects() {
                         resource.id == ControlCleanupAdjudicationClaim::participant_resource_id(std::string(32, '2'), 3, 15);
                 }) && std::all_of(sessions.begin(), sessions.end(), [](const auto& session) { return !session.ended; }),
                 "an unknown Input effect remains pending and blocks finalization despite exact producer exit evidence");
-        } else {
+        } else if (unknown_effect == 2) {
             std::vector<uint64_t> expected_exit_only_ids;
             for (uint8_t raw = static_cast<uint8_t>(ControlCleanupResourceKind::BlockInput);
                  raw <= static_cast<uint8_t>(ControlCleanupResourceKind::Power); ++raw) {
@@ -811,6 +1544,596 @@ void adjudication_never_submitted_and_unknown_effects() {
                 matching_exit_only_participants == 0 &&
                 std::all_of(sessions.begin(), sessions.end(), [](const auto& session) { return !session.ended; }),
                 "unknown effects on all 11 CSP1 application kinds remain pending, create no exit-only participant and block finalization");
+        } else if (unknown_effect == 3) {
+            const auto pending_power = original == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
+                std::find_if(original->resources.begin(), original->resources.end(), [](const auto& resource) { return resource.id == 200; });
+            const auto power_exit_participant = claimant == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
+                std::find_if(claimant->resources.begin(), claimant->resources.end(), [&](const auto& resource) {
+                    return resource.id == ControlCleanupAdjudicationClaim::participant_resource_id(root, 200, 15);
+                });
+            const auto malformed_power_participant = claimant == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
+                std::find_if(claimant->resources.begin(), claimant->resources.end(), [&](const auto& resource) {
+                    return resource.id == ControlCleanupAdjudicationClaim::participant_resource_id(root, 201, 15);
+                });
+            check(claim && tree && sources && tree->status().complete && sources->status().complete && replayed &&
+                pending_power != (original == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} : original->resources.end()) &&
+                pending_power->effect_pending && pending_power->effect_sequence == 1 && pending_power->effect_result.empty() &&
+                claimant != sessions.end() && claim->current(*f.security, now, nullptr) &&
+                power_exit_participant == claimant->resources.end() && malformed_power_participant == claimant->resources.end() &&
+                receipt != receipts.end() && receipt->state == "cleanup_pending" &&
+                std::any_of(receipt->resources.begin(), receipt->resources.end(), [](const auto& resource) { return resource.id == 200 && resource.state == "pending"; }) &&
+                std::all_of(sessions.begin(), sessions.end(), [](const auto& session) { return !session.ended; }),
+                "a real CPL1 power request with an unknown native result remains pending and receives no zero-effect exit certificate");
+        } else if (unknown_effect == 4) {
+            const auto pending_block_input = original == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
+                std::find_if(original->resources.begin(), original->resources.end(), [](const auto& resource) { return resource.id == 202; });
+            const auto block_input_exit_participant = claimant == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
+                std::find_if(claimant->resources.begin(), claimant->resources.end(), [&](const auto& resource) {
+                    return resource.id == ControlCleanupAdjudicationClaim::participant_resource_id(root, 202, 15);
+                });
+            const auto malformed_block_input_participant = claimant == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
+                std::find_if(claimant->resources.begin(), claimant->resources.end(), [&](const auto& resource) {
+                    return resource.id == ControlCleanupAdjudicationClaim::participant_resource_id(root, 203, 15);
+                });
+            check(claim && tree && sources && tree->status().complete && sources->status().complete && replayed &&
+                pending_block_input != (original == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} : original->resources.end()) &&
+                pending_block_input->effect_pending && pending_block_input->effect_sequence == 1 && pending_block_input->effect_result.empty() &&
+                claimant != sessions.end() && claim->current(*f.security, now, nullptr) &&
+                block_input_exit_participant == claimant->resources.end() && malformed_block_input_participant == claimant->resources.end() &&
+                receipt != receipts.end() && receipt->state == "cleanup_pending" &&
+                std::any_of(receipt->resources.begin(), receipt->resources.end(), [](const auto& resource) { return resource.id == 202 && resource.state == "pending"; }) &&
+                std::all_of(sessions.begin(), sessions.end(), [](const auto& session) { return !session.ended; }),
+                "a real CBL1 BlockInput object with an unknown native result remains pending; malformed CBL1 receives no zero-effect exit certificate");
+        } else if (unknown_effect == 5) {
+            const auto pending_wallpaper = original == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
+                std::find_if(original->resources.begin(), original->resources.end(), [](const auto& resource) { return resource.id == 204; });
+            const auto wallpaper_exit_participant = claimant == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
+                std::find_if(claimant->resources.begin(), claimant->resources.end(), [&](const auto& resource) {
+                    return resource.id == ControlCleanupAdjudicationClaim::participant_resource_id(root, 204, 15);
+                });
+            const auto malformed_wallpaper_participant = claimant == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
+                std::find_if(claimant->resources.begin(), claimant->resources.end(), [&](const auto& resource) {
+                    return resource.id == ControlCleanupAdjudicationClaim::participant_resource_id(root, 205, 15);
+                });
+            check(claim && tree && sources && tree->status().complete && sources->status().complete && replayed &&
+                pending_wallpaper != (original == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} : original->resources.end()) &&
+                pending_wallpaper->effect_pending && pending_wallpaper->effect_sequence == 1 && pending_wallpaper->effect_result.empty() &&
+                claimant != sessions.end() && claim->current(*f.security, now, nullptr) &&
+                wallpaper_exit_participant == claimant->resources.end() && malformed_wallpaper_participant == claimant->resources.end() &&
+                receipt != receipts.end() && receipt->state == "cleanup_pending" &&
+                std::any_of(receipt->resources.begin(), receipt->resources.end(), [](const auto& resource) { return resource.id == 204 && resource.state == "pending"; }) &&
+                std::all_of(sessions.begin(), sessions.end(), [](const auto& session) { return !session.ended; }),
+                "a real CWL1 wallpaper object with an unknown native result remains pending; malformed CWL1 receives no zero-effect exit certificate");
+        } else if (unknown_effect == 6) {
+            const auto pending_wallpaper_lease = original == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
+                std::find_if(original->resources.begin(), original->resources.end(), [](const auto& resource) { return resource.id == 206; });
+            const auto wallpaper_lease_participant = claimant == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
+                std::find_if(claimant->resources.begin(), claimant->resources.end(), [&](const auto& resource) {
+                    return resource.id == ControlCleanupAdjudicationClaim::participant_resource_id(root, 206, 15);
+                });
+            const auto malformed_wallpaper_lease_participant = claimant == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
+                std::find_if(claimant->resources.begin(), claimant->resources.end(), [&](const auto& resource) {
+                    return resource.id == ControlCleanupAdjudicationClaim::participant_resource_id(root, 207, 15);
+                });
+            check(claim && tree && sources && tree->status().complete && sources->status().complete && replayed &&
+                pending_wallpaper_lease != (original == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} : original->resources.end()) &&
+                pending_wallpaper_lease->effect_pending && pending_wallpaper_lease->effect_sequence == 1 && pending_wallpaper_lease->effect_result.empty() &&
+                claimant != sessions.end() && claim->current(*f.security, now, nullptr) &&
+                wallpaper_lease_participant == claimant->resources.end() && malformed_wallpaper_lease_participant == claimant->resources.end() &&
+                receipt != receipts.end() && receipt->state == "cleanup_pending" &&
+                std::any_of(receipt->resources.begin(), receipt->resources.end(), [](const auto& resource) { return resource.id == 206 && resource.state == "pending"; }) &&
+                std::all_of(sessions.begin(), sessions.end(), [](const auto& session) { return !session.ended; }),
+                "a real CWS1 lease with an unknown native counter result remains pending; malformed baseline binding receives no zero-effect exit certificate");
+        } else if (unknown_effect == 7) {
+            const auto source_resource = [&](uint64_t id) -> const ControlCleanupResource* {
+                if (original == sessions.end()) return nullptr;
+                const auto found = std::find_if(original->resources.begin(), original->resources.end(),
+                    [&](const auto& resource) { return resource.id == id; });
+                return found == original->resources.end() ? nullptr : &*found;
+            };
+            const auto participant = [&](uint64_t source_id) -> const ControlCleanupResource* {
+                if (claimant == sessions.end()) return nullptr;
+                const auto id = ControlCleanupAdjudicationClaim::participant_resource_id(root, source_id, 15);
+                const auto found = std::find_if(claimant->resources.begin(), claimant->resources.end(),
+                    [&](const auto& resource) { return resource.id == id; });
+                return found == claimant->resources.end() ? nullptr : &*found;
+            };
+            const auto persisted_veto = [&](uint64_t id) {
+                const auto* resource = source_resource(id);
+                return resource && resource->disposition == ControlCleanupDisposition::Retiring &&
+                    !resource->effect_pending && resource->effect_not_submitted && resource->effect_sequence == 1 &&
+                    resource->effect_result == Bytes({'C','I','V','1'}) && !resource->effect_intent.empty();
+            };
+            const auto certified = [&](uint64_t id) {
+                const auto* resource = participant(id);
+                return resource && resource->prepared.size() >= 4 && std::equal(resource->prepared.begin(), resource->prepared.begin() + 4, "CNP1") &&
+                    resource->disposition == ControlCleanupDisposition::Verified && resource->retirement_evidence.size() == 36 &&
+                    std::equal(resource->retirement_evidence.begin(), resource->retirement_evidence.begin() + 4, "CNE1");
+            };
+            const auto pending_receipt_resource = [&](uint64_t id) {
+                return receipt != receipts.end() && std::any_of(receipt->resources.begin(), receipt->resources.end(),
+                    [&](const auto& resource) { return resource.session == root && resource.id == id && resource.state == "pending"; });
+            };
+            const auto* lease = source_resource(206);
+            const auto* power_scope = source_resource(29);
+            const auto* block_scope = source_resource(18);
+            const auto* wallpaper_scope = source_resource(28);
+            const bool parent_scopes_pending = power_scope && block_scope && wallpaper_scope &&
+                power_scope->effect_pending && block_scope->effect_pending && wallpaper_scope->effect_pending;
+            check(claim && tree && sources && tree->status().complete && sources->status().complete && replayed &&
+                original != sessions.end() && claimant != sessions.end() && persisted_veto(200) && persisted_veto(202) &&
+                persisted_veto(204) && certified(200) && certified(202) && certified(204) &&
+                !participant(206) && !participant(208) && !participant(209) && lease &&
+                !lease->effect_sequence && !lease->effect_pending && parent_scopes_pending &&
+                claim->current(*f.security, now, nullptr) && receipt != receipts.end() && receipt->state == "cleanup_pending" &&
+                pending_receipt_resource(18) && pending_receipt_resource(28) && pending_receipt_resource(29) &&
+                pending_receipt_resource(206) && std::all_of(sessions.begin(), sessions.end(), [](const auto& session) { return !session.ended; }),
+                "only exact first-operation CIV1 proofs settle Power Create, BlockInput enable and wallpaper Capture; mismatched/later intents, shared lease and aggregate scopes remain pending");
+        } else if (unknown_effect == 8) {
+            const auto pending_source = [&](uint64_t id) {
+                const auto* resource = original == sessions.end() ? nullptr : [&]() -> const ControlCleanupResource* {
+                    const auto found = std::find_if(original->resources.begin(), original->resources.end(),
+                        [&](const auto& item) { return item.id == id; });
+                    return found == original->resources.end() ? nullptr : &*found;
+                }();
+                return resource && resource->disposition == ControlCleanupDisposition::Retiring &&
+                    resource->effect_not_submitted && resource->effect_sequence == 1 &&
+                    resource->effect_result == Bytes({'C','I','V','1'});
+            };
+            const auto no_participant = [&](uint64_t source_id) {
+                return claimant != sessions.end() && std::none_of(claimant->resources.begin(), claimant->resources.end(),
+                    [&](const auto& resource) {
+                        return resource.id == ControlCleanupAdjudicationClaim::participant_resource_id(root, source_id, 15);
+                    });
+            };
+            const bool scopes_absent = original != sessions.end() &&
+                std::none_of(original->resources.begin(), original->resources.end(), [](const auto& resource) {
+                    return resource.id == 18 || resource.id == 28 || resource.id == 29;
+                });
+            check(claim && tree && sources && tree->status().complete && sources->status().complete && replayed &&
+                original != sessions.end() && claimant != sessions.end() && scopes_absent &&
+                pending_source(200) && pending_source(202) && pending_source(204) &&
+                no_participant(200) && no_participant(202) && no_participant(204) &&
+                claim->current(*f.security, now, nullptr) && receipt != receipts.end() && receipt->state == "cleanup_pending" &&
+                std::all_of(sessions.begin(), sessions.end(), [](const auto& session) { return !session.ended; }),
+                "a persisted first-operation CIV1 proof without an exact same-session scope parent cannot create exit participants or finalize");
+        } else if (unknown_effect == 9 || unknown_effect == 10) {
+            const auto source_resource = [&](uint64_t id) -> const ControlCleanupResource* {
+                if (original == sessions.end()) return nullptr;
+                const auto found = std::find_if(original->resources.begin(), original->resources.end(),
+                    [&](const auto& resource) { return resource.id == id; });
+                return found == original->resources.end() ? nullptr : &*found;
+            };
+            const auto participant = [&](uint64_t id, uint8_t role) -> const ControlCleanupResource* {
+                if (claimant == sessions.end()) return nullptr;
+                const auto id_value = ControlCleanupAdjudicationClaim::participant_resource_id(root, id, role);
+                const auto found = std::find_if(claimant->resources.begin(), claimant->resources.end(),
+                    [&](const auto& resource) { return resource.id == id_value; });
+                return found == claimant->resources.end() ? nullptr : &*found;
+            };
+            const auto* wallpaper_capture = source_resource(204);
+            const auto* wallpaper_lease = source_resource(206);
+            const auto* wallpaper_scope = source_resource(28);
+            const auto* lease_participant = participant(206, 15);
+            const auto* lease_certificate = participant(206, 13);
+            const auto scope_proven = [&](uint64_t id) {
+                const auto* scope_participant = participant(id, 16);
+                const auto* scope_certificate = participant(id, 13);
+                return scope_participant && scope_participant->prepared.size() >= 4 &&
+                    std::equal(scope_participant->prepared.begin(), scope_participant->prepared.begin() + 4, "CSP2") &&
+                    scope_participant->disposition == ControlCleanupDisposition::Verified &&
+                    scope_participant->retirement_evidence.size() == 36 &&
+                    std::equal(scope_participant->retirement_evidence.begin(), scope_participant->retirement_evidence.begin() + 4, "CSE2") &&
+                    scope_certificate && scope_certificate->disposition == ControlCleanupDisposition::Verified &&
+                    scope_certificate->prepared == scope_certificate->retirement_evidence;
+            };
+            const bool lease_certified = lease_participant && lease_participant->disposition == ControlCleanupDisposition::Verified &&
+                lease_participant->retirement_evidence.size() == 36 &&
+                std::equal(lease_participant->retirement_evidence.begin(), lease_participant->retirement_evidence.begin() + 4, "CNE1") &&
+                lease_certificate && lease_certificate->disposition == ControlCleanupDisposition::Verified &&
+                lease_certificate->prepared == lease_certificate->retirement_evidence;
+            const bool lease_proof_exact = wallpaper_lease && wallpaper_lease->prepared.size() >= 4 &&
+                std::equal(wallpaper_lease->prepared.begin(), wallpaper_lease->prepared.begin() + 4, "CWS1") &&
+                wallpaper_lease->disposition == ControlCleanupDisposition::Retiring && !wallpaper_lease->effect_pending &&
+                (unknown_effect == 9 ? (!wallpaper_lease->effect_sequence && !wallpaper_lease->effect_not_submitted &&
+                    wallpaper_lease->effect_intent.empty() && wallpaper_lease->effect_result.empty()) :
+                    (wallpaper_lease->effect_sequence == 1 && wallpaper_lease->effect_not_submitted &&
+                    wallpaper_lease->effect_result == Bytes({'C','I','V','1'}) && !wallpaper_lease->effect_intent.empty()));
+            check(claim && tree && sources && tree->status().complete && sources->status().complete && replayed &&
+                original != sessions.end() && claimant != sessions.end() && wallpaper_capture &&
+                wallpaper_capture->effect_not_submitted && wallpaper_capture->effect_sequence == 1 &&
+                wallpaper_capture->effect_result == Bytes({'C','I','V','1'}) && lease_proof_exact && lease_certified &&
+                scope_proven(18) && scope_proven(28) && !scope_proven(29) &&
+                wallpaper_scope && wallpaper_scope->effect_pending && wallpaper_scope->effect_intent == Bytes({'C','S','I','1',12}) &&
+                claim->current(*f.security, now, nullptr) && receipt != receipts.end() && receipt->state == "cleanup_pending" &&
+                std::any_of(receipt->resources.begin(), receipt->resources.end(), [](const auto& resource) {
+                    return resource.session == std::string(32, '2') && resource.id == 28 && resource.state == "pending";
+                }) && std::all_of(sessions.begin(), sessions.end(), [](const auto& session) { return !session.ended; }),
+                unknown_effect == 9 ? "resolved BlockInput and Wallpaper children certify their scopes; the unresolved Power child blocks its scope" :
+                    "NotSubmitted Wallpaper acquisition and resolved children certify BlockInput/Wallpaper scopes while unresolved Power remains pending");
+        } else if (unknown_effect == 16) {
+            const auto participant = [&](uint64_t source_id, uint8_t role) -> const ControlCleanupResource* {
+                if (claimant == sessions.end()) return nullptr;
+                const auto id = ControlCleanupAdjudicationClaim::participant_resource_id(root, source_id, role);
+                const auto found = std::find_if(claimant->resources.begin(), claimant->resources.end(),
+                    [&](const auto& resource) { return resource.id == id; });
+                return found == claimant->resources.end() ? nullptr : &*found;
+            };
+            const auto external = std::find_if(sessions.begin(), sessions.end(), [](const auto& session) {
+                return session.context.session_id == std::string(32, '3');
+            });
+            const auto shared_lease_owner = std::find_if(sessions.begin(), sessions.end(), [](const auto& session) {
+                return session.context.session_id == std::string(32, '4');
+            });
+            const auto external_baseline = external == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
+                std::find_if(external->resources.begin(), external->resources.end(), [](const auto& resource) {
+                    return resource.id == 204;
+                });
+            const auto shared_lease = shared_lease_owner == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
+                std::find_if(shared_lease_owner->resources.begin(), shared_lease_owner->resources.end(), [](const auto& resource) {
+                    return resource.id == 207;
+                });
+            const auto* lease = original == sessions.end() ? nullptr : [&]() -> const ControlCleanupResource* {
+                const auto found = std::find_if(original->resources.begin(), original->resources.end(), [](const auto& resource) {
+                    return resource.id == 206;
+                });
+                return found == original->resources.end() ? nullptr : &*found;
+            }();
+            const auto* wallpaper_scope = original == sessions.end() ? nullptr : [&]() -> const ControlCleanupResource* {
+                const auto found = std::find_if(original->resources.begin(), original->resources.end(), [](const auto& resource) {
+                    return resource.id == 28;
+                });
+                return found == original->resources.end() ? nullptr : &*found;
+            }();
+            const auto in_lineage = [&](const std::string& id) {
+                return claim && std::any_of(claim->lineage().sessions().begin(), claim->lineage().sessions().end(),
+                    [&](const auto* session) { return session->context.session_id == id; });
+            };
+            const auto records_sealed = [&](const std::string& id) {
+                if (!claim) return false;
+                const auto& records = claim->lineage().source()->records();
+                for (const auto index : claim->lineage().source_records())
+                    if (index < records.size() && records[index].session == id) return true;
+                return false;
+            };
+            const bool dependencies_fenced = claim && external != sessions.end() && shared_lease_owner != sessions.end() &&
+                in_lineage(std::string(32, '3')) && in_lineage(std::string(32, '4')) &&
+                records_sealed(std::string(32, '3')) && records_sealed(std::string(32, '4')) &&
+                external->adjudication_session == claim->owner().session_id &&
+                shared_lease_owner->adjudication_session == claim->owner().session_id &&
+                external->recovery_root.empty() && shared_lease_owner->recovery_root.empty();
+            const bool external_baseline_pending = external != sessions.end() && !external->ended &&
+                external_baseline != external->resources.end() &&
+                external_baseline->disposition == ControlCleanupDisposition::Open &&
+                !external_baseline->effect_pending && !external_baseline->effect_sequence &&
+                external_baseline->effect_intent.empty() && external_baseline->effect_result.empty() &&
+                external_baseline->retirement_evidence.empty();
+            const auto* lease_exit = participant(206, 15);
+            const auto* lease_certificate = participant(206, 13);
+            const bool lease_terminal_certified = lease_exit && lease_exit->prepared.size() >= 4 &&
+                std::equal(lease_exit->prepared.begin(), lease_exit->prepared.begin() + 4, "CNP1") &&
+                lease_exit->disposition == ControlCleanupDisposition::Verified &&
+                lease_exit->retirement_evidence.size() == 36 &&
+                std::equal(lease_exit->retirement_evidence.begin(), lease_exit->retirement_evidence.begin() + 4, "CNE1") &&
+                lease_certificate && lease_certificate->disposition == ControlCleanupDisposition::Verified &&
+                lease_certificate->prepared == lease_certificate->retirement_evidence;
+            const bool receipt_pending = receipt != receipts.end() && receipt->state == "cleanup_pending" &&
+                std::any_of(receipt->resources.begin(), receipt->resources.end(), [&](const auto& resource) {
+                    return resource.session == root && resource.id == 206 && resource.state == "pending";
+                }) && std::any_of(receipt->resources.begin(), receipt->resources.end(), [&](const auto& resource) {
+                    return resource.session == root && resource.id == 28 && resource.state == "pending";
+                });
+            const auto sequence_before_finalize = f.request.journal->sequence();
+            std::string finalization_error;
+            const bool finalized = claim && claim->finalize(*f.security, now, &finalization_error);
+            const bool finalization_blocked = !finalized && claim && claim->current(*f.security, now, nullptr) &&
+                f.request.journal->sequence() == sequence_before_finalize;
+            check(claim && tree && sources && tree->status().complete && sources->status().complete && replayed &&
+                original != sessions.end() && claimant != sessions.end() && lease &&
+                lease->prepared.size() >= 4 && std::equal(lease->prepared.begin(), lease->prepared.begin() + 4, "CWS1") &&
+                lease->disposition == ControlCleanupDisposition::Retiring && !lease->effect_sequence &&
+                lease_terminal_certified && !participant(206, 17) &&
+                wallpaper_scope && wallpaper_scope->effect_pending && dependencies_fenced &&
+                shared_lease != (shared_lease_owner == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} : shared_lease_owner->resources.end()) &&
+                shared_lease->prepared.size() >= 4 && std::equal(shared_lease->prepared.begin(), shared_lease->prepared.begin() + 4, "CWS1") &&
+                external_baseline_pending && receipt_pending && finalization_blocked,
+                "a cross-session CWL1 and every lease sharing it enter the claim fence; the lease terminal is certified while the unresolved baseline keeps finalization pending");
+            if (!(dependencies_fenced && external_baseline_pending && lease_terminal_certified && finalization_blocked))
+                std::printf("cross-session wallpaper diagnostics: dependencies_fenced=%d baseline_pending=%d lease_certified=%d finalized=%d current=%d sequence_before=%llu sequence_after=%llu finalization_error=%s recovery_error=%s\n",
+                    dependencies_fenced, external_baseline_pending, lease_terminal_certified, finalized,
+                    claim && claim->current(*f.security, now, nullptr),
+                    static_cast<unsigned long long>(sequence_before_finalize),
+                    static_cast<unsigned long long>(f.request.journal->sequence()), finalization_error.c_str(), recovery_error.c_str());
+        } else if (unknown_effect == 12 || unknown_effect == 13 || unknown_effect == 14 || unknown_effect == 15 ||
+            unknown_effect == 17 || unknown_effect == 18 || unknown_effect == 19) {
+            const auto source_resource = [&](uint64_t id) -> const ControlCleanupResource* {
+                if (original == sessions.end()) return nullptr;
+                const auto found = std::find_if(original->resources.begin(), original->resources.end(),
+                    [&](const auto& resource) { return resource.id == id; });
+                return found == original->resources.end() ? nullptr : &*found;
+            };
+            const auto participant = [&](uint64_t source_id, uint8_t role) -> const ControlCleanupResource* {
+                if (claimant == sessions.end()) return nullptr;
+                const auto id = ControlCleanupAdjudicationClaim::participant_resource_id(root, source_id, role);
+                const auto found = std::find_if(claimant->resources.begin(), claimant->resources.end(),
+                    [&](const auto& resource) { return resource.id == id; });
+                return found == claimant->resources.end() ? nullptr : &*found;
+            };
+            const auto* lease = source_resource(206);
+            const auto* baseline = source_resource(204);
+            const auto* wallpaper_scope = source_resource(28);
+            const auto* lease_exit = participant(206, 17);
+            const auto* unknown_release_participant = participant(206, 19);
+            const auto* lease_certificate = participant(206, 13);
+            const bool release = unknown_effect == 14;
+            const auto resolved = lease_exit && lease_exit->prepared.size() >= 4 &&
+                std::equal(lease_exit->prepared.begin(), lease_exit->prepared.begin() + 4, release ? "CWP2" : "CWP1") &&
+                lease_exit->disposition == ControlCleanupDisposition::Verified &&
+                lease_exit->retirement_evidence.size() == 36 &&
+                std::equal(lease_exit->retirement_evidence.begin(), lease_exit->retirement_evidence.begin() + 4, release ? "CWE2" : "CWE1") &&
+                lease_certificate && lease_certificate->prepared.size() >= 4 &&
+                std::equal(lease_certificate->prepared.begin(), lease_certificate->prepared.begin() + 4, "CJR1") &&
+                lease_certificate->disposition == ControlCleanupDisposition::Verified &&
+                lease_certificate->prepared == lease_certificate->retirement_evidence;
+            const bool released_sequence_two = (unknown_effect == 14 || unknown_effect == 15) && lease && lease->effect_sequence == 2 &&
+                !lease->effect_pending && !lease->effect_not_submitted && lease->effect_intent.size() == 89 &&
+                std::equal(lease->effect_intent.begin(), lease->effect_intent.begin() + 4, "CWA1") &&
+                lease->effect_result.size() == 29 && std::equal(lease->effect_result.begin(), lease->effect_result.begin() + 4, "CWB1") &&
+                lease->effect_intent[72] == 0 && lease->effect_intent[73] == 1 && lease->effect_intent[81] == 2 &&
+                lease->effect_result[4] == 0 && lease->effect_result[5] == 1 && lease->effect_result[21] == 2;
+            const bool sequence_three_present = unknown_effect == 17 && lease && lease->effect_sequence == 3 &&
+                !lease->effect_pending && !lease->effect_not_submitted && lease->effect_intent.size() == 89 &&
+                std::equal(lease->effect_intent.begin(), lease->effect_intent.begin() + 4, "CWA1") &&
+                lease->effect_result.size() == 29 && std::equal(lease->effect_result.begin(), lease->effect_result.begin() + 4, "CWB1") &&
+                lease->effect_intent[72] == 1 && lease->effect_intent[73] == 0 && lease->effect_intent[81] == 3 &&
+                lease->effect_result[4] == 1 && lease->effect_result[5] == 0 && lease->effect_result[13] == 1 &&
+                lease->effect_result[21] == 3;
+            const bool unknown_release_pending = (unknown_effect == 18 || unknown_effect == 19) && lease && lease->effect_sequence == 2 &&
+                lease->effect_pending && !lease->effect_not_submitted && lease->effect_intent.size() == 89 &&
+                std::equal(lease->effect_intent.begin(), lease->effect_intent.begin() + 4, "CWA1") &&
+                lease->effect_intent[72] == 0 && lease->effect_result.empty();
+            const bool source_exact = unknown_effect == 14 || unknown_effect == 15 ? released_sequence_two :
+                unknown_effect == 17 ? sequence_three_present : (unknown_effect == 18 || unknown_effect == 19) ? unknown_release_pending :
+                lease && lease->effect_sequence == 1 && !lease->effect_pending &&
+                !lease->effect_not_submitted && lease->effect_intent.size() >= 4 &&
+                std::equal(lease->effect_intent.begin(), lease->effect_intent.begin() + 4, "CWA1") &&
+                lease->effect_result.size() == 29 &&
+                std::equal(lease->effect_result.begin(), lease->effect_result.begin() + 4, "CWB1");
+            const auto* baseline_successor = participant(204, 18);
+            const auto* baseline_certificate = participant(204, 13);
+            const auto* wallpaper_scope_participant = participant(28, 16);
+            const auto* wallpaper_scope_certificate = participant(28, 13);
+            const auto* power_scope = source_resource(29);
+            const bool baseline_recovered = baseline && baseline->effect_sequence == 1 && !baseline->effect_pending &&
+                baseline->effect_result.size() >= 4 && std::equal(baseline->effect_result.begin(), baseline->effect_result.begin() + 4, "CWR1") &&
+                baseline_successor && baseline_successor->prepared.size() >= 4 &&
+                std::equal(baseline_successor->prepared.begin(), baseline_successor->prepared.begin() + 4, "CWP3") &&
+                baseline_successor->disposition == ControlCleanupDisposition::Verified &&
+                baseline_certificate && baseline_certificate->disposition == ControlCleanupDisposition::Verified &&
+                baseline_certificate->prepared == baseline_certificate->retirement_evidence;
+            const bool baseline_history_unknown = unknown_effect == 19 && baseline && baseline->effect_sequence == 2 &&
+                baseline->effect_pending && !baseline->effect_not_submitted && baseline->effect_result.empty() &&
+                baseline_successor == nullptr && baseline_certificate == nullptr;
+            const bool unknown_release_owner_settled = unknown_effect == 18 && unknown_release_participant &&
+                unknown_release_participant->prepared.size() >= 4 &&
+                std::equal(unknown_release_participant->prepared.begin(), unknown_release_participant->prepared.begin() + 4, "CWP4") &&
+                unknown_release_participant->disposition == ControlCleanupDisposition::Verified &&
+                unknown_release_participant->retirement_evidence.size() == 36 &&
+                std::equal(unknown_release_participant->retirement_evidence.begin(),
+                    unknown_release_participant->retirement_evidence.begin() + 4, "CWE4") &&
+                lease_certificate && lease_certificate->prepared.size() >= 4 &&
+                std::equal(lease_certificate->prepared.begin(), lease_certificate->prepared.begin() + 4, "CJR1") &&
+                lease_certificate->disposition == ControlCleanupDisposition::Verified &&
+                lease_certificate->prepared == lease_certificate->retirement_evidence;
+            const bool wallpaper_scope_recovered = wallpaper_scope_participant &&
+                wallpaper_scope_participant->prepared.size() >= 4 &&
+                std::equal(wallpaper_scope_participant->prepared.begin(), wallpaper_scope_participant->prepared.begin() + 4, "CSP2") &&
+                wallpaper_scope_participant->disposition == ControlCleanupDisposition::Verified &&
+                wallpaper_scope_certificate && wallpaper_scope_certificate->disposition == ControlCleanupDisposition::Verified &&
+                wallpaper_scope_certificate->prepared == wallpaper_scope_certificate->retirement_evidence;
+            const bool power_scope_pending = power_scope && power_scope->effect_pending && power_scope->effect_intent == Bytes({'C','S','I','1',13}) &&
+                participant(29, 16) == nullptr;
+            const bool success = unknown_effect == 12 || unknown_effect == 14;
+            const auto receipt_state_for = [&](uint64_t id, const std::string& state) {
+                return receipt != receipts.end() && std::any_of(receipt->resources.begin(), receipt->resources.end(),
+                    [&](const auto& item) { return item.session == root && item.id == id && item.state == state; });
+            };
+            const bool receipt_states = receipt != receipts.end() && receipt->state == "cleanup_pending" &&
+                receipt_state_for(204, "pending") &&
+                receipt_state_for(28, "pending") && receipt_state_for(29, "pending");
+            const bool lease_receipt_pending = receipt_state_for(206, "pending");
+            bool release_finalization_blocked_by_scope = unknown_effect != 14;
+            if (unknown_effect == 14 && claim) {
+                const auto before = f.request.journal->sequence();
+                std::string finalization_error;
+                const bool finalized = claim->finalize(*f.security, now, &finalization_error);
+                release_finalization_blocked_by_scope = !finalized && claim->current(*f.security, now, nullptr) &&
+                    f.request.journal->sequence() == before && finalization_error.find(":29 tag=CSP1") != std::string::npos;
+                if (!release_finalization_blocked_by_scope)
+                    std::printf("wallpaper sequence 2 diagnostics: resolved=%d cert=%d source_exact=%d baseline=%d wallpaper_scope=%d power_scope=%d finalized=%d current=%d sequence_before=%llu sequence_after=%llu finalization_error=%s recovery_error=%s\n",
+                        resolved, lease_certificate != nullptr, source_exact, baseline_recovered, wallpaper_scope_recovered,
+                        power_scope_pending, finalized,
+                        claim->current(*f.security, now, nullptr), static_cast<unsigned long long>(before),
+                        static_cast<unsigned long long>(f.request.journal->sequence()), finalization_error.c_str(), recovery_error.c_str());
+            } else if ((unknown_effect == 17 || unknown_effect == 18 || unknown_effect == 19) && claim) {
+                const auto before = f.request.journal->sequence();
+                std::string finalization_error;
+                const bool finalized = claim->finalize(*f.security, now, &finalization_error);
+                release_finalization_blocked_by_scope = !finalized && claim->current(*f.security, now, nullptr) &&
+                    f.request.journal->sequence() == before;
+            }
+            check(claim && tree && sources && tree->status().complete && sources->status().complete && replayed &&
+                original != sessions.end() && claimant != sessions.end() && source_exact &&
+                (unknown_effect == 19 ? baseline_history_unknown : baseline_recovered) && power_scope_pending &&
+                receipt_states && lease_receipt_pending &&
+                (success ? resolved && wallpaper_scope_recovered :
+                    unknown_effect == 18 ? unknown_release_baseline_recovery && unknown_release_owner_settled &&
+                        wallpaper_scope_recovered && !lease_exit && !resolved :
+                    unknown_effect == 19 ? baseline_history_unknown &&
+                        !unknown_release_participant && !lease_certificate && !wallpaper_scope_recovered && !lease_exit && !resolved :
+                    !lease_exit && !lease_certificate && !resolved && !wallpaper_scope_recovered) &&
+                release_finalization_blocked_by_scope &&
+                wallpaper_scope && wallpaper_scope->effect_pending &&
+                ((unknown_effect != 18 && unknown_effect != 19) || wallpaper_api_calls == 0) &&
+                claim->current(*f.security, now, nullptr) &&
+                std::all_of(sessions.begin(), sessions.end(), [](const auto& session) { return !session.ended; }),
+                success ? (release ? "sequence 2 lease and Capture-only baseline settle with replayable proof; unresolved Power scope keeps finalization pending" :
+                    "successful acquisition and Capture-only baseline settle with replayable proof; unresolved Power scope keeps finalization pending") :
+                    unknown_effect == 15 ? "a mismatched sequence 2 release remains pending while its no-Remove baseline settles" :
+                    unknown_effect == 17 ? "an unsupported sequence 3 lease operation remains pending and blocks finalization" :
+                    unknown_effect == 18 ? "role 19 settles only the dead lease owner after its same-claim role 18 baseline proof; source release remains unknown" :
+                    unknown_effect == 19 ? "an unknown baseline setter prevents role 18 and role 19 settlement without invoking Wallpaper APIs" :
+                    "a mismatched acquisition count remains pending while its no-Remove baseline settles");
+        } else if (unknown_effect == 11) {
+            const auto participant = [&](uint64_t id, uint8_t role) -> const ControlCleanupResource* {
+                if (claimant == sessions.end()) return nullptr;
+                const auto participant_id = ControlCleanupAdjudicationClaim::participant_resource_id(root, id, role);
+                const auto found = std::find_if(claimant->resources.begin(), claimant->resources.end(),
+                    [&](const auto& resource) { return resource.id == participant_id; });
+                return found == claimant->resources.end() ? nullptr : &*found;
+            };
+            size_t scope_participants = 0, scope_certificates = 0;
+            bool exact_scope_lineage = true;
+            const auto scope_contains_child = [](const ControlCleanupResource* scope, uint64_t wanted_id, uint8_t wanted_kind) {
+                if (!scope || scope->prepared.size() < 4 ||
+                    !std::equal(scope->prepared.begin(), scope->prepared.begin() + 4, "CSP2")) return false;
+                const auto& bytes = scope->prepared;
+                size_t at = 4;
+                const auto number = [&](unsigned width, uint64_t& value) {
+                    if (width > 8 || at > bytes.size() || bytes.size() - at < width) return false;
+                    value = 0;
+                    for (unsigned n = 0; n < width; ++n) value |= uint64_t(bytes[at++]) << (8 * n);
+                    return true;
+                };
+                const auto skip = [&](uint64_t length) {
+                    if (at > bytes.size() || length > bytes.size() - at) return false;
+                    at += static_cast<size_t>(length); return true;
+                };
+                const auto text = [&]() {
+                    uint64_t length = 0;
+                    return number(4, length) && skip(length);
+                };
+                uint64_t source_length = 0, parent_id = 0, count = 0;
+                if (!number(4, source_length) || source_length != 32 || !skip(source_length) ||
+                    !number(8, parent_id) || !skip(32) || !number(4, count) || count > 1024) return false;
+                bool found = false;
+                for (uint64_t n = 0; n < count; ++n) {
+                    uint64_t child_id = 0, kind = 0, role = 0;
+                    if (!number(8, child_id) || !number(1, kind) || !skip(32) || !number(1, role)) return false;
+                    if (role && (!text() || !skip(8) || !text() || !skip(8))) return false;
+                    if (!skip(32)) return false;
+                    found |= child_id == wanted_id && kind == wanted_kind;
+                }
+                uint64_t exit_length = 0;
+                return number(4, exit_length) && exit_length == 45 && skip(exit_length) && at == bytes.size() &&
+                    parent_id != wanted_id && found;
+            };
+            for (uint8_t raw = static_cast<uint8_t>(ControlCleanupResourceKind::BlockInput);
+                 raw <= static_cast<uint8_t>(ControlCleanupResourceKind::Power); ++raw) {
+                if (raw == static_cast<uint8_t>(ControlCleanupResourceKind::Transport)) continue;
+                const uint64_t parent_id = 16 + raw;
+                const auto* scope = participant(parent_id, 16);
+                const auto* certificate = participant(parent_id, 13);
+                const bool scope_valid = scope && scope->kind == static_cast<ControlCleanupResourceKind>(raw) &&
+                    scope->prepared.size() >= 4 && std::equal(scope->prepared.begin(), scope->prepared.begin() + 4, "CSP2") &&
+                    scope->disposition == ControlCleanupDisposition::Verified && !scope->effect_pending &&
+                    scope->retirement_evidence.size() == 36 &&
+                    std::equal(scope->retirement_evidence.begin(), scope->retirement_evidence.begin() + 4, "CSE2");
+                const bool certificate_valid = certificate && certificate->prepared.size() >= 4 &&
+                    std::equal(certificate->prepared.begin(), certificate->prepared.begin() + 4, "CJR1") &&
+                    certificate->disposition == ControlCleanupDisposition::Verified &&
+                    certificate->prepared == certificate->retirement_evidence;
+                if (!scope_valid || !certificate_valid)
+                    std::printf("scope aggregate missing: kind=%u parent=%llu participant=%d certificate=%d\n",
+                        static_cast<unsigned>(raw), static_cast<unsigned long long>(parent_id), scope_valid, certificate_valid);
+                exact_scope_lineage &= scope_valid && certificate_valid;
+                if (raw == static_cast<uint8_t>(ControlCleanupResourceKind::BlockInput)) {
+                    const auto* low_id_participant = participant(4, 15);
+                    const auto* low_id_certificate = participant(4, 13);
+                    exact_scope_lineage &= scope_contains_child(scope, 4, raw) && low_id_participant &&
+                        low_id_participant->disposition == ControlCleanupDisposition::Verified &&
+                        low_id_participant->prepared.size() >= 4 &&
+                        std::equal(low_id_participant->prepared.begin(), low_id_participant->prepared.begin() + 4, "CNP1") &&
+                        low_id_certificate && low_id_certificate->disposition == ControlCleanupDisposition::Verified &&
+                        low_id_certificate->prepared == low_id_certificate->retirement_evidence;
+                }
+                scope_participants += scope_valid;
+                scope_certificates += certificate_valid;
+            }
+            const bool all_finalized = std::all_of(sessions.begin(), sessions.end(), [](const auto& session) {
+                return session.ended && session.verified();
+            });
+            const bool receipt_complete = receipt != receipts.end() && receipt->state == "complete" &&
+                std::all_of(receipt->resources.begin(), receipt->resources.end(), [](const auto& resource) {
+                    return resource.state == "verified";
+                });
+            const bool claim_current = claim && claim->current(*f.security, now, nullptr);
+            if (!(exact_scope_lineage && scope_participants == 11 && scope_certificates == 11 && all_finalized &&
+                !claim_current && receipt_complete)) {
+                std::printf("scope aggregate diagnostics: exact=%d participants=%zu certificates=%zu finalized=%d claim_current=%d receipt=%s error=%s recovery=%s\n",
+                    exact_scope_lineage, scope_participants, scope_certificates, all_finalized, claim_current,
+                    receipt == receipts.end() ? "missing" : receipt->state.c_str(), f.error.c_str(), recovery_error.c_str());
+                if (original != sessions.end()) for (const auto& resource : original->resources)
+                    if (resource.kind == ControlCleanupResourceKind::BlockInput)
+                        std::printf("scope BlockInput source: id=%llu disposition=%u pending=%d sequence=%llu prepared=%.*s intent=%zu result=%zu\n",
+                            static_cast<unsigned long long>(resource.id), static_cast<unsigned>(resource.disposition), resource.effect_pending,
+                            static_cast<unsigned long long>(resource.effect_sequence), static_cast<int>(std::min<size_t>(4, resource.prepared.size())),
+                            resource.prepared.data(), resource.effect_intent.size(), resource.effect_result.size());
+                if (claimant != sessions.end()) for (const auto& resource : claimant->resources)
+                    if (resource.prepared.size() >= 4 &&
+                        (std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CNP1") ||
+                         std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CSP2") ||
+                         std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CJR1")))
+                        std::printf("scope participant: id=%llu tag=%.*s disposition=%u\n",
+                            static_cast<unsigned long long>(resource.id), 4, resource.prepared.data(), static_cast<unsigned>(resource.disposition));
+            }
+            check(claim && tree && sources && tree->status().complete && sources->status().complete && replayed &&
+                exact_scope_lineage && scope_participants == 11 && scope_certificates == 11 && all_finalized &&
+                !claim_current && receipt_complete,
+                "all 11 application scopes replay from complete child inventories and exact terminal certificates before transaction finalization");
+        } else {
+            const auto source_resource = [&](uint64_t id) -> const ControlCleanupResource* {
+                if (original == sessions.end()) return nullptr;
+                const auto found = std::find_if(original->resources.begin(), original->resources.end(),
+                    [&](const auto& resource) { return resource.id == id; });
+                return found == original->resources.end() ? nullptr : &*found;
+            };
+            const auto has_tag = [](const ControlCleanupResource* resource, const char* tag) {
+                return resource && resource->prepared.size() >= 4 &&
+                    std::equal(resource->prepared.begin(), resource->prepared.begin() + 4, tag);
+            };
+            const auto untouched_resource = [](const ControlCleanupResource* resource) {
+                return resource && !resource->effect_pending && !resource->effect_not_submitted && !resource->effect_sequence &&
+                    resource->effect_intent.empty() && resource->effect_result.empty() &&
+                    resource->retirement_evidence.empty() &&
+                    resource->disposition == ControlCleanupDisposition::Open;
+            };
+            const auto* power_preparation = source_resource(200);
+            const auto* block_input_preparation = source_resource(202);
+            const auto* wallpaper_preparation = source_resource(204);
+            const auto* wallpaper_lease_preparation = source_resource(206);
+            const bool untouched = power_preparation && block_input_preparation && wallpaper_preparation && wallpaper_lease_preparation &&
+                has_tag(power_preparation, "CPL1") && has_tag(block_input_preparation, "CBL1") &&
+                has_tag(wallpaper_preparation, "CWL1") && has_tag(wallpaper_lease_preparation, "CWS1") &&
+                untouched_resource(power_preparation) && untouched_resource(block_input_preparation) &&
+                untouched_resource(wallpaper_preparation) && untouched_resource(wallpaper_lease_preparation);
+            const bool no_native_certificates = claimant != sessions.end() && std::none_of(
+                claimant->resources.begin(), claimant->resources.end(), [&](const auto& resource) {
+                    return resource.id == ControlCleanupAdjudicationClaim::participant_resource_id(root, 200, 15) ||
+                        resource.id == ControlCleanupAdjudicationClaim::participant_resource_id(root, 202, 15) ||
+                        resource.id == ControlCleanupAdjudicationClaim::participant_resource_id(root, 204, 15) ||
+                        resource.id == ControlCleanupAdjudicationClaim::participant_resource_id(root, 206, 15);
+                });
+            const auto pending_receipt_resource = [&](uint64_t id) {
+                return receipt != receipts.end() && std::any_of(receipt->resources.begin(), receipt->resources.end(),
+                    [&](const auto& resource) { return resource.id == id && resource.state == "pending"; });
+            };
+            check(claim && tree && sources && tree->status().complete && sources->status().complete && replayed &&
+                claimant != sessions.end() && claim->current(*f.security, now, nullptr) && untouched && no_native_certificates &&
+                receipt != receipts.end() && receipt->state == "cleanup_pending" && pending_receipt_resource(200) &&
+                pending_receipt_resource(202) && pending_receipt_resource(204) && pending_receipt_resource(206) &&
+                std::all_of(sessions.begin(), sessions.end(), [](const auto& session) { return !session.ended; }),
+                "persisted CPL1/CBL1/CWL1/CWS1 preparations without durable API dispatch evidence remain pending and block finalization");
         }
         if (!claim || !tree || !sources) std::printf("never-submitted recovery: %s %s\n", f.error.c_str(), recovery_error.c_str());
     }
@@ -900,7 +2223,7 @@ void adjudication_finalization() {
 }
 void adjudication_finalization_with_tree_certificates() {
     AdjudicationFixture f;
-    if (!f.ready_predecessor_tree()) { std::printf("certified tree source: %s\n", f.error.c_str()); check(false, "complete predecessor tree and durable source certificates reconstruct"); return; }
+    if (!f.ready_predecessor_tree(true)) { std::printf("certified tree source: %s\n", f.error.c_str()); check(false, "complete predecessor tree and durable source certificates reconstruct with an unrelated unknown Input effect"); return; }
     auto grant = f.grant("adjudication-tree-finalization");
     auto claim = grant ? f.request.journal->claim_adjudication(*f.security, grant, now, &f.error) : nullptr;
     std::string tree_error;
@@ -915,12 +2238,25 @@ void adjudication_finalization_with_tree_certificates() {
         });
     const auto before_finalize = f.request.journal->sequence();
     const bool finalized = claim && claim->finalize(*f.security, now, &f.error);
+    std::string unresolved_input;
+    for (const auto& session : sessions) for (const auto& resource : session.resources) {
+        if (resource.kind == ControlCleanupResourceKind::Input && resource.disposition != ControlCleanupDisposition::Verified) {
+            unresolved_input = "source resource " + session.context.session_id + ":" + std::to_string(resource.id) + " tag=";
+            break;
+        }
+    }
+    if (!(recovered && certificates > 0 && !finalized && f.request.journal->sequence() == before_finalize &&
+        claim->current(*f.security, now, nullptr) && !unresolved_input.empty() && f.error.find(unresolved_input) != std::string::npos))
+        std::printf("tree finalization diagnostics: recovered=%d certs=%zu finalized=%d input=%s error=%s sequence_before=%llu sequence_after=%llu\n",
+            recovered, certificates, finalized, unresolved_input.c_str(), f.error.c_str(),
+            static_cast<unsigned long long>(before_finalize), static_cast<unsigned long long>(f.request.journal->sequence()));
     check(recovered && certificates > 0 && !finalized && f.request.journal->sequence() == before_finalize &&
         claim->current(*f.security, now, nullptr) && std::any_of(sessions.begin(), sessions.end(), [](const auto& session) {
             return std::any_of(session.resources.begin(), session.resources.end(), [](const auto& resource) {
                 return resource.kind == ControlCleanupResourceKind::Input && resource.disposition != ControlCleanupDisposition::Verified;
             });
-        }), "CJR1 tree certificates survive recovery, while an unrelated native Input obligation still blocks root finalization");
+        }) && !unresolved_input.empty() && f.error.find(unresolved_input) != std::string::npos,
+        "CJR1 tree certificates survive recovery, while an unrelated native Input obligation remains the exact finalization blocker");
     if (recovered && !finalized) std::printf("tree finalization correctly pending: %s\n", f.error.c_str());
 }
 void adjudication_faults_and_stale() {

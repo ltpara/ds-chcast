@@ -6,6 +6,7 @@
 #include "chast/control_cleanup_receive_resume.h"
 #include "chast/control_cleanup_receive.h"
 #include "chast/control_cleanup_adjudication.h"
+#include "control_cleanup_zero_effect.h"
 #include "chast/host_security.h"
 #include "win/machine_state_file_store.h"
 #include <openssl/sha.h>
@@ -212,6 +213,11 @@ struct ResolutionCertificate {
     uint8_t role = 0;
     Digest participant_digest{};
 };
+struct WallpaperLeaseHistoryRecords {
+    std::vector<ControlCleanupRecord> records;
+    bool overflow = false;
+};
+using WallpaperLeaseHistories = std::map<std::pair<std::string, uint64_t>, WallpaperLeaseHistoryRecords>;
 Bytes encode_resolution_certificate(const ResolutionCertificate& certificate) {
     Bytes data{'C','J','R','1'};
     string(data, certificate.source_session); number(data, certificate.source_resource, 8);
@@ -256,19 +262,8 @@ bool valid_exit_observation(const Bytes& evidence, const ControlCleanupContext& 
     if (evidence[4] == 2) return status == 0 && queried_created && queried_created != original.process_created && wait == UINT32_MAX;
     return status == UINT32_C(0xc000000b) && !queried_created && !queried_exited && wait == UINT32_MAX;
 }
-bool application_resource_kind(ControlCleanupResourceKind kind) {
-    switch (kind) {
-    case ControlCleanupResourceKind::BlockInput: case ControlCleanupResourceKind::Clipboard:
-    case ControlCleanupResourceKind::ClipboardStaging: case ControlCleanupResourceKind::Media:
-    case ControlCleanupResourceKind::FileReceive: case ControlCleanupResourceKind::FileSource:
-    case ControlCleanupResourceKind::Recording: case ControlCleanupResourceKind::Elevation:
-    case ControlCleanupResourceKind::Display: case ControlCleanupResourceKind::Wallpaper:
-    case ControlCleanupResourceKind::Power: return true;
-    default: return false;
-    }
-}
 bool adjudication_finalization_proof(const Sessions& all, const std::string& claimant,
-    Bytes& proof, std::string* error) {
+    const WallpaperLeaseHistories* wallpaper_histories, Bytes& proof, std::string* error) {
     proof.clear();
     const auto owner = all.find(claimant);
     if (owner == all.end() || owner->second.ended || !owner->second.adjudication_session.empty() ||
@@ -288,13 +283,23 @@ bool adjudication_finalization_proof(const Sessions& all, const std::string& cla
         !claim_resource->retirement_evidence.empty())
         return fail(error, "finalization has no untouched current adjudication claim participant");
 
+    std::vector<const ControlCleanupSession*> session_inventory;
+    session_inventory.reserve(all.size());
+    for (const auto& [id, session] : all) session_inventory.push_back(&session);
+    std::vector<std::string> complete_scope, transaction_scope;
+    if (!control_cleanup_detail::collect_adjudication_wallpaper_scope(
+            session_inventory, root, complete_scope, transaction_scope, error))
+        return fail(error, "finalization cannot prove a complete Wallpaper baseline dependency scope");
     std::vector<const ControlCleanupSession*> scope;
-    for (const auto& [id, session] : all) {
-        if (id != root && session.recovery_root != root) continue;
-        if (session.context.store != original->second.context.store || session.context.subject != original->second.context.subject ||
-            (id == claimant ? !session.adjudication_session.empty() : session.adjudication_session != claimant))
+    scope.reserve(complete_scope.size());
+    for (const auto& id : complete_scope) {
+        const auto found = all.find(id);
+        if (found == all.end() || found->second.context.store != original->second.context.store ||
+            found->second.context.subject != original->second.context.subject ||
+            (id == claimant ? !found->second.adjudication_session.empty() :
+                found->second.adjudication_session != claimant))
             return fail(error, "finalization lineage has an omitted, foreign or differently fenced session");
-        scope.push_back(&session);
+        scope.push_back(&found->second);
     }
     if (scope.empty() || std::none_of(scope.begin(), scope.end(), [claimant](const auto* session) {
             return session->context.session_id == claimant;
@@ -303,7 +308,21 @@ bool adjudication_finalization_proof(const Sessions& all, const std::string& cla
         std::none_of(scope.begin(), scope.end(), [&](const auto* item) { return item->context.session_id == id; }))
         return fail(error, "finalization fence includes a session outside the sealed transaction lineage");
 
+    struct ValidatedResolution {
+        ResolutionCertificate certificate;
+        Bytes participant_proof;
+    };
+    struct PendingWallpaperReleaseProof {
+        ResolutionCertificate certificate;
+        std::string baseline_session;
+        uint64_t baseline_resource = 0;
+        uint64_t baseline_participant = 0;
+        Digest baseline_terminal_digest{};
+    };
     std::map<std::pair<std::string, uint64_t>, bool> resolutions;
+    std::map<std::pair<std::string, uint64_t>, std::vector<ValidatedResolution>> resolution_proofs;
+    std::vector<ResolutionCertificate> scope_certificates;
+    std::vector<PendingWallpaperReleaseProof> pending_wallpaper_release_proofs;
     for (const auto* session : scope) for (const auto& resource : session->resources) {
         if (!resource.prepared.empty() && resource.prepared.size() >= 4 &&
             std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CJR1")) {
@@ -341,12 +360,27 @@ bool adjudication_finalization_proof(const Sessions& all, const std::string& cla
             const auto has_tag = [](const Bytes& bytes, const char* value) {
                 return bytes.size() >= 4 && std::equal(bytes.begin(), bytes.begin() + 4, value);
             };
-            const bool no_effect_source = !source->effect_pending && !source->effect_not_submitted && !source->effect_sequence &&
-                source->effect_intent.empty() && source->effect_result.empty() && source->retirement_evidence.empty() &&
-                source->disposition != ControlCleanupDisposition::Verified && source->disposition != ControlCleanupDisposition::Abandoned;
+            const bool no_effect_source = control_cleanup_detail::zero_effect_exit_source(*source);
+            const bool explicit_not_submitted = control_cleanup_detail::persisted_first_effect_not_submitted_exit_source(
+                *source, source_session->second);
+            const bool wallpaper_lease_never_acquired = control_cleanup_detail::wallpaper_lease_never_acquired_exit_source(
+                *source, source_session->second, scope);
+            const bool wallpaper_lease_acquired = control_cleanup_detail::wallpaper_lease_acquired_exit_source(
+                *source, source_session->second, scope);
+            Bytes wallpaper_release_history_digest;
+            const auto wallpaper_history = wallpaper_histories ? wallpaper_histories->find(
+                {certificate.source_session, certificate.source_resource}) : WallpaperLeaseHistories::const_iterator{};
+            const bool wallpaper_lease_released = wallpaper_histories && wallpaper_history != wallpaper_histories->end() &&
+                !wallpaper_history->second.overflow &&
+                control_cleanup_detail::wallpaper_lease_released_exit_source(*source, source_session->second,
+                    wallpaper_history->second.records, scope, wallpaper_release_history_digest);
+            bool wallpaper_pending_release_exit = false;
+            std::vector<uint8_t> wallpaper_pending_release_history_digest;
+            control_cleanup_detail::WallpaperBaselineReference wallpaper_pending_release_reference;
+            const ControlCleanupResource* wallpaper_pending_release_baseline = nullptr;
             const bool input_placeholder = source->kind == ControlCleanupResourceKind::Input &&
                 (source->prepared == Bytes{'C','I','P','1'} || source->prepared == Bytes{'C','I','P','2'});
-            const bool application_placeholder = application_resource_kind(source->kind) && source->prepared.size() == 5 &&
+            const bool application_placeholder = control_cleanup_detail::application_resource_kind(source->kind) && source->prepared.size() == 5 &&
                 std::equal(source->prepared.begin(), source->prepared.begin() + 4, "CSP1") &&
                 source->prepared[4] == static_cast<uint8_t>(source->kind);
             if (certificate.role == 14) {
@@ -386,8 +420,265 @@ bool adjudication_finalization_proof(const Sessions& all, const std::string& cla
                     source_digest != Bytes(calculated.begin(), calculated.end()) || !valid_exit_observation(exit, source_session->second.context) ||
                     participant->prepared != expected_preparation || participant->retirement_evidence != expected_terminal ||
                     certificate.binding_session != certificate.source_session || certificate.binding_resource != certificate.source_resource ||
-                    !no_effect_source || (!input_placeholder && !application_placeholder))
+                    (!no_effect_source && !explicit_not_submitted && !wallpaper_lease_never_acquired) ||
+                    (no_effect_source && !input_placeholder && !application_placeholder))
                     return fail(error, "never-submitted certificate does not match an untouched supported source and exact producer exit");
+            }
+            if (certificate.role == 17) {
+                const bool release_proof = has_tag(participant->prepared, "CWP2");
+                Reader lease_exit{participant->prepared}; (void)lease_exit.bytes(4);
+                const auto source_id = lease_exit.string(32); const auto source_resource_id = lease_exit.number(8);
+                const auto source_digest = lease_exit.bytes(32);
+                const auto history_digest = release_proof ? lease_exit.bytes(32) : Bytes{};
+                const auto exit = lease_exit.blob(128);
+                const auto source_state = certificate_resource_state(*source);
+                Digest calculated{}; SHA256(source_state.data(), source_state.size(), calculated.data());
+                Bytes expected_preparation = release_proof ? Bytes{'C','W','P','2'} : Bytes{'C','W','P','1'};
+                string(expected_preparation, certificate.source_session);
+                number(expected_preparation, certificate.source_resource);
+                expected_preparation.insert(expected_preparation.end(), calculated.begin(), calculated.end());
+                if (release_proof) expected_preparation.insert(expected_preparation.end(), wallpaper_release_history_digest.begin(), wallpaper_release_history_digest.end());
+                number(expected_preparation, exit.size(), 4); expected_preparation.insert(expected_preparation.end(), exit.begin(), exit.end());
+                Digest preparation_digest{}; SHA256(participant->prepared.data(), participant->prepared.size(), preparation_digest.data());
+                Bytes expected_terminal{'C','W','E', static_cast<uint8_t>(release_proof ? '2' : '1')};
+                expected_terminal.insert(expected_terminal.end(), preparation_digest.begin(), preparation_digest.end());
+                if (!lease_exit.good || lease_exit.at != participant->prepared.size() ||
+                    (!release_proof && !has_tag(participant->prepared, "CWP1")) ||
+                    source_id != certificate.source_session || source_resource_id != certificate.source_resource ||
+                    source_digest != Bytes(calculated.begin(), calculated.end()) ||
+                    (release_proof && history_digest != wallpaper_release_history_digest) ||
+                    !valid_exit_observation(exit, source_session->second.context) ||
+                    participant->prepared != expected_preparation || participant->retirement_evidence != expected_terminal ||
+                    certificate.binding_session != certificate.source_session ||
+                    certificate.binding_resource != certificate.source_resource ||
+                    (release_proof ? !wallpaper_lease_released : !wallpaper_lease_acquired))
+                    return fail(error, "wallpaper lease exit certificate does not match its exact counter history and producer exit");
+            }
+            if (certificate.role == 18) {
+                Reader recovery{participant->prepared}; (void)recovery.bytes(4);
+                const auto source_id = recovery.string(32); const auto source_resource_id = recovery.number(8);
+                const auto source_digest = recovery.bytes(32); const auto source_history_digest = recovery.bytes(32);
+                const auto exit = recovery.blob(128); const auto outcome = static_cast<uint8_t>(recovery.number(1));
+                const auto operation_count = recovery.number(1);
+                if (!recovery.good || operation_count > 32)
+                    return fail(error, "Wallpaper baseline successor participant has malformed operation inventory");
+                std::vector<uint64_t> operation_ids;
+                std::vector<Bytes> operation_digests;
+                for (uint64_t index = 0; index < operation_count; ++index) {
+                    operation_ids.push_back(recovery.number(8));
+                    operation_digests.push_back(recovery.bytes(32));
+                }
+                const auto source_state = certificate_resource_state(*source);
+                Digest calculated_source{}; SHA256(source_state.data(), source_state.size(), calculated_source.data());
+                const auto history = wallpaper_histories ? wallpaper_histories->find({certificate.source_session, certificate.source_resource}) :
+                    WallpaperLeaseHistories::const_iterator{};
+                control_cleanup_detail::WallpaperBaselineRecoveryHistory baseline_history;
+                if (!wallpaper_histories || history == wallpaper_histories->end())
+                    return fail(error, "Wallpaper baseline source history is absent from the replay snapshot");
+                if (history->second.overflow)
+                    return fail(error, "Wallpaper baseline source history exceeds its bounded replay inventory");
+                if (!control_cleanup_detail::wallpaper_baseline_recovery_history(*source, source_session->second,
+                        history->second.records, baseline_history))
+                    return fail(error, "Wallpaper baseline source history is incomplete or disagrees with its current resource state");
+                const bool has_cwl = source->kind == ControlCleanupResourceKind::Wallpaper && source->prepared.size() >= 4 &&
+                    std::equal(source->prepared.begin(), source->prepared.begin() + 4, "CWL1");
+                if (!has_cwl || source_id != certificate.source_session || source_resource_id != certificate.source_resource ||
+                    source_digest != Bytes(calculated_source.begin(), calculated_source.end()) ||
+                    source_history_digest != baseline_history.digest ||
+                    !valid_exit_observation(exit, source_session->second.context) ||
+                    certificate.binding_session != certificate.source_session ||
+                    certificate.binding_resource != certificate.source_resource ||
+                    (outcome == 3 ? baseline_history.removal_submitted || operation_count != 0 :
+                        (!baseline_history.removal_submitted || (outcome != 1 && outcome != 2))))
+                    return fail(error, "Wallpaper baseline successor participant is not bound to the exact exited source");
+
+                std::set<uint64_t> listed(operation_ids.begin(), operation_ids.end());
+                if (listed.size() != operation_ids.size())
+                    return fail(error, "Wallpaper baseline successor repeats an operation resource");
+                for (const auto& candidate : participant_session->second.resources) {
+                    if (candidate.prepared.size() < 4 || !std::equal(candidate.prepared.begin(), candidate.prepared.begin() + 4, "CWO1")) continue;
+                    Reader operation{candidate.prepared}; (void)operation.bytes(4);
+                    const auto operation_source = operation.string(32); const auto operation_source_id = operation.number(8);
+                    if (!operation.good) return fail(error, "Wallpaper successor operation binding is malformed");
+                    if (operation_source == certificate.source_session && operation_source_id == certificate.source_resource) {
+                        if (!listed.contains(candidate.id)) return fail(error, "Wallpaper baseline proof omits a durable successor operation");
+                    }
+                }
+                Bytes expected_preparation{'C','W','P','3'};
+                string(expected_preparation, certificate.source_session); number(expected_preparation, certificate.source_resource);
+                expected_preparation.insert(expected_preparation.end(), calculated_source.begin(), calculated_source.end());
+                expected_preparation.insert(expected_preparation.end(), baseline_history.digest.begin(), baseline_history.digest.end());
+                number(expected_preparation, exit.size(), 4); expected_preparation.insert(expected_preparation.end(), exit.begin(), exit.end());
+                number(expected_preparation, outcome, 1); number(expected_preparation, operation_count, 1);
+
+                std::vector<WallpaperIntent> intents;
+                std::vector<WallpaperResult> results;
+                size_t api_operation_count = 0;
+                for (size_t index = 0; index < operation_ids.size(); ++index) {
+                    const auto found = std::find_if(participant_session->second.resources.begin(), participant_session->second.resources.end(),
+                        [&](const auto& candidate) { return candidate.id == operation_ids[index]; });
+                    if (found == participant_session->second.resources.end() || found->kind != ControlCleanupResourceKind::Wallpaper ||
+                        found->disposition != ControlCleanupDisposition::Verified || found->effect_pending || found->effect_sequence != 1)
+                        return fail(error, "Wallpaper successor operation is not a known terminal attempt");
+                    Reader operation{found->prepared}; (void)operation.bytes(4);
+                    const auto operation_source = operation.string(32); const auto operation_source_id = operation.number(8);
+                    const auto operation_source_digest = operation.bytes(32); const auto operation_history_digest = operation.bytes(32);
+                    const auto api = static_cast<uint8_t>(operation.number(1)); const auto intent_digest = operation.bytes(32);
+                    const auto source_state_bytes = certificate_resource_state(*source);
+                    Digest exact_source_digest{}; SHA256(source_state_bytes.data(), source_state_bytes.size(), exact_source_digest.data());
+                    Digest exact_intent_digest{}; SHA256(found->effect_intent.data(), found->effect_intent.size(), exact_intent_digest.data());
+                    WallpaperIntent intent; WallpaperResult result;
+                    if (!operation.good || operation.at != found->prepared.size() || operation_source != certificate.source_session ||
+                        operation_source_id != certificate.source_resource ||
+                        operation_source_digest != Bytes(exact_source_digest.begin(), exact_source_digest.end()) ||
+                        operation_history_digest != baseline_history.digest ||
+                        (api != static_cast<uint8_t>(WallpaperApi::QueryCurrent) && api != static_cast<uint8_t>(WallpaperApi::Restore)) ||
+                        intent_digest != Bytes(exact_intent_digest.begin(), exact_intent_digest.end()) ||
+                        !decode_control_cleanup_wallpaper_intent(found->effect_intent, intent, nullptr) ||
+                        intent.object_id != baseline_history.object_id || intent.sequence != 1 || !intent.cleanup ||
+                        static_cast<uint8_t>(intent.api) != api ||
+                        intent.desktop.process_id != participant_session->second.context.process_id ||
+                        intent.desktop.os_session_id != participant_session->second.context.os_session_id ||
+                        intent.desktop.process_created != participant_session->second.context.process_created ||
+                        intent.desktop.owner_sid != participant_session->second.context.store.owner_sid ||
+                        intent.desktop.os_session_id != baseline_history.desktop.session ||
+                        intent.desktop.owner_sid != baseline_history.desktop.sid ||
+                        intent.desktop.window_station != baseline_history.desktop.station ||
+                        intent.desktop.desktop != baseline_history.desktop.desktop ||
+                        (intent.api == WallpaperApi::QueryCurrent && !intent.target.empty()) ||
+                        (intent.api == WallpaperApi::Restore && intent.target != baseline_history.baseline))
+                        return fail(error, "Wallpaper successor operation differs from its exact baseline/desktop intent and returned result");
+                    Bytes expected_operation_proof;
+                    Digest prep_digest{}, intent_hash{};
+                    SHA256(found->prepared.data(), found->prepared.size(), prep_digest.data());
+                    SHA256(found->effect_intent.data(), found->effect_intent.size(), intent_hash.data());
+                    if (found->effect_not_submitted) {
+                        if (found->effect_result != Bytes{'C','I','V','1'})
+                            return fail(error, "Wallpaper successor NotSubmitted attempt has no canonical CIV1 result");
+                        expected_operation_proof = Bytes{'C','W','O','N','1'};
+                        expected_operation_proof.insert(expected_operation_proof.end(), prep_digest.begin(), prep_digest.end());
+                        expected_operation_proof.insert(expected_operation_proof.end(), intent_hash.begin(), intent_hash.end());
+                    } else {
+                        if (found->effect_result.empty() ||
+                            !decode_control_cleanup_wallpaper_result(found->effect_result, result, nullptr) ||
+                            result.sequence != 1 || result.api != intent.api)
+                            return fail(error, "Wallpaper successor operation has no matching known API result");
+                        Digest result_hash{}; SHA256(found->effect_result.data(), found->effect_result.size(), result_hash.data());
+                        expected_operation_proof = Bytes{'C','W','O','E','1'};
+                        expected_operation_proof.insert(expected_operation_proof.end(), prep_digest.begin(), prep_digest.end());
+                        expected_operation_proof.insert(expected_operation_proof.end(), intent_hash.begin(), intent_hash.end());
+                        expected_operation_proof.insert(expected_operation_proof.end(), result_hash.begin(), result_hash.end());
+                    }
+                    if (found->retirement_evidence != expected_operation_proof)
+                        return fail(error, "Wallpaper successor operation terminal proof differs from its intent/result");
+                    Digest operation_proof_digest{}; SHA256(expected_operation_proof.data(), expected_operation_proof.size(), operation_proof_digest.data());
+                    if (operation_digests[index] != Bytes(operation_proof_digest.begin(), operation_proof_digest.end()))
+                        return fail(error, "Wallpaper baseline proof operation digest changed");
+                    number(expected_preparation, operation_ids[index]);
+                    expected_preparation.insert(expected_preparation.end(), operation_proof_digest.begin(), operation_proof_digest.end());
+                    if (!found->effect_not_submitted) {
+                        ++api_operation_count;
+                        intents.push_back(std::move(intent)); results.push_back(std::move(result));
+                    }
+                }
+                if (api_operation_count == 1) {
+                    if (intents[0].api != WallpaperApi::QueryCurrent || !results[0].return_value ||
+                        (outcome == 1 && results[0].current != baseline_history.baseline) ||
+                        (outcome == 2 && (results[0].current.empty() || results[0].current == baseline_history.baseline)))
+                        return fail(error, "single-query Wallpaper proof does not establish baseline or preserve an external change");
+                } else if (api_operation_count == 3) {
+                    if (intents[0].api != WallpaperApi::QueryCurrent || !results[0].return_value || !results[0].current.empty() ||
+                        intents[1].api != WallpaperApi::Restore || intents[1].target != baseline_history.baseline ||
+                        intents[2].api != WallpaperApi::QueryCurrent || !results[2].return_value ||
+                        (outcome == 1 && results[2].current != baseline_history.baseline) ||
+                        (outcome == 2 && (results[2].current.empty() || results[2].current == baseline_history.baseline)))
+                        return fail(error, "Wallpaper restore proof is missing its empty-state query or final live verification");
+                } else if (api_operation_count != 0 || operation_count != 0 || outcome != 3) {
+                    return fail(error, "Wallpaper no-removal proof contains unexpected successor operations");
+                }
+                if (!recovery.good || recovery.at != participant->prepared.size() || participant->prepared != expected_preparation)
+                    return fail(error, "Wallpaper baseline successor proof differs from its exact source and operation inventory");
+                Digest prep_digest{}; SHA256(participant->prepared.data(), participant->prepared.size(), prep_digest.data());
+                Bytes expected_terminal{'C','W','E','3'}; expected_terminal.insert(expected_terminal.end(), prep_digest.begin(), prep_digest.end());
+                if (participant->retirement_evidence != expected_terminal)
+                    return fail(error, "Wallpaper baseline successor terminal differs from its exact durable proof");
+            }
+            if (certificate.role == 19) {
+                const auto history = wallpaper_histories ? wallpaper_histories->find(
+                    {certificate.source_session, certificate.source_resource}) : WallpaperLeaseHistories::const_iterator{};
+                wallpaper_pending_release_exit = wallpaper_histories && history != wallpaper_histories->end() &&
+                    !history->second.overflow &&
+                    control_cleanup_detail::wallpaper_lease_pending_release_exit_source(
+                        *source, source_session->second, history->second.records, scope,
+                        wallpaper_pending_release_history_digest, wallpaper_pending_release_reference,
+                        wallpaper_pending_release_baseline);
+                if (!wallpaper_pending_release_exit || !wallpaper_pending_release_baseline)
+                    return fail(error, "unknown Wallpaper release certificate has no exact pending-release source history");
+
+                Reader release{participant->prepared}; (void)release.bytes(4);
+                const auto source_id = release.string(32);
+                const auto source_resource_id = release.number(8);
+                const auto source_digest = release.bytes(32);
+                const auto history_digest = release.bytes(32);
+                const auto baseline_session_id = release.string(32);
+                const auto baseline_resource_id = release.number(8);
+                const auto baseline_participant_id = release.number(8);
+                const auto baseline_terminal_digest = release.bytes(32);
+                const auto exit = release.blob(128);
+                const auto source_state = certificate_resource_state(*source);
+                Digest calculated_source{}; SHA256(source_state.data(), source_state.size(), calculated_source.data());
+                if (!release.good || release.at != participant->prepared.size() ||
+                    !has_tag(participant->prepared, "CWP4") ||
+                    source_id != certificate.source_session || source_resource_id != certificate.source_resource ||
+                    source_digest != Bytes(calculated_source.begin(), calculated_source.end()) ||
+                    history_digest != wallpaper_pending_release_history_digest ||
+                    baseline_session_id != wallpaper_pending_release_reference.context.session_id ||
+                    baseline_resource_id != wallpaper_pending_release_reference.resource_id ||
+                    certificate.binding_session != certificate.source_session ||
+                    certificate.binding_resource != certificate.source_resource ||
+                    !valid_exit_observation(exit, source_session->second.context))
+                    return fail(error, "unknown Wallpaper release participant is not bound to its exact source, baseline and producer exit");
+
+                const auto baseline_proof = std::find_if(participant_session->second.resources.begin(),
+                    participant_session->second.resources.end(), [&](const auto& candidate) {
+                        return candidate.id == baseline_participant_id;
+                    });
+                if (baseline_proof == participant_session->second.resources.end() ||
+                    baseline_proof->kind != ControlCleanupResourceKind::Wallpaper ||
+                    !has_tag(baseline_proof->prepared, "CWP3") ||
+                    baseline_proof->disposition != ControlCleanupDisposition::Verified || baseline_proof->effect_pending ||
+                    baseline_proof->retirement_evidence.empty())
+                    return fail(error, "unknown Wallpaper release participant omits its terminal baseline successor proof");
+                Digest calculated_baseline_terminal{};
+                SHA256(baseline_proof->retirement_evidence.data(), baseline_proof->retirement_evidence.size(),
+                    calculated_baseline_terminal.data());
+                if (baseline_terminal_digest != Bytes(calculated_baseline_terminal.begin(), calculated_baseline_terminal.end()))
+                    return fail(error, "unknown Wallpaper release participant baseline terminal digest changed");
+
+                Bytes expected_preparation{'C','W','P','4'};
+                string(expected_preparation, certificate.source_session); number(expected_preparation, certificate.source_resource);
+                expected_preparation.insert(expected_preparation.end(), calculated_source.begin(), calculated_source.end());
+                expected_preparation.insert(expected_preparation.end(), wallpaper_pending_release_history_digest.begin(),
+                    wallpaper_pending_release_history_digest.end());
+                string(expected_preparation, baseline_session_id); number(expected_preparation, baseline_resource_id);
+                number(expected_preparation, baseline_participant_id);
+                expected_preparation.insert(expected_preparation.end(), calculated_baseline_terminal.begin(),
+                    calculated_baseline_terminal.end());
+                number(expected_preparation, exit.size(), 4); expected_preparation.insert(expected_preparation.end(), exit.begin(), exit.end());
+                Digest preparation_digest{}; SHA256(participant->prepared.data(), participant->prepared.size(), preparation_digest.data());
+                Bytes expected_terminal{'C','W','E','4'};
+                expected_terminal.insert(expected_terminal.end(), preparation_digest.begin(), preparation_digest.end());
+                if (participant->prepared != expected_preparation || participant->retirement_evidence != expected_terminal)
+                    return fail(error, "unknown Wallpaper release participant differs from its exact replayable proof");
+
+                PendingWallpaperReleaseProof pending;
+                pending.certificate = certificate;
+                pending.baseline_session = baseline_session_id;
+                pending.baseline_resource = baseline_resource_id;
+                pending.baseline_participant = baseline_participant_id;
+                if (calculated_baseline_terminal.size() == pending.baseline_terminal_digest.size())
+                    std::copy(calculated_baseline_terminal.begin(), calculated_baseline_terminal.end(), pending.baseline_terminal_digest.begin());
+                pending_wallpaper_release_proofs.push_back(std::move(pending));
             }
             const bool source_role_matches = certificate.role == 1 ?
                     source->kind == ControlCleanupResourceKind::ClipboardStaging &&
@@ -401,10 +692,115 @@ bool adjudication_finalization_proof(const Sessions& all, const std::string& cla
                     binding->kind == ControlCleanupResourceKind::FileSource && has_tag(binding->prepared, "CFO6") :
                 certificate.role == 14 ? source->kind == ControlCleanupResourceKind::Transport &&
                     binding->kind == ControlCleanupResourceKind::Transport && has_tag(source->prepared, "CTS1") :
-                certificate.role == 15 ? (input_placeholder || application_placeholder) && no_effect_source : false;
+                certificate.role == 15 ?
+                    ((input_placeholder || application_placeholder) && no_effect_source) || explicit_not_submitted ||
+                    wallpaper_lease_never_acquired :
+                certificate.role == 16 ? control_cleanup_detail::application_scope_exit_source(*source) :
+                certificate.role == 17 ? wallpaper_lease_acquired || wallpaper_lease_released :
+                certificate.role == 18 ? source->kind == ControlCleanupResourceKind::Wallpaper && has_tag(source->prepared, "CWL1") :
+                certificate.role == 19 ? wallpaper_pending_release_exit : false;
             if (!source_role_matches) return fail(error, "source resolution certificate role does not match its exact resource preparation");
-            resolutions[{certificate.source_session, certificate.source_resource}] = true;
+            if (certificate.role == 16) scope_certificates.push_back(certificate);
+            else {
+                const auto key = std::make_pair(certificate.source_session, certificate.source_resource);
+                resolutions[key] = true;
+                resolution_proofs[key].push_back(ValidatedResolution{certificate, participant->retirement_evidence});
+            }
         }
+    }
+
+    // An unknown release can settle only after the exact shared baseline has
+    // an independently validated role-18 successor certificate in this same
+    // adjudication participant session.
+    for (const auto& pending : pending_wallpaper_release_proofs) {
+        const auto baseline = resolution_proofs.find({pending.baseline_session, pending.baseline_resource});
+        if (baseline == resolution_proofs.end())
+            return fail(error, "unknown Wallpaper release has no replayed baseline resolution certificate");
+        size_t matching_baseline_proofs = 0;
+        for (const auto& candidate : baseline->second) {
+            if (candidate.certificate.role != 18 ||
+                candidate.certificate.participant_session != pending.certificate.participant_session ||
+                candidate.certificate.participant_resource != pending.baseline_participant) continue;
+            Digest candidate_terminal{};
+            SHA256(candidate.participant_proof.data(), candidate.participant_proof.size(), candidate_terminal.data());
+            if (candidate_terminal == pending.baseline_terminal_digest) ++matching_baseline_proofs;
+        }
+        if (matching_baseline_proofs != 1)
+            return fail(error, "unknown Wallpaper release is not tied to one exact role-18 baseline certificate");
+    }
+
+    // Validate scope certificates only after every child CJR1 has been
+    // validated. The exact child inventory is derived from the sealed source,
+    // so a producer-exit proof cannot omit or invent a child resource.
+    for (const auto& certificate : scope_certificates) {
+        const auto source_session = all.find(certificate.source_session);
+        const auto binding_session = all.find(certificate.binding_session);
+        const auto participant_session = all.find(certificate.participant_session);
+        if (source_session == all.end() || binding_session == all.end() || participant_session == all.end() ||
+            certificate.binding_session != certificate.source_session ||
+            certificate.binding_resource != certificate.source_resource)
+            return fail(error, "application-scope certificate is not bound to its exact source parent");
+        const auto parent = std::find_if(source_session->second.resources.begin(), source_session->second.resources.end(),
+            [&](const auto& item) { return item.id == certificate.source_resource; });
+        const auto participant = std::find_if(participant_session->second.resources.begin(), participant_session->second.resources.end(),
+            [&](const auto& item) { return item.id == certificate.participant_resource; });
+        if (parent == source_session->second.resources.end() || participant == participant_session->second.resources.end() ||
+            !control_cleanup_detail::application_scope_exit_source(*parent))
+            return fail(error, "application-scope certificate has no exact pending CSI1 parent");
+
+        std::vector<control_cleanup_detail::ApplicationScopeExitChildProof> children;
+        bool children_settled = true;
+        for (const auto& child : source_session->second.resources) {
+            if (child.id == parent->id || child.kind != parent->kind) continue;
+            control_cleanup_detail::ApplicationScopeExitChildProof proof_item;
+            proof_item.resource = &child;
+            if (child.disposition == ControlCleanupDisposition::Verified && !child.effect_pending &&
+                !child.retirement_evidence.empty()) {
+                proof_item.terminal_proof = child.retirement_evidence;
+            } else {
+                const auto resolution = resolution_proofs.find({certificate.source_session, child.id});
+                const auto matching_resolution = resolution == resolution_proofs.end() ?
+                    std::vector<ValidatedResolution>::const_iterator{} :
+                    std::find_if(resolution->second.begin(), resolution->second.end(), [&](const auto& candidate) {
+                        return candidate.certificate.participant_session == certificate.participant_session;
+                    });
+                if (resolution == resolution_proofs.end() || matching_resolution == resolution->second.end() ||
+                    matching_resolution->participant_proof.empty()) {
+                    children_settled = false; break;
+                }
+                proof_item.participant_session = matching_resolution->certificate.participant_session;
+                proof_item.participant_resource = matching_resolution->certificate.participant_resource;
+                proof_item.binding_session = matching_resolution->certificate.binding_session;
+                proof_item.binding_resource = matching_resolution->certificate.binding_resource;
+                proof_item.role = matching_resolution->certificate.role;
+                proof_item.terminal_proof = matching_resolution->participant_proof;
+            }
+            children.push_back(std::move(proof_item));
+        }
+        if (!children_settled) return fail(error, "application-scope certificate omits an unresolved child resource");
+        std::sort(children.begin(), children.end(), [](const auto& left, const auto& right) {
+            return left.resource->id < right.resource->id;
+        });
+
+        const auto& saved = participant->prepared;
+        if (saved.size() < 49) return fail(error, "application-scope participant omits its producer-exit evidence");
+        const auto exit_length_at = saved.size() - 49;
+        uint32_t exit_length = 0;
+        for (unsigned n = 0; n != 4; ++n) exit_length |= uint32_t(saved[exit_length_at + n]) << (n * 8);
+        if (exit_length != 45) return fail(error, "application-scope participant has a malformed producer-exit length");
+        const Bytes exit(saved.end() - 45, saved.end());
+        if (!valid_exit_observation(exit, source_session->second.context))
+            return fail(error, "application-scope participant does not bind the exact departed producer");
+        Bytes expected_preparation;
+        if (!control_cleanup_detail::encode_application_scope_exit_preparation(
+                certificate.source_session, *parent, children, exit, expected_preparation) || saved != expected_preparation)
+            return fail(error, "application-scope participant differs from the complete source child inventory");
+        const auto expected_terminal = control_cleanup_detail::application_scope_exit_terminal(expected_preparation);
+        if (participant->retirement_evidence != expected_terminal)
+            return fail(error, "application-scope terminal proof differs from its exact child inventory");
+        const auto key = std::make_pair(certificate.source_session, certificate.source_resource);
+        resolutions[key] = true;
+        resolution_proofs[key].push_back(ValidatedResolution{certificate, participant->retirement_evidence});
     }
     for (const auto* session : scope) {
         for (const auto& resource : session->resources) {
@@ -471,7 +867,8 @@ size_t settlement_records(const Sessions& all) {
     return count;
 }
 bool apply(Sessions& all, const ControlCleanupStoreIdentity& expected,
-    const ControlCleanupJournalOptions& limits, const Event& e, std::string* error) {
+    const ControlCleanupJournalOptions& limits, const Event& e, std::string* error,
+    const WallpaperLeaseHistories* wallpaper_histories = nullptr) {
     if (e.op == Op::Begin) {
         if (!valid_context(e.begin) || e.begin.store != expected)
             return fail(error, "cleanup session identity is invalid or belongs to another store");
@@ -492,35 +889,74 @@ bool apply(Sessions& all, const ControlCleanupStoreIdentity& expected,
             e.claim_resource != ControlCleanupAdjudicationClaim::resource_id || !e.credits || e.predecessor != s.adjudication_session ||
             e.data.size() < 4 || !std::equal(e.data.begin(), e.data.begin() + 4, "CJA1"))
             return fail(error, "adjudication needs the exact original root, predecessor and canonical preparation");
-        std::vector<std::string> scope;
-        for (const auto& [id, prior] : all) if (id == e.session || prior.recovery_root == e.session) {
+        std::vector<const ControlCleanupSession*> inventory;
+        inventory.reserve(all.size());
+        for (const auto& [id, prior] : all) inventory.push_back(&prior);
+        std::vector<std::string> scope, transaction_scope;
+        const bool dependency_scope_complete = control_cleanup_detail::collect_adjudication_wallpaper_scope(
+            inventory, e.session, scope, transaction_scope, nullptr);
+        if (!dependency_scope_complete) {
+            // Historical claims predate shared-baseline fencing. Replay their
+            // exact transaction-only source list, but current/finalization
+            // checks below will reject the incomplete dependency fence.
+            scope.clear();
+            for (const auto& [id, prior] : all) if (id == e.session || prior.recovery_root == e.session)
+                scope.push_back(id);
+            transaction_scope = scope;
+            if (error) error->clear();
+        }
+        const std::set<std::string> transaction_sessions(transaction_scope.begin(), transaction_scope.end());
+        std::vector<std::string> canonical_scope = scope;
+        std::sort(canonical_scope.begin(), canonical_scope.end());
+        std::sort(transaction_scope.begin(), transaction_scope.end());
+        // Accept pre-closure claims during journal replay. They remain incomplete:
+        // current-claim and finalization checks recompute the full dependency set.
+        const bool complete_claim = dependency_scope_complete && e.source_sessions == canonical_scope;
+        const bool legacy_claim = e.source_sessions == transaction_scope;
+        if ((!complete_claim && !legacy_claim) ||
+            (!e.predecessor.empty() && !std::binary_search(e.source_sessions.begin(), e.source_sessions.end(), e.predecessor)))
+            return fail(error, "adjudication omits, repeats or substitutes a source participant");
+        for (const auto& id : e.source_sessions) {
+            const auto& prior = all.at(id);
+            const bool expected_fence = transaction_sessions.contains(id)
+                ? prior.adjudication_session == (id == e.predecessor ? std::string{} : e.predecessor)
+                : (prior.adjudication_session.empty() || prior.adjudication_session == e.predecessor);
             if (prior.context.store != e.begin.store || prior.context.subject != e.begin.subject ||
                 prior.context.session_id == e.begin.session_id || prior.context.runtime_id == e.begin.runtime_id ||
                 (prior.context.process_id == e.begin.process_id && prior.context.process_created == e.begin.process_created) ||
-                prior.adjudication_session != (id == e.predecessor ? std::string{} : e.predecessor))
+                !expected_fence)
                 return fail(error, "adjudication participant has another account, live owner identity or disposition fence");
-            scope.push_back(id);
         }
-        if (scope != e.source_sessions || (!e.predecessor.empty() && !std::binary_search(scope.begin(), scope.end(), e.predecessor)))
-            return fail(error, "adjudication omits, repeats or substitutes a source participant");
         Event begin; begin.op = Op::Begin; begin.begin = e.begin;
-        if (!apply(all, expected, limits, begin, error)) return false;
+        if (!apply(all, expected, limits, begin, error, wallpaper_histories)) return false;
         Event prepare; prepare.op = Op::PrepareCleanup; prepare.session = e.begin.session_id; prepare.resource = e.claim_resource;
         prepare.kind = ControlCleanupResourceKind::Transport; prepare.credits = e.credits; prepare.data = e.data;
-        if (!apply(all, expected, limits, prepare, error)) return false;
+        if (!apply(all, expected, limits, prepare, error, wallpaper_histories)) return false;
         all.at(e.begin.session_id).recovery_root = e.session;
-        for (const auto& id : scope) all.at(id).adjudication_session = e.begin.session_id;
+        for (const auto& id : e.source_sessions) all.at(id).adjudication_session = e.begin.session_id;
         return true;
     }
     if (e.op == Op::AdjudicationFinalize) {
         Bytes expected_proof;
-        if (e.resource || !adjudication_finalization_proof(all, e.session, expected_proof, error) || e.data != expected_proof)
+        if (e.resource) return fail(error, "finalization proof uses a nonzero resource ID");
+        if (!adjudication_finalization_proof(all, e.session, wallpaper_histories, expected_proof, error)) {
+            if (error && !error->empty()) *error = "finalization proof rejected: " + *error;
+            return false;
+        }
+        if (e.data != expected_proof)
             return fail(error, "finalization proof does not match the complete resolved adjudication lineage");
         const auto owner = all.find(e.session);
         if (owner == all.end()) return fail(error, "finalization owner disappeared");
         const auto root = owner->second.recovery_root;
-        for (auto& [id, session] : all) {
-            if (id != root && session.recovery_root != root) continue;
+        std::vector<const ControlCleanupSession*> inventory;
+        inventory.reserve(all.size());
+        for (const auto& [id, session] : all) inventory.push_back(&session);
+        std::vector<std::string> complete_scope, transaction_scope;
+        if (!control_cleanup_detail::collect_adjudication_wallpaper_scope(
+                inventory, root, complete_scope, transaction_scope, error))
+            return fail(error, "finalization cannot reconstruct the complete Wallpaper dependency scope");
+        for (const auto& id : complete_scope) {
+            auto& session = all.at(id);
             for (auto& resource : session.resources) {
                 if (resource.disposition == ControlCleanupDisposition::Verified) continue;
                 resource.disposition = ControlCleanupDisposition::Verified;
@@ -587,10 +1023,10 @@ bool apply(Sessions& all, const ControlCleanupStoreIdentity& expected,
             originals.push_back(&*original);
         }
         Event begin; begin.op = Op::Begin; begin.begin = e.begin;
-        if (!apply(all, expected, limits, begin, error)) return false;
+        if (!apply(all, expected, limits, begin, error, wallpaper_histories)) return false;
         Event prepare; prepare.op = Op::PrepareCleanup; prepare.session = e.begin.session_id; prepare.resource = e.claim_resource;
         prepare.kind = ControlCleanupResourceKind::FileReceive; prepare.credits = e.credits; prepare.data = e.data;
-        if (!apply(all, expected, limits, prepare, error)) return false;
+        if (!apply(all, expected, limits, prepare, error, wallpaper_histories)) return false;
         all.at(e.begin.session_id).recovery_root = e.session;
         for (auto* original : originals) original->recovery_session = e.begin.session_id;
         for (auto* participant : participants) participant->recovery_session = e.begin.session_id;
@@ -751,7 +1187,11 @@ struct JournalHistorySelection {
 };
 bool replay(const std::filesystem::path& root, const ControlCleanupStoreIdentity& expected,
     const ControlCleanupJournalOptions& options, Sessions& state, uint64_t& sequence, Digest& head,
-    std::string* error, HistorySelection* history = nullptr, JournalHistorySelection* whole = nullptr) {
+    std::string* error, HistorySelection* history = nullptr, JournalHistorySelection* whole = nullptr,
+    WallpaperLeaseHistories* retained_wallpaper_histories = nullptr) {
+    WallpaperLeaseHistories local_wallpaper_histories;
+    auto& wallpaper_histories = retained_wallpaper_histories ? *retained_wallpaper_histories : local_wallpaper_histories;
+    wallpaper_histories.clear();
     if (!machine_state_directory_trusted(root.wstring(), error)) return false;
     std::map<uint64_t, std::filesystem::path> records;
     WIN32_FIND_DATAW entry{};
@@ -785,7 +1225,20 @@ bool replay(const std::filesystem::path& root, const ControlCleanupStoreIdentity
             return fail(error, "cleanup frame checksum, sequence, or canonical encoding is invalid; preserve evidence");
         if (claim_op(event.op) && (event.expected_sequence != sequence || event.expected_head != head))
             return fail(error, "recovery claim was not made at its recorded original chain point");
-        if (!apply(state, expected, options, event, error)) return false;
+        if (!apply(state, expected, options, event, error, &wallpaper_histories)) return false;
+        std::optional<std::pair<std::string, uint64_t>> wallpaper_key;
+        if ((event.op == Op::Prepare || event.op == Op::PrepareCleanup) &&
+            event.kind == ControlCleanupResourceKind::Wallpaper) {
+            wallpaper_key = std::make_pair(event.session, event.resource);
+        } else if (!claim_op(event.op) && event.op != Op::Begin && event.op != Op::End && event.resource) {
+            const auto selected = wallpaper_histories.find({event.session, event.resource});
+            if (selected != wallpaper_histories.end()) wallpaper_key = selected->first;
+        }
+        if (wallpaper_key) {
+            auto& retained = wallpaper_histories[*wallpaper_key];
+            if (retained.records.size() >= 32) retained.overflow = true;
+            else if (!retained.overflow) retained.records.push_back(history_record(seq, head, hash, event));
+        }
         if (settlement_records(state) > options.max_records - static_cast<size_t>(seq))
             return fail(error, "cleanup history violates its reserved settlement capacity");
         if (history) history->append(seq, head, hash, event);
@@ -970,7 +1423,8 @@ struct ControlCleanupJournal::Impl {
     bool commit(Event event, std::string* error) {
         return invoke(ControlCleanupStorePoint::Commit, [this, event = std::move(event)](auto* error) { return commit_original(event, error); }, error);
     }
-    bool commit_original(const Event& event, std::string* error) {
+    bool commit_original(const Event& event, std::string* error,
+        const WallpaperLeaseHistories* wallpaper_histories = nullptr) {
         if (error) error->clear();
         Sessions next; uint64_t previous_sequence = 0; Digest previous_head{};
         { std::lock_guard guard(mutex);
@@ -979,7 +1433,7 @@ struct ControlCleanupJournal::Impl {
         if (previous_sequence >= options.max_records) return fail(error, "cleanup journal is full; preserve history and refuse new effects");
         if (claim_op(event.op) && (event.expected_sequence != previous_sequence || event.expected_head != previous_head))
             return fail(error, "recovery claim original history changed before atomic publication");
-        if (!apply(next, identity, options, event, error)) return false;
+        if (!apply(next, identity, options, event, error, wallpaper_histories)) return false;
         // New effects must not consume the slots needed to record their
         // result and settle every current resource/session. Terminal proof
         // can resolve a missing result, so its reservation is released too.
@@ -1314,6 +1768,17 @@ bool ControlCleanupJournal::adjudication_claim_current(const ControlCleanupAdjud
         !owner->second.adjudication_session.empty() || owner->second.recovery_root != claim.lineage().original().context.session_id) return false;
     const auto r = std::find_if(owner->second.resources.begin(), owner->second.resources.end(), [](const auto& v) { return v.id == ControlCleanupAdjudicationClaim::resource_id; });
     if (r == owner->second.resources.end() || r->prepared != claim.proof_ || r->disposition != ControlCleanupDisposition::Open) return false;
+    std::vector<const ControlCleanupSession*> inventory;
+    inventory.reserve(impl_->state.size());
+    for (const auto& [id, session] : impl_->state) inventory.push_back(&session);
+    std::vector<std::string> complete_scope, transaction_scope;
+    if (!control_cleanup_detail::collect_adjudication_wallpaper_scope(inventory,
+            claim.lineage().original().context.session_id, complete_scope, transaction_scope, nullptr)) return false;
+    std::set<std::string> current_scope(complete_scope.begin(), complete_scope.end());
+    std::set<std::string> sealed_scope;
+    for (const auto* prior : claim.lineage().sessions()) sealed_scope.insert(prior->context.session_id);
+    sealed_scope.insert(claim.owner().session_id);
+    if (current_scope != sealed_scope) return false;
     for (const auto* prior : claim.lineage().sessions()) {
         const auto found = impl_->state.find(prior->context.session_id);
         if (found == impl_->state.end() || found->second.context != prior->context || found->second.ended != prior->ended ||
@@ -1332,14 +1797,25 @@ bool ControlCleanupJournal::finalize_adjudication_claim(ControlCleanupAdjudicati
     return impl_->invoke(ControlCleanupStorePoint::Commit,
         [this, &claim, &security, now, event = std::move(event)](auto* error) mutable {
             if (!claim.current(security, now, error)) return false;
+            WallpaperLeaseHistories wallpaper_histories;
+            for (const auto* session : claim.lineage().sessions()) for (const auto& resource : session->resources) {
+                if (resource.kind != ControlCleanupResourceKind::Wallpaper) continue;
+                auto& retained = wallpaper_histories[{session->context.session_id, resource.id}];
+                for (const auto& record : claim.lineage().source()->records()) if (
+                    record.session == session->context.session_id && record.operation.resource == resource.id) {
+                    if (retained.records.size() >= 32) retained.overflow = true;
+                    else if (!retained.overflow) retained.records.push_back(record.operation);
+                }
+            }
             Bytes proof;
             {
                 std::lock_guard guard(impl_->mutex);
-                if (impl_->poisoned || !adjudication_finalization_proof(impl_->state, event.session, proof, error))
+                if (impl_->poisoned || !adjudication_finalization_proof(
+                    impl_->state, event.session, &wallpaper_histories, proof, error))
                     return false;
             }
             event.data = std::move(proof);
-            return impl_->commit_original(event, error);
+            return impl_->commit_original(event, error, &wallpaper_histories);
         }, error);
 }
 bool ControlCleanupJournal::reconcile(std::string* error) {

@@ -1,4 +1,5 @@
 #include "chast/control_cleanup_recovery_lineage.h"
+#include "control_cleanup_zero_effect.h"
 #include <openssl/sha.h>
 #include <algorithm>
 #include <map>
@@ -57,16 +58,37 @@ std::shared_ptr<const ControlCleanupRecoveryLineage> ControlCleanupRecoveryLinea
         const auto session = sessions.at(pending[n]);
         if (session->context.store != p->source->store() || session->context.subject != sessions.at(original)->context.subject)
             return reject("recovery lineage participant belongs to another host/store/account");
-        p->sessions.push_back(session);
         for (const auto& child : children[pending[n]]) {
             if (!selected.insert(child).second) return reject("recovery lineage contains a repeated participant or cycle");
             pending.push_back(child);
         }
     }
+    std::vector<const ControlCleanupSession*> all_sessions;
+    all_sessions.reserve(p->source->sessions().size());
+    for (const auto& session : p->source->sessions()) all_sessions.push_back(&session);
+    std::vector<std::string> complete_scope, transaction_scope;
+    std::string scope_error;
+    if (!control_cleanup_detail::collect_adjudication_wallpaper_scope(
+            all_sessions, original, complete_scope, transaction_scope, &scope_error))
+        return reject(scope_error.c_str());
+    if (std::set<std::string>(transaction_scope.begin(), transaction_scope.end()) != selected)
+        return reject("recovery lineage claim tree differs from its fenced transaction inventory");
+    const std::set<std::string> transaction_sessions(transaction_scope.begin(), transaction_scope.end());
+    const std::set<std::string> sealed_sessions(complete_scope.begin(), complete_scope.end());
+    for (const auto& id : complete_scope) {
+        if (!transaction_sessions.contains(id) && (parents.contains(id) || !children[id].empty()))
+            return reject("Wallpaper baseline dependency belongs to another adjudication tree");
+        const auto session = sessions.find(id);
+        if (session == sessions.end()) return reject("Wallpaper baseline dependency session is absent from the snapshot");
+        p->sessions.push_back(session->second);
+    }
     Bytes inventory{'C','S','I','1'}; number(inventory, p->sessions.size());
     for (const auto* session : p->sessions) {
-        if (session->recovery_root != (session->context.session_id == original ? std::string{} : original) ||
-            (!session->adjudication_session.empty() && !selected.contains(session->adjudication_session)))
+        const auto is_transaction_session = transaction_sessions.contains(session->context.session_id);
+        if ((is_transaction_session && session->recovery_root !=
+                (session->context.session_id == original ? std::string{} : original)) ||
+            (!is_transaction_session && !session->recovery_root.empty()) ||
+            (!session->adjudication_session.empty() && !sealed_sessions.contains(session->adjudication_session)))
             return reject("recovery lineage omits a whole-transaction adjudicator or has another reconstructed root");
         context(inventory, session->context); number(inventory, session->ended, 1); text(inventory, session->recovery_root);
         text(inventory, session->adjudication_session); number(inventory, session->resources.size());
@@ -75,15 +97,15 @@ std::shared_ptr<const ControlCleanupRecoveryLineage> ControlCleanupRecoveryLinea
         for (const auto& r : session->resources) ordered.push_back(&r);
         std::sort(ordered.begin(), ordered.end(), [](const auto* a, const auto* b) { return a->id < b->id; });
         for (const auto* r : ordered) {
-            if (!r->recovery_session.empty() && !selected.contains(r->recovery_session)) return reject("recovery lineage omits a resource's actual fence owner");
+            if (!r->recovery_session.empty() && !sealed_sessions.contains(r->recovery_session)) return reject("recovery lineage omits a resource's actual fence owner");
             ++p->resources; p->pending += r->effect_pending; p->abandoned += r->disposition == ControlCleanupDisposition::Abandoned;
             resource(inventory, *r);
         }
     }
     SHA256_CTX frames; SHA256_Init(&frames);
     for (size_t n = 0; n < p->source->records().size(); ++n) {
-        const auto& entry = p->source->records()[n]; if (!selected.contains(entry.session)) continue;
-        if (entry.operation.claim && !entry.operation.claim->predecessor.empty() && !selected.contains(entry.operation.claim->predecessor))
+        const auto& entry = p->source->records()[n]; if (!sealed_sessions.contains(entry.session)) continue;
+        if (entry.operation.claim && !entry.operation.claim->predecessor.empty() && !sealed_sessions.contains(entry.operation.claim->predecessor))
             return reject("recovery lineage predecessor belongs to another transaction");
         p->records.push_back(n); SHA256_Update(&frames, entry.frame.data(), entry.frame.size());
     }

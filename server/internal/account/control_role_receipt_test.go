@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ltpara/ds-chcast/server/internal/controlrole"
 	"github.com/ltpara/ds-chcast/server/internal/pgtest"
@@ -24,6 +25,7 @@ func TestPostgresControlRoleReceiptPersistence(t *testing.T) {
 
 func testControlRoleReceiptPersistence(t *testing.T, store *Store) {
 	t.Helper()
+	store.now = func() time.Time { return time.UnixMilli(1_800_000_000_000).UTC() }
 	alice, err := store.CreateUser("alice", "correct horse")
 	if err != nil {
 		t.Fatal(err)
@@ -81,8 +83,31 @@ func testControlRoleReceiptPersistence(t *testing.T, store *Store) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A new policy version can report the same journal runtime, subject and
+	// sequence. It must coexist with the historical receipt.
 	receipt.PolicySerial = policy.Serial
 	receipt.Revision = policy.Scopes[0].Revision
+	newVersion, err := store.RecordControlRoleReceipt("eastbox", "device-key", receipt)
+	if err != nil || !newVersion.Current || !newVersion.Changed || newVersion.Digest == first.Digest {
+		t.Fatalf("new policy version sharing sequence was not persisted: %+v %v", newVersion, err)
+	}
+	newDuplicate, err := store.RecordControlRoleReceipt("eastbox", "device-key", receipt)
+	if err != nil || newDuplicate.Changed || newDuplicate.Digest != newVersion.Digest || newDuplicate.ReportedAtMS != newVersion.ReportedAtMS {
+		t.Fatalf("new policy duplicate: %+v %v", newDuplicate, err)
+	}
+	changed = receipt
+	changed.SourceHead = strings.Repeat("c", 64)
+	if _, err := store.RecordControlRoleReceipt("eastbox", "device-key", changed); !errors.Is(err, ErrControlRoleReceiptConflict) {
+		t.Fatalf("same new policy version accepted a different digest: %v", err)
+	}
+	receipts, err := store.ControlRoleReceipts("eastbox", alice.ID, 100)
+	if err != nil || len(receipts) != 2 {
+		t.Fatalf("same-sequence receipt query: %+v %v", receipts, err)
+	}
+	if !receipts[0].Current || receipts[0].PolicySerial != newVersion.PolicySerial || receipts[1].Current || receipts[1].PolicySerial != first.PolicySerial {
+		t.Fatalf("same-time receipt ordering/current flags: %+v", receipts)
+	}
+
 	receipt.Sequence++
 	receipt.State = "cleanup_pending"
 	receipt.Resources = []controlrole.ReceiptResource{{Session: strings.Repeat("d", 32), Revision: first.Revision,
@@ -90,5 +115,48 @@ func testControlRoleReceiptPersistence(t *testing.T, store *Store) {
 	pending, err := store.RecordControlRoleReceipt("eastbox", "device-key", receipt)
 	if err != nil || !pending.Current || !pending.Changed || pending.State != "cleanup_pending" {
 		t.Fatalf("current pending receipt: %+v %v", pending, err)
+	}
+
+	bob, err := store.CreateUser("bob", "correct horse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentRole, err := store.ControlRole(role.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.BindControlRole(role.ID, bob.ID, "eastbox", currentRole.Revision); err != nil {
+		t.Fatal(err)
+	}
+	policy, err = store.ControlRoleHostPolicy("eastbox")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Historical receipts for separate known subjects can share all the other
+	// sort fields. The unfiltered host query must still have a stable total order.
+	for _, subject := range []string{alice.ID, bob.ID} {
+		tied := receipt
+		tied.Subject = subject
+		tied.PolicySerial = policy.Serial
+		tied.Revision = strings.Repeat("f", 64)
+		tied.Sequence = 99
+		tied.State = "complete"
+		tied.Resources = []controlrole.ReceiptResource{}
+		if _, err := store.RecordControlRoleReceipt("eastbox", "device-key", tied); err != nil {
+			t.Fatalf("record tied historical receipt for %s: %v", subject, err)
+		}
+	}
+	allReceipts, err := store.ControlRoleReceipts("eastbox", "", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tiedSubjects []string
+	for _, item := range allReceipts {
+		if item.Sequence == 99 && item.Revision == strings.Repeat("f", 64) {
+			tiedSubjects = append(tiedSubjects, item.Subject)
+		}
+	}
+	if strings.Join(tiedSubjects, ",") != bob.ID+","+alice.ID {
+		t.Fatalf("same-time cross-subject receipt order: %v", tiedSubjects)
 	}
 }

@@ -7,6 +7,9 @@
 #include "chast/control_cleanup_receive_resume_history.h"
 #include "chast/control_cleanup_recovery_lineage.h"
 #include "chast/control_cleanup_adjudication.h"
+#include "chast/control_cleanup_power.h"
+#include "chast/control_cleanup_block_input.h"
+#include "chast/control_cleanup_wallpaper.h"
 #include "chast/control_cleanup_barrier.h"
 #include "chast/control_cleanup_file_adjudication.h"
 #include "chast/control_cleanup_file_tree_recovery.h"
@@ -21,6 +24,7 @@
 #include "../src/host/file_send_source.h"
 #include <openssl/sha.h>
 #include <set>
+#include <stdexcept>
 #include <type_traits>
 
 namespace {
@@ -563,6 +567,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-restarted-checkpoint") return produce_restarted_checkpoint(argv[2]) ? 0 : 2;
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-lineage") return produce_lineage(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-adjudication") return produce_adjudication(argv[2], _wtoi(argv[3])) ? 0 : 2;
+    if (argc == 4 && std::wstring(argv[1]) == L"--produce-wallpaper-baseline") return produce_wallpaper_baseline(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-clean-adjudication-lineage") return produce_clean_adjudication_lineage(argv[2]) ? 0 : 2;
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-unended-verified-adjudication-lineage") return produce_unended_verified_adjudication_lineage(argv[2]) ? 0 : 2;
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-never-submitted-lineage")
@@ -573,6 +578,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-cancelled-receiver-before-terminal") return produce_adjudication_cancelled_receiver_before_terminal(argv[2]) ? 0 : 2;
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-multiple-final-receivers") return produce_adjudication_multiple_final_receivers(argv[2]);
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-complete-multiple-tree") return produce_adjudication_complete_multiple_tree(argv[2]) ? 0 : 2;
+    if (argc == 4 && std::wstring(argv[1]) == L"--produce-complete-multiple-tree") return produce_adjudication_complete_multiple_tree(argv[2], _wtoi(argv[3]) != 0) ? 0 : 2;
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-scoped-barriers") return produce_adjudication_scoped_barriers(argv[2]) ? 0 : 2;
     if (argc == 5 && std::wstring(argv[1]) == L"--produce-bad-logical-participant")
         return produce_adjudication_bad_logical_participant(argv[2], static_cast<uint8_t>(_wtoi(argv[3])), _wtoi(argv[4]) != 0) ? 0 : 2;
@@ -618,6 +624,15 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (argc == 2 && std::wstring(argv[1]) == L"--adjudication-finalization-tests") {
         adjudication_finalization(); adjudication_finalization_with_tree_certificates(); return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::wstring(argv[1]) == L"--application-scope-tests") {
+        adjudication_never_submitted_and_unknown_effects({11}); return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::wstring(argv[1]) == L"--wallpaper-lease-history-tests") {
+        adjudication_never_submitted_and_unknown_effects({12, 13, 14, 15, 16, 17, 18, 19}); return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::wstring(argv[1]) == L"--wallpaper-baseline-tests") {
+        wallpaper_baseline_successor_recovery(); return failures ? 1 : 0;
     }
     if (argc == 2 && std::wstring(argv[1]) == L"--source-history-tests") {
         native_source_reconstruction(); return failures ? 1 : 0;

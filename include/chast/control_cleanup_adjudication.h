@@ -1,5 +1,6 @@
 #pragma once
 #include "chast/control_cleanup_recovery_lineage.h"
+#include "chast/wallpaper.h"
 #include <mutex>
 #include <set>
 #include <map>
@@ -50,6 +51,8 @@ class ControlCleanupAdjudicationClaim {
     std::mutex resources_mutex_;
     uint64_t next_resource_ = 65;
     std::set<std::pair<std::string, uint64_t>> files_;
+    std::set<std::pair<std::string, uint64_t>> wallpaper_baselines_;
+    std::set<std::pair<std::string, uint64_t>> wallpaper_baselines_in_progress_;
     // Only actual adjudication owners can publish an independently resolved
     // and closed child here. Original API evidence remains immutable.
     struct ResolvedResource {
@@ -76,6 +79,10 @@ public:
     ControlCleanupAdjudicationClaim(const ControlCleanupAdjudicationClaim&) = delete;
     ControlCleanupAdjudicationClaim& operator=(const ControlCleanupAdjudicationClaim&) = delete;
     bool current(HostSecurity&, int64_t now, std::string*) const;
+    // Recover only a departed CWL1 baseline whose entire original API history
+    // is known. Providers are injectable so tests never call the real desktop API.
+    bool recover_wallpaper_baselines(HostSecurity&, int64_t now,
+        WallpaperApiProvider, WallpaperDesktopProvider, std::string*);
     // Atomically closes a whole adjudicated lineage only when every source
     // effect has a terminal owner proof. Unknown effects and unresolved
     // participants keep the fence in place.

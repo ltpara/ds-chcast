@@ -182,6 +182,13 @@ public:
     }
 };
 }
+WallpaperApiReturn invoke_wallpaper_api(const WallpaperIntent& intent) {
+    std::vector<wchar_t> buffer;
+    WallpaperApiReturn result;
+    if (intent.api == WallpaperApi::Capture || intent.api == WallpaperApi::QueryCurrent) buffer.resize(32768, L'\0');
+    native_api(intent, buffer, result);
+    return result;
+}
 bool capture_wallpaper_desktop(WallpaperDesktopContext& out, std::string* error) {
     if (error) error->clear(); out = {};
     // A thread impersonating someone else cannot reuse the process SID as its

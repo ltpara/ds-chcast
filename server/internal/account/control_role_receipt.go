@@ -38,6 +38,44 @@ func applyControlRoleReceipts(db *sql.DB) error {
 	return nil
 }
 
+// applyControlRoleReceiptPolicyIdentity expands the receipt key to preserve
+// distinct policy versions that share a journal runtime, subject and sequence.
+// All DDL and copying run in one transaction, so a failed migration leaves the
+// v38 table intact. Rebuilding on retry is safe if the schema version record
+// was not written after a successful apply.
+func applyControlRoleReceiptPolicyIdentity(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin control role receipt migration: %w", err)
+	}
+	defer tx.Rollback()
+	// Create the stable index only after replacing the old table. PostgreSQL
+	// index names are schema-scoped, and a retry after the table replacement
+	// must drop the prior index with its table before recreating that name.
+	for _, statement := range []string{
+		`CREATE TABLE control_role_receipts_v39 (
+			peer_id TEXT NOT NULL, reporter_key TEXT NOT NULL, runtime_id TEXT NOT NULL,
+			subject TEXT NOT NULL, sequence BIGINT NOT NULL, serial BIGINT NOT NULL,
+			revision TEXT NOT NULL, digest TEXT NOT NULL, receipt_json TEXT NOT NULL,
+			reported_at BIGINT NOT NULL)`,
+		`INSERT INTO control_role_receipts_v39(peer_id,reporter_key,runtime_id,subject,sequence,serial,revision,digest,receipt_json,reported_at)
+			SELECT peer_id,reporter_key,runtime_id,subject,sequence,serial,revision,digest,receipt_json,reported_at
+			FROM control_role_receipts`,
+		`DROP TABLE control_role_receipts`,
+		`ALTER TABLE control_role_receipts_v39 RENAME TO control_role_receipts`,
+		`CREATE UNIQUE INDEX control_role_receipts_identity ON control_role_receipts(peer_id,reporter_key,runtime_id,subject,sequence,serial,revision)`,
+		`CREATE INDEX IF NOT EXISTS control_role_receipts_policy ON control_role_receipts(peer_id,subject,serial,reported_at)`,
+	} {
+		if _, err := tx.Exec(statement); err != nil {
+			return fmt.Errorf("rebuild control role receipt identity: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit control role receipt migration: %w", err)
+	}
+	return nil
+}
+
 // The caller verifies the signature against the current registered host key.
 // Old receipts remain auditable but cannot activate a newer policy revision.
 func (s *Store) RecordControlRoleReceipt(peerID, reporterKey string, receipt controlrole.Receipt) (ControlRoleReceipt, error) {
@@ -90,8 +128,8 @@ func (s *Store) RecordControlRoleReceipt(peerID, reporterKey string, receipt con
 	}
 	var previous string
 	var reported int64
-	err = tx.QueryRow(`SELECT digest,reported_at FROM control_role_receipts WHERE peer_id=? AND reporter_key=? AND runtime_id=? AND subject=? AND sequence=?`,
-		peerID, reporterKey, receipt.RuntimeID, receipt.Subject, receipt.Sequence).Scan(&previous, &reported)
+	err = tx.QueryRow(`SELECT digest,reported_at FROM control_role_receipts WHERE peer_id=? AND reporter_key=? AND runtime_id=? AND subject=? AND sequence=? AND serial=? AND revision=?`,
+		peerID, reporterKey, receipt.RuntimeID, receipt.Subject, receipt.Sequence, receipt.PolicySerial, receipt.Revision).Scan(&previous, &reported)
 	if err == nil {
 		if previous != digest {
 			return ControlRoleReceipt{}, ErrControlRoleReceiptConflict
@@ -111,7 +149,7 @@ func (s *Store) RecordControlRoleReceipt(peerID, reporterKey string, receipt con
 	reported = s.now().UTC().UnixMilli()
 	result, err := tx.Exec(`INSERT INTO control_role_receipts(peer_id,reporter_key,runtime_id,subject,sequence,serial,revision,digest,receipt_json,reported_at)
 		SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM control_role_host_policies WHERE peer_id=? AND serial=?)
-		ON CONFLICT(peer_id,reporter_key,runtime_id,subject,sequence) DO NOTHING`, peerID, reporterKey, receipt.RuntimeID, receipt.Subject,
+		ON CONFLICT(peer_id,reporter_key,runtime_id,subject,sequence,serial,revision) DO NOTHING`, peerID, reporterKey, receipt.RuntimeID, receipt.Subject,
 		receipt.Sequence, receipt.PolicySerial, receipt.Revision, digest, string(encoded), reported, peerID, serial)
 	if err != nil {
 		return ControlRoleReceipt{}, err
@@ -157,7 +195,8 @@ func (s *Store) ControlRoleReceipts(peerID, subject string, limit int) ([]Contro
 		}
 	}
 	rows, err := tx.Query(`SELECT receipt_json,digest,reported_at FROM control_role_receipts
-		WHERE peer_id=? AND (?='' OR subject=?) ORDER BY reported_at DESC,sequence DESC LIMIT ?`,
+		WHERE peer_id=? AND (?='' OR subject=?)
+		ORDER BY reported_at DESC,sequence DESC,serial DESC,revision DESC,runtime_id DESC,reporter_key DESC,subject DESC LIMIT ?`,
 		peerID, subject, subject, limit)
 	if err != nil {
 		return nil, err

@@ -1144,6 +1144,8 @@ struct ControlCleanupCoordinator::Impl {
         std::shared_ptr<ControlCleanupFileSourceRecovery> file_sources;
     };
     std::shared_ptr<ControlCleanupJournal> journal;
+    WallpaperApiProvider wallpaper_api;
+    WallpaperDesktopProvider wallpaper_desktop;
     mutable std::mutex mutex;
     std::mutex admission_mutex;
     std::mutex finalization_mutex;
@@ -1164,9 +1166,12 @@ struct ControlCleanupCoordinator::Impl {
     mutable std::vector<ControlRoleReceiptSnapshot> receipt_cache;
     std::atomic<uint64_t> next_recovery_connection{UINT64_C(0x8000000000000000)};
 };
-ControlCleanupCoordinator::ControlCleanupCoordinator(std::shared_ptr<ControlCleanupJournal> journal)
+ControlCleanupCoordinator::ControlCleanupCoordinator(std::shared_ptr<ControlCleanupJournal> journal,
+    WallpaperApiProvider wallpaper_api, WallpaperDesktopProvider wallpaper_desktop)
     : impl_(std::make_unique<Impl>()) {
     impl_->journal = std::move(journal);
+    impl_->wallpaper_api = std::move(wallpaper_api);
+    impl_->wallpaper_desktop = std::move(wallpaper_desktop);
     impl_->worker = std::thread([this] {
         std::unique_lock lock(impl_->mutex);
         while (!impl_->stopping) {
@@ -1243,7 +1248,8 @@ void ControlCleanupCoordinator::retry() {
             !state.file_tree->status().complete || !state.file_sources->status().complete) continue;
         std::string error;
         try {
-            if (!state.claim->record_exit_only_resources(&error)) continue;
+            if (!state.claim->recover_wallpaper_baselines(*security, state.clock(),
+                    impl_->wallpaper_api, impl_->wallpaper_desktop, &error)) continue;
             if (state.claim->finalize(*security, state.clock(), &error)) finalized.push_back(session_id);
         } catch (...) {
             // A failed finalization stays fenced and is retried on the next

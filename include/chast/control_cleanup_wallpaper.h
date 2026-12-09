@@ -5,6 +5,8 @@
 namespace chast {
 bool encode_control_cleanup_wallpaper_intent(const WallpaperIntent&, std::vector<uint8_t>&, std::string*);
 bool encode_control_cleanup_wallpaper_result(const WallpaperResult&, std::vector<uint8_t>&, std::string*);
+bool decode_control_cleanup_wallpaper_intent(const std::vector<uint8_t>&, WallpaperIntent&, std::string*);
+bool decode_control_cleanup_wallpaper_result(const std::vector<uint8_t>&, WallpaperResult&, std::string*);
 
 // One original baseline owner, even while several viewers share its leases.
 // It can only be completed from this actual backend's exact saved outcomes.

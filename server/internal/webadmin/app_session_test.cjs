@@ -27,7 +27,7 @@ function app(fetch, stubEntry = false) {
     const realLock = lock;
     lock = () => { locks++; state.auth = null; };
     Object.assign(exported, {loadPolicies, resetPolicyConsole, openClientStrategy, saveClientStrategy, openClientStrategyStatus, openConnectionDetail, refreshConnectionDetail, handleConnectionDialogClose, resetConnectionDetail, requestDisconnect, renderConnectionDetail, AUDIT, loadAudit, selectAuditTab, requestMineEmailVerification, confirmMineEmailVerification, renderMineEmailVerification, renderMineAlarmEmailPreference, setMineAlarmEmailPreference, renderMine, accountRow, openAccountLoginDevicesDialog, loadAccountLoginDevices, renderAccountLoginDevices, renderAccountLoginDevicePolicyControls, saveAccountLoginDevicePolicy, trustAccountLoginDevice});
-    Object.assign(exported, {state, api, adoptAccountSession, canPermission, canDeviceCollection, canDeviceAction, tabVisible, applySessionPermissions, refreshConsolePermissions, refreshSession, connectionConfirmedDisconnected, connectionRequestKeyFor, releaseConnectionRequestKeyIfSettled, loadRoles, fmtTime, realLock, resetRoleConsole, renderPermissionOptions, renderRoles, renderRoleBindings, renderRoleSelects, applyRoleControlPermissions, syncRoleBindingScope, mutateRoles, clearRolePanels, editRole, saveRole, reloadRoleEditor, resetRoleEditor, deleteRole, openRoleAction, closeRoleAction, confirmRoleAction, roleActionKeydown, updateTabSelection, handleTabKeydown, initializeTableRegions});
+    Object.assign(exported, {state, api, adoptAccountSession, canPermission, canDeviceCollection, canDeviceAction, tabVisible, applySessionPermissions, updateSessionGrants, refreshConsolePermissions, refreshSession, connectionConfirmedDisconnected, connectionRequestKeyFor, releaseConnectionRequestKeyIfSettled, loadRoles, loadControlRoleReceipts, renderControlRoleReceipts, fmtTime, realLock, resetRoleConsole, resetControlRoleConsole, renderPermissionOptions, renderRoles, renderRoleBindings, renderRoleSelects, applyRoleControlPermissions, syncRoleBindingScope, mutateRoles, clearRolePanels, editRole, saveRole, reloadRoleEditor, resetRoleEditor, deleteRole, openRoleAction, closeRoleAction, confirmRoleAction, roleActionKeydown, updateTabSelection, handleTabKeydown, initializeTableRegions});
   })();`), runtime);
   return {...runtime.exported, runtime, saved};
 }
@@ -142,7 +142,7 @@ function navigationDOM(loaded) {
 test('admin tabs expose linked panels and standard keyboard navigation', () => {
   const html = fs.readFileSync(path.join(__dirname, 'assets/index.html'), 'utf8');
   const tabButtons = Array.from(html.matchAll(/<button\b([^>]*\brole="tab"[^>]*)>/g), match => match[1]);
-  assert.equal(tabButtons.length, 12);
+  assert.equal(tabButtons.length, 13);
   for (const markup of tabButtons) {
     const tab = markup.match(/\bdata-tab="([^"]+)"/)[1];
     assert.match(markup, new RegExp('\\bid="tab-' + tab + '"'));
@@ -963,6 +963,73 @@ test('same-account revocation invalidates a pending role list and its drafts', a
   assert.equal(loaded.state.roleBindings.length, 0);
   assert.equal(node('role-rows').children.length, 0);
   assert.equal(node('role-binding-username').value, '');
+});
+
+test('receipt response after logout cannot restore cleared account data', async () => {
+  const pending = deferred();
+  const loaded = app(() => pending.promise);
+  const node = roleDOM(loaded);
+  loaded.state.auth = {mode:'account', token:'manager', permissions:['control_roles.read']};
+  node('control-role-receipt-peer').value = 'eastbox';
+  const request = loaded.loadControlRoleReceipts();
+  loaded.state.controlRoleReceipts = [{subject:'old-account'}];
+  loaded.resetControlRoleConsole();
+  loaded.state.auth = null;
+  pending.resolve(reply(200, {receipts:[{subject:'old-account', resources:[]}]}));
+  await request;
+  assert.equal(loaded.state.controlRoleReceipts.length, 0);
+  assert.equal(node('control-role-receipt-rows').children.length, 0);
+});
+
+test('only the latest receipt query for an account may render', async () => {
+  const older = deferred();
+  const newer = deferred();
+  let calls = 0;
+  const loaded = app(() => (++calls === 1 ? older.promise : newer.promise));
+  const node = roleDOM(loaded);
+  loaded.state.auth = {mode:'account', token:'manager', permissions:['control_roles.read']};
+  node('control-role-receipt-peer').value = 'eastbox';
+  const oldRequest = loaded.loadControlRoleReceipts();
+  node('control-role-receipt-subject').value = 'alice';
+  const newRequest = loaded.loadControlRoleReceipts();
+  const item = subject => ({reported_at_ms:1, subject, policy_serial:2, revision:'revision', state:'complete', current:true,
+    resources:[], source_head:'head', digest:'digest'});
+  newer.resolve(reply(200, {receipts:[item('new-result')]}));
+  await newRequest;
+  older.resolve(reply(200, {receipts:[item('old-result')]}));
+  await oldRequest;
+  assert.equal(loaded.state.controlRoleReceipts[0].subject, 'new-result');
+  assert.equal(node('control-role-receipt-rows').children.length, 1);
+});
+
+test('receipt response after read permission is revoked is discarded', async () => {
+  const pending = deferred();
+  const loaded = app(() => pending.promise);
+  const node = roleDOM(loaded);
+  loaded.state.auth = {mode:'account', token:'manager', permissions:['control_roles.read']};
+  node('control-role-receipt-peer').value = 'eastbox';
+  const request = loaded.loadControlRoleReceipts();
+  loaded.state.auth.permissions = [];
+  pending.resolve(reply(200, {receipts:[{subject:'revoked', resources:[]}]}));
+  await request;
+  assert.equal(loaded.state.controlRoleReceipts.length, 0);
+  assert.equal(node('control-role-receipt-rows').children.length, 0);
+});
+
+test('receipt response stays invalid after permission is revoked and restored', async () => {
+  const pending = deferred();
+  const loaded = app(() => pending.promise);
+  const node = roleDOM(loaded);
+  const auth = {mode:'account', token:'manager', permissions:['control_roles.read'], scoped_permissions:[]};
+  loaded.state.auth = auth;
+  node('control-role-receipt-peer').value = 'eastbox';
+  const request = loaded.loadControlRoleReceipts();
+  loaded.updateSessionGrants(auth, {permissions:[], scoped_permissions:[]});
+  loaded.updateSessionGrants(auth, {permissions:['control_roles.read'], scoped_permissions:[]});
+  pending.resolve(reply(200, {receipts:[{subject:'stale', resources:[]}]}));
+  await request;
+  assert.equal(loaded.state.controlRoleReceipts.length, 0);
+  assert.equal(node('control-role-receipt-rows').children.length, 0);
 });
 
 test('an old role request cannot release the new account loading guard', async () => {
