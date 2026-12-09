@@ -1,5 +1,31 @@
 # S04 开发与验证记录
 
+五项未闭环工作的统一完成条件见[五项闭环工作与验收标准](s04-closure-acceptance-standards-2026-12-09.md)。本文后续阶段日志是历史证据；验收状态以该标准表和[未完成工作清单](unfinished-work-2026-12-07.md)当前表格为准。
+
+## 服务端 ACK 的 CRA1 本地 handoff（2026-12-09）
+
+Go tunnel agent 在服务端持久确认回执后，现将 `reported_at_ms` 和 `current` 与回执身份、策略、runtime、sequence、source head、状态及 digest 一起写入 CRA1，并使用当前设备 Ed25519 密钥签名；ACK 通过 digest/公钥指纹命名并先落盘，再由 agent 清理对应 JSON spool。native 增加 CRA1 规范解码、当前 `tunnel_key` 派生公钥匹配、签名域验证、文件名绑定及机器状态文件信任检查接口。Go 与 native 共用的确定性签名向量通过 Release 定向测试，`go test ./internal/controlrole ./internal/agent -run 'TestControlRoleReceipt' -count=1` 通过。
+
+**边界：**native 尚未扫描并消费 ACK 文件，也未将 receipt source/ACK 事件写入原始 cleanup journal；ACK 与最终化 proof 的同源 replay、崩溃恢复、归档/压缩均未实现。当前 ACK 文件只是 agent 到 native 的签名 handoff，不能据此声称本地 journal 已接受确认或允许删除/归档来源历史。验证命令为 `cmake --build build-review-clean --config Release --target chast-control-cleanup-receive-recovery-test -- /m` 与 `build-review-clean/Release/chast-control-cleanup-receive-recovery-test.exe --receipt-ack-tests`；两者通过。Debug 测试可编译 `chast.host`，但测试可执行文件链接因环境缺少 `vpld.lib` 失败，故本轮使用 Release 测试结果。
+
+## Flutter 回执响应一致性（2026-12-09）
+
+Flutter 的 `ControlRoleReceiptStatus` 之前会跳过非对象资源项，并允许服务端整体状态与资源状态互相矛盾，可能将损坏响应显示为错误的资源数量或“清理已完成”。现在按服务端 canonical 规则检查回执摘要字段的十六进制格式、版本/来源身份、每项资源身份及 kind、重复项和状态关系；Flutter 不会自行重算摘要或验证设备签名，设备签名由服务端接收回执时验证。解析器拒绝缺字段、无效状态和身份冲突，合法 `applied` 仍可包含 pending。`cd app && flutter test test/server_api_test.dart` **123 项通过**。该项修复提升了 UI 对服务端已验证回执数据的结构保真度，不构成管理台浏览器 E2E、真实登录账号集成或第三方剪贴板联测证据。
+
+随后扩展托管 SessionPage widget 联测：通过活动会话工具栏入口打开回执对话框，验证当前设备/账号 token 参数、无回执、旧策略、pending 与 complete 展示、账号切换后的凭据使用、查询错误提示及归档边界说明。测试注入 receipt loader 以避开 Flutter widget-test 对真实 HttpClient 的拦截，因此服务端 HTTP 鉴权仍由 API 定向测试覆盖；这不替代真实服务环境验收。最近一次 `cd app && flutter test test/session_viewer_strategy_test.dart` **5 项通过**，定向 analyze 无问题。
+
+随后对新增注入点和回执解析改动运行 Flutter 全量回归：`cd app && flutter test --reporter compact` **1163 项全部通过**；本次没有改动依赖声明。完整目标环境验收仍按五项闭环标准执行。
+
+## 跨策略恢复回执修复（2026-12-09）
+
+复审发现，当前策略接管旧策略事务后，旧策略组可能已有全部资源 verified、但整条事务尚未 finalization。旧逻辑仍生成 `cleanup_pending`，与资源明细矛盾，native canonical encoder 会拒绝该回执并中断同批后续 spool 发布。现改为仅在存在 pending 资源时将未结案组标为 `cleanup_pending`；资源已全部 verified 但事务尚未结案时保留 `applied`，finalization 并重放后才变为 `complete`。同时修复 spool 临时文件 ACL：先通过打开的文件句柄设定受保护 SYSTEM/Administrators DACL，再验权并原子发布。新增回归覆盖仅变 policy serial 与同时变 revision 两种切换、两份 canonical 回执、真实 spool 文件内容、journal replay、幂等重发和最终结案。Release 目标构建成功，CTest `control_cleanup_adjudication` **1/1 通过（80.27 秒）**，`git diff --check` 通过。
+
+## 五项闭环推进：资源矩阵和回执状态保真（2026-12-09）
+
+第 1 项的零副作用 producer-exit participant 回归现覆盖全部 11 种 `CSP1` application resource kind、`Input/CIP1`、未触发 effect 的 `Input/CIP2` 和 `Transport/CTS1`。故障子进程分别留下未知 Input intent 与对全部 11 种 `CSP1` 占位各注入一条未决 intent；逐个核对这些 source resource 与 receipt 仍 pending，且没有为这些 effectful source 生成精确 ID 对应的 `CNP1` participant，整条 source lineage 不允许 finalization。恢复树自身的其他 `CNP1` participant 不在断言范围。成功分支检查 11 类占位资源都由精确 producer exit proof 结算，并在 journal replay 后才进入 complete。此处是 journal intent 层的负向注入，不是对 11 种真实系统 API 效果的恢复证明。
+
+修正 native receipt 聚合：原 producer 已有 adjudication fence 而整条 lineage 未 finalization 时，即使原 session 来不及写 End，也显示 `cleanup_pending`；只有无 fence 的未结束 session 才显示 `applied`。上述 fixture 同时断言恢复中 receipt 不会提前显示 complete，结案并 replay 后才显示 complete。扩展后 Release 构建 `chast-control-cleanup-receive-recovery-test` 成功，CTest `control_cleanup_adjudication` **1/1（77.05 秒）**通过；此前独立的 `control_cleanup_file_adjudication` **1/1（78.23 秒）**和 Go native receipt golden fixture 定向测试通过。该证据只覆盖零 effect placeholder 与 journal intent 未决时的 fail-closed，不宣称完成 11 种 kind 的真实 successor recovery。完整资源矩阵和本五项验收标准见[闭环标准](s04-closure-acceptance-standards-2026-12-09.md)。
+
 本轮由用户于 2026-12-07 明确要求完成 S04 开发及验证，恢复该项开发。基线为 `73161e3`，保留本会话已完成的文件哈希取消修复及其六项原生回归。旧文档中的暂停、未提交和早期组件待办均按历史记录理解。
 
 本轮交付位于分支 `codex/s04-recovery-receipts-2026-12-07`。此前三个提交完成文件源取消恢复、CFO6 来源重建和服务端签名回执；本轮继续补 Windows 机器 producer 的受保护目录 provisioning 与 service worker factory 接线。

@@ -2,9 +2,13 @@
 
 更新日期：2026-12-09。范围限定 Windows；分支 `codex/s04-recovery-receipts-2026-12-07`，本轮起始基于 `8bec9ca`。最新 broker 与恢复裁决接线见[受保护 broker 验证记录](control-role-broker-2026-12-08.md)，只读扫描阶段见[worker 恢复扫描记录](control-role-recovery-scan-2026-12-08.md)。
 
+S04 五项闭环工作的严格退出标准见[五项闭环工作与验收标准](s04-closure-acceptance-standards-2026-12-09.md)。下方阶段记录用于追溯实现，不替代其中的完整性、故障注入及目标环境验收要求。
+
 代码修复继续推进。**S04 与 H02 整体尚未完成，默认生产持久恢复入口仍按启动角色和可信 producer 条件限制。**服务 worker 已完成机器 producer 的固定根 provisioning、factory 接线、只读恢复扫描，以及基于当前授权和完整 producer 退出证据发布原子 recovery claim 的 broker 接线。ClipboardStaging/file tree coordinator 已补足已确认摘要/发布场景下 receiver 与 lifetime barrier 的独立恢复 proof、borrow-before-barrier 次序及 successor 重建；CFO6 来源恢复也新增了跨 successor proof 复用和未知 `Read` 保持 pending 的阶段验证。原事务终态、其他资源恢复、跨 SID 真实服务故障恢复、确认后的 journal 归档及完整 UI/真实环境验收仍未完成；设备回执上报确认、管理台和 Flutter 状态入口已有实现。本清单依据当前工作区、阶段测试日志及[总体功能台账](remaining-features-and-plan-2026-12-05.md)，不代表重新做过全仓或 RustDesk 对照审计。
 
 **2026-12-09 本轮恢复推进：**修复 worker coordinator 将带签名尾部的 ticket 直接交给 envelope decoder、从而拒绝真实签名 v2 ticket 的问题；签名完整字节仍交给 HostSecurity 验证。原事务协调器现在在 file-tree 与 CFO6 source 两阶段均 complete 后尝试原子 finalization。新增 `CNP1/CNE1` 退出 participant：仅认可精确 `CIP1/CIP2/CSP1` 格式、effect sequence/intent/result 全为零且原 producer 的 `CPE1` 退出观察精确匹配的资源；有任何未决 Input intent 的来源保持原样并阻止结案。Release `chast-service` 与恢复测试构建成功；CTest `control_cleanup_adjudication`、`control_cleanup_file_adjudication` **2/2（198.66 秒）**通过，覆盖 finalization 日志重放和未知 Input 结果保留。该结果只关闭这组受支持的无副作用/树/source 场景，其他 native resource、真实 SYSTEM/SCM 与跨 SID、签名回执/服务端确认/归档及 UI 仍未完成。
+
+**2026-12-09 状态续记：**Flutter 回执解析/UI 联测与完整测试记录见五项闭环标准。回执链路新增 CRA1 binary handoff：agent 仅在服务端字段匹配后生成设备签名 ACK；native 已有 canonical decode、当前设备 key 绑定和签名验签实现，Go/native golden vector 与 Release 定向测试通过。handoff 的 native 消费、cleanup journal source/ACK 事件、重启幂等 replay 及归档仍未接入；生产恢复入口保持受限。Debug 测试目标链接仍因该环境没有 `vpld.lib` 失败，Release 目标通过。
 
 **2026-12-09 回执链路补充：**主机生成的规范快照由设备密钥签名并由 agent 离线重试；agent 现在核验服务端响应回显的回执摘要和完整来源身份，只有匹配的持久确认才消费本地快照。测试覆盖离线、伪造/不匹配 200 响应、正确确认及幂等重放。Windows publisher 配额现在包含遗留 `.tmp` 在内的全部常规文件，防止崩溃 staging 绕过 4,096 文件/64 MiB 上限。Go agent/tunnel 全包测试及 Windows Release 恢复测试构建、`--adjudication-tests`、`git diff --check` 均通过。journal 确认后的归档/压缩、跨 SID SYSTEM/SCM 实机验收、其他资源恢复和完整 UI/真实环境验收仍待完成；账号自助回执读取和管理台回执历史已有入口。protected-directory publisher 写入未在当前非提升测试令牌下冒充验收。
 

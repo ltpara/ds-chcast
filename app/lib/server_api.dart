@@ -173,6 +173,14 @@ class ControlRoleReceiptStatus {
   final int resourceCount;
   final int pendingResourceCount;
 
+  static bool _canonicalHex(Object? value, int length) =>
+      value is String &&
+      value.length == length &&
+      RegExp(r'^[0-9a-f]+$').hasMatch(value);
+
+  static int? _positiveSafeInteger(Object? value) =>
+      value is int && value > 0 && value <= 9007199254740991 ? value : null;
+
   static ControlRoleReceiptStatus? fromJson(Object? value) {
     if (value is! Map) {
       throw ServerApiException(tr('连接服务返回了无效数据'));
@@ -182,6 +190,30 @@ class ControlRoleReceiptStatus {
     if (rawReceipt is! Map) {
       throw ServerApiException(tr('连接服务返回了无效数据'));
     }
+    final Object? subject = rawReceipt['subject'];
+    final Object? revision = rawReceipt['revision'];
+    final Object? runtimeId = rawReceipt['runtime_id'];
+    final Object? sourceHead = rawReceipt['source_head'];
+    final int? policySerial = _positiveSafeInteger(rawReceipt['policy_serial']);
+    final int? sequence = _positiveSafeInteger(rawReceipt['sequence']);
+    final int? reportedAtMs = _positiveSafeInteger(
+      rawReceipt['reported_at_ms'],
+    );
+    if (rawReceipt['version'] != 1 ||
+        subject is! String ||
+        subject.isEmpty ||
+        subject.length > 128 ||
+        subject.contains('\u0000') ||
+        _canonicalHex(revision, 64) == false ||
+        _canonicalHex(runtimeId, 32) == false ||
+        _canonicalHex(sourceHead, 64) == false ||
+        _canonicalHex(rawReceipt['digest'], 64) == false ||
+        policySerial == null ||
+        sequence == null ||
+        reportedAtMs == null ||
+        rawReceipt['current'] is! bool) {
+      throw ServerApiException(tr('连接服务返回了无效数据'));
+    }
     final String state = rawReceipt['state']?.toString().trim() ?? '';
     final Object? rawResources = rawReceipt['resources'];
     if (!const <String>{
@@ -189,21 +221,68 @@ class ControlRoleReceiptStatus {
           'cleanup_pending',
           'complete',
         }.contains(state) ||
-        rawResources is! List) {
+        rawResources is! List ||
+        rawResources.length > 4096) {
       throw ServerApiException(tr('连接服务返回了无效数据'));
     }
-    int countState(String expected) => rawResources
-        .whereType<Map>()
-        .where((Map item) => item['state'] == expected)
-        .length;
+    int pendingResourceCount = 0;
+    final Set<String> seenResourceIdentities = <String>{};
+    for (final Object? rawResource in rawResources) {
+      if (rawResource is! Map) {
+        throw ServerApiException(tr('连接服务返回了无效数据'));
+      }
+      final Object? session = rawResource['session'];
+      final Object? resourceRevision = rawResource['revision'];
+      final Object? evidenceDigest = rawResource['evidence_digest'];
+      final int? resourcePolicySerial = _positiveSafeInteger(
+        rawResource['policy_serial'],
+      );
+      final int? resourceId = _positiveSafeInteger(rawResource['id']);
+      final int? kind = rawResource['kind'] is int
+          ? rawResource['kind'] as int
+          : null;
+      final Object? resourceError = rawResource['error'];
+      if (_canonicalHex(session, 32) == false ||
+          _canonicalHex(resourceRevision, 64) == false ||
+          _canonicalHex(evidenceDigest, 64) == false ||
+          resourcePolicySerial == null ||
+          resourcePolicySerial > policySerial ||
+          resourceId == null ||
+          kind == null ||
+          kind < 1 ||
+          kind > 13 ||
+          (resourceError != null &&
+              (resourceError is! String ||
+                  resourceError.length > 1024 ||
+                  resourceError.contains('\u0000')))) {
+        throw ServerApiException(tr('连接服务返回了无效数据'));
+      }
+      if (!seenResourceIdentities.add('$session:$resourceId')) {
+        throw ServerApiException(tr('连接服务返回了无效数据'));
+      }
+      final Object? resourceState = rawResource['state'];
+      if (resourceState == 'pending') {
+        pendingResourceCount++;
+      } else if (resourceState == 'verified') {
+        if (resourceError != null) {
+          throw ServerApiException(tr('连接服务返回了无效数据'));
+        }
+      } else {
+        throw ServerApiException(tr('连接服务返回了无效数据'));
+      }
+    }
+    if ((state == 'complete' && pendingResourceCount != 0) ||
+        (state == 'cleanup_pending' && pendingResourceCount == 0)) {
+      throw ServerApiException(tr('连接服务返回了无效数据'));
+    }
     return ControlRoleReceiptStatus(
       state: state,
-      current: rawReceipt['current'] == true,
-      policySerial: (rawReceipt['policy_serial'] as num?)?.toInt() ?? 0,
-      sequence: (rawReceipt['sequence'] as num?)?.toInt() ?? 0,
-      reportedAtMs: (rawReceipt['reported_at_ms'] as num?)?.toInt() ?? 0,
+      current: rawReceipt['current'] as bool,
+      policySerial: policySerial,
+      sequence: sequence,
+      reportedAtMs: reportedAtMs,
       resourceCount: rawResources.length,
-      pendingResourceCount: countState('pending'),
+      pendingResourceCount: pendingResourceCount,
     );
   }
 }

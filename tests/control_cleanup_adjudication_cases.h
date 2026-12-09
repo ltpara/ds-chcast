@@ -37,6 +37,53 @@ void control_role_receipt_canonical_encoding() {
         "native control receipt rejects invalid UTF-8 instead of signing a replacement");
 }
 
+void control_role_receipt_acknowledgement_golden() {
+    static constexpr char fixture_hex[] =
+        "4352413108006465766963652d313246c5c6d4f5dd4ac45df784dc210c66b114da5f3a56c0580a54ea7b24b6e52405"
+        "00616c696365aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0700000000000000"
+        "62626262626262626262626262626262626262626262626262626262626262620b00000000000000"
+        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc02"
+        "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd7b5514049b01000001"
+        "5593562021c1566532ced4c3fce43a9e3271f15a1a372edc62645284cbeb1b48ffb1437a58c013b4cf08374079e118a0328302bf05a0868fb0cd4816711acd04";
+    const auto nibble = [](char c) -> uint8_t {
+        return static_cast<uint8_t>(c <= '9' ? c - '0' : c - 'a' + 10);
+    };
+    std::vector<uint8_t> fixture;
+    fixture.reserve(sizeof(fixture_hex) / 2);
+    for (size_t i = 0; i + 1 < sizeof(fixture_hex); i += 2)
+        fixture.push_back(static_cast<uint8_t>((nibble(fixture_hex[i]) << 4) | nibble(fixture_hex[i + 1])));
+    ControlRoleReceiptAcknowledgement ack;
+    std::string error;
+    const bool decoded = decode_control_role_receipt_acknowledgement(
+        fixture, "device-1", "control-receipt-ack-fixture", &ack, &error);
+    if (!decoded) std::printf("CRA1 golden decode failed: bytes=%zu error=%s\n", fixture.size(), error.c_str());
+    check(decoded && ack.device_id == "device-1" && ack.subject == "alice" &&
+        ack.revision == std::string(64, 'a') && ack.policy_serial == 7 &&
+        ack.runtime_id == std::string(32, 'b') && ack.sequence == 11 &&
+        ack.source_head == std::string(64, 'c') && ack.state == "cleanup_pending" &&
+        ack.digest == std::string(64, 'd') && ack.reported_at_ms == 1765300000123ull && ack.current,
+        "native CRA1 decoder accepts the deterministic Go-signed golden fixture");
+    std::vector<uint8_t> reencoded;
+    check(decoded && control_role_receipt_acknowledgement_bytes(ack, &reencoded, &error) && reencoded == fixture,
+        "native CRA1 serializer preserves the exact Go binary handoff bytes");
+    auto tampered = fixture;
+    tampered.back() ^= 0x80;
+    check(!decode_control_role_receipt_acknowledgement(
+            tampered, "device-1", "control-receipt-ack-fixture", &ack, &error),
+        "native CRA1 verifier rejects a modified signature");
+    check(!decode_control_role_receipt_acknowledgement(
+            fixture, "device-2", "control-receipt-ack-fixture", &ack, &error),
+        "native CRA1 verifier rejects an acknowledgment for another device");
+    check(!decode_control_role_receipt_acknowledgement(
+            fixture, "device-1", "different-current-device-secret", &ack, &error),
+        "native CRA1 verifier rejects a valid signature from a stale device key");
+    auto trailing = fixture;
+    trailing.push_back(0);
+    check(!decode_control_role_receipt_acknowledgement(
+            trailing, "device-1", "control-receipt-ack-fixture", &ack, &error),
+        "native CRA1 parser rejects trailing bytes");
+}
+
 void adjudication_number(Bytes& output, uint64_t value, unsigned width = 8) {
     for (unsigned index = 0; index < width; ++index) output.push_back(static_cast<uint8_t>(value >> (8 * index)));
 }
@@ -209,7 +256,7 @@ bool produce_unended_verified_adjudication_lineage(const std::filesystem::path& 
     journal.reset();
     ExitProcess(0);
 }
-bool produce_never_submitted_adjudication_lineage(const std::filesystem::path& base, bool unknown_input) {
+bool produce_never_submitted_adjudication_lineage(const std::filesystem::path& base, int unknown_effect) {
     const auto root = base / "producer" / "journal";
     std::error_code ec; std::filesystem::create_directories(root.parent_path(), ec);
     if (ec) return false;
@@ -220,16 +267,40 @@ bool produce_never_submitted_adjudication_lineage(const std::filesystem::path& b
     original.connection_id = 131; original.subject = "alice"; original.revision.fill(9); original.policy_serial = 17;
     if (!harden_machine_state_directory(root.wstring(), &error)) return false;
     auto journal = ControlCleanupJournal::open(root.wstring(), original.store, &error);
-    constexpr uint64_t transport = 1, input_placeholder = 2, input_observed = 3, application = 23;
+    constexpr uint64_t transport = 1, input_placeholder = 2, input_observed = 3;
     const auto input = ControlCleanupResourceKind::Input;
-    const auto media = ControlCleanupResourceKind::Media;
     if (!journal || !journal->begin(original, &error) ||
         !journal->prepare(original.session_id, transport, ControlCleanupResourceKind::Transport, {'C','T','S','1'}, &error) ||
         !journal->prepare(original.session_id, input_placeholder, input, {'C','I','P','1'}, &error) ||
-        !journal->prepare_with_cleanup(original.session_id, input_observed, input, {'C','I','P','2'}, 3, &error) ||
-        !journal->prepare(original.session_id, application, media, {'C','S','P','1',static_cast<uint8_t>(media)}, &error) ||
-        (unknown_input && !journal->effect_intent(original.session_id, input_observed, 1, {'C','I','N','1'}, &error))) {
+        !journal->prepare_with_cleanup(original.session_id, input_observed, input, {'C','I','P','2'}, 3, &error)) {
         std::printf("never-submitted producer setup: %s\n", error.c_str()); return false;
+    }
+    // Exercise every application-resource kind accepted by the zero-effect
+    // exit participant. These are deliberately placeholders: they prove only
+    // that no native effect was submitted for that resource.
+    for (uint8_t raw = static_cast<uint8_t>(ControlCleanupResourceKind::BlockInput);
+         raw <= static_cast<uint8_t>(ControlCleanupResourceKind::Power); ++raw) {
+        const auto kind = static_cast<ControlCleanupResourceKind>(raw);
+        if (kind == ControlCleanupResourceKind::Transport) continue;
+        const uint64_t resource = 100 + raw;
+        if (!journal->prepare(original.session_id, resource, kind,
+                {'C','S','P','1',raw}, &error)) {
+            std::printf("never-submitted application setup: %s\n", error.c_str()); return false;
+        }
+    }
+    // A syntactically valid placeholder must not hide a committed native
+    // effect. The successor test checks that this source stays unresolved.
+    if (unknown_effect == 1 && !journal->effect_intent(original.session_id, input_observed, 1, {'C','I','N','1'}, &error)) {
+        std::printf("unknown native effect setup: %s\n", error.c_str()); return false;
+    }
+    if (unknown_effect == 2) {
+        for (uint8_t raw = static_cast<uint8_t>(ControlCleanupResourceKind::BlockInput);
+             raw <= static_cast<uint8_t>(ControlCleanupResourceKind::Power); ++raw) {
+            if (raw == static_cast<uint8_t>(ControlCleanupResourceKind::Transport)) continue;
+            if (!journal->effect_intent(original.session_id, 100 + raw, 1, {'C','E','F',raw}, &error)) {
+                std::printf("unknown application native effect setup: %s\n", error.c_str()); return false;
+            }
+        }
     }
     ExitProcess(0);
     return true;
@@ -283,9 +354,9 @@ struct AdjudicationFixture {
             WaitForSingleObject(child.value.hProcess, 15000) == WAIT_OBJECT_0 &&
             GetExitCodeProcess(child.value.hProcess, &code) && !code && source();
     }
-    bool ready_never_submitted(bool unknown_input) {
+    bool ready_never_submitted(int unknown_effect) {
         DWORD code = 99;
-        return child.launch(L"--produce-never-submitted-lineage \"" + scratch.base.wstring() + L"\" " + (unknown_input ? L"1" : L"0")) &&
+        return child.launch(L"--produce-never-submitted-lineage \"" + scratch.base.wstring() + L"\" " + std::to_wstring(unknown_effect)) &&
             WaitForSingleObject(child.value.hProcess, 15000) == WAIT_OBJECT_0 &&
             GetExitCodeProcess(child.value.hProcess, &code) && !code && source();
     }
@@ -555,14 +626,109 @@ void adjudication_worker_coordinator_finalizes_complete_lineage() {
     if (!claim || !tree || !sources || claimant == sessions.end())
         std::printf("coordinator finalization: %s %s\n", f.error.c_str(), recovery_error.c_str());
 }
-void adjudication_never_submitted_and_unknown_input() {
-    for (const bool unknown_input : {false, true}) {
+void adjudication_receipts_across_policy_change() {
+    for (const bool change_revision : {false, true}) {
         AdjudicationFixture f;
-        if (!f.ready_never_submitted(unknown_input)) {
+        if (!f.ready_unended_verified_lineage()) {
+            check(false, "verified source reconstructs for cross-policy receipt recovery"); continue;
+        }
+        f.request.owner.policy_serial = 18;
+        f.policy->value.serial = 18;
+        if (change_revision) {
+            f.request.owner.revision.fill(10);
+            f.policy->value.scopes.front().revision.fill(10);
+        }
+        f.policy->write();
+        const auto root = f.request.producers->lineage()->original().context.session_id;
+        const auto spool = f.scratch.base / "receipts";
+        if (!harden_machine_state_directory(spool.wstring(), &f.error)) {
+            check(false, "cross-policy receipt spool is protected"); continue;
+        }
+        const auto inspect = [&](ControlCleanupCoordinator& coordinator, bool complete) {
+            const auto sequence = f.request.journal->sequence();
+            const auto head = f.request.journal->head();
+            const auto receipts = coordinator.control_role_receipts(std::string(32, 'f'));
+            const auto original = std::find_if(receipts.begin(), receipts.end(), [](const auto& receipt) {
+                return receipt.policy_serial == 17;
+            });
+            const auto successor = std::find_if(receipts.begin(), receipts.end(), [](const auto& receipt) {
+                return receipt.policy_serial == 18;
+            });
+            check(receipts.size() == 2 && original != receipts.end() && successor != receipts.end() &&
+                original->state == (complete ? "complete" : "applied") && original->resources.size() == 1 &&
+                original->resources.front().session == root && original->resources.front().id == 1 &&
+                original->resources.front().state == "verified" &&
+                successor->state == (complete ? "complete" : "applied") && successor->resources.size() == 1 &&
+                successor->resources.front().state == (complete ? "verified" : "pending") &&
+                (original->revision != successor->revision) == change_revision,
+                complete ? "both policy receipts become complete only after transaction finalization" :
+                    "verified old-policy resources remain applied while the new-policy transaction is unfinished");
+            std::vector<std::string> canonical;
+            for (const auto& receipt : receipts) {
+                std::string encoded, digest, error;
+                const bool valid = encode_control_role_receipt(receipt, &encoded, &digest, &error);
+                check(valid, "every policy receipt satisfies the canonical wire contract");
+                if (!valid) std::printf("cross-policy receipt encoding: %s\n", error.c_str());
+                canonical.push_back(std::move(encoded));
+            }
+            std::string error;
+            const bool published = publish_control_role_receipts(spool.wstring(), receipts, &error);
+            check(published, "old-policy receipt does not block publishing the successor receipt");
+            if (!published) std::printf("cross-policy receipt publication: %s\n", error.c_str());
+            for (const auto& receipt : receipts) {
+                std::string encoded, digest;
+                if (!encode_control_role_receipt(receipt, &encoded, &digest, &error)) continue;
+                std::ifstream input(spool / (digest + ".json"), std::ios::binary);
+                const std::string stored((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+                check(input.is_open() && stored == encoded, "each published receipt retains its exact canonical bytes");
+            }
+            check(f.request.journal->sequence() == sequence && f.request.journal->head() == head,
+                "receipt observation and publication do not rewrite source journal evidence");
+            return canonical;
+        };
+        std::vector<std::string> finalized_receipts;
+        {
+            ControlCleanupCoordinator coordinator(f.request.journal);
+            auto h = f.ticket(f.request, "cross-policy-receipt");
+            const auto claim = coordinator.adjudicate(root, h.value, "127.0.0.1:49325",
+                h.ticket, *f.security, now, &f.error);
+            if (!claim) {
+                check(false, "current policy admits recovery of the earlier policy transaction");
+                std::printf("cross-policy receipt claim: %s\n", f.error.c_str()); continue;
+            }
+            const auto before = inspect(coordinator, false);
+            const bool replayed = f.request.journal->reconcile(&f.error);
+            ControlCleanupCoordinator replay(f.request.journal);
+            check(replayed && inspect(replay, false) == before,
+                "journal replay preserves unfinished cross-policy receipts and idempotent publication");
+            const auto tree = coordinator.recover_file_tree(claim, f.security, [] { return now; }, &f.error);
+            const auto sources = coordinator.recover_file_sources(claim, f.security, [] { return now; }, &f.error);
+            if (tree && sources) coordinator.retry();
+            const auto sessions = f.request.journal->sessions();
+            check(tree && sources && sessions.size() == 2 &&
+                std::all_of(sessions.begin(), sessions.end(), [](const auto& session) { return session.ended && session.verified(); }),
+                "cross-policy transaction finalizes only after both recovery stages complete");
+            finalized_receipts = inspect(coordinator, true);
+        }
+        const auto store = f.request.owner.store;
+        f.request.journal.reset();
+        f.request.journal = ControlCleanupJournal::open((f.scratch.base / "producer" / "journal").wstring(), store, &f.error);
+        if (!f.request.journal) { check(false, "finalized cross-policy journal reopens"); continue; }
+        ControlCleanupCoordinator reopened(f.request.journal);
+        check(inspect(reopened, true) == finalized_receipts,
+            "both complete policy receipts survive journal close and reopen unchanged");
+    }
+}
+void adjudication_never_submitted_and_unknown_effects() {
+    for (const int unknown_effect : {0, 1, 2}) {
+        const bool unknown_input = unknown_effect == 1;
+        AdjudicationFixture f;
+        if (!f.ready_never_submitted(unknown_effect)) {
             check(false, "never-submitted source and exact departed producer evidence reconstruct"); continue;
         }
         ControlCleanupCoordinator coordinator(f.request.journal);
-        auto h = f.ticket(f.request, unknown_input ? "unknown-input-effect" : "never-submitted-effects");
+        auto h = f.ticket(f.request, unknown_input ? "unknown-input-effect" :
+            unknown_effect == 2 ? "unknown-application-effects" : "never-submitted-effects");
         const auto root = f.request.producers->lineage()->original().context.session_id;
         auto claim = coordinator.adjudicate(root, h.value, "127.0.0.1:49324", h.ticket, *f.security, now, &f.error);
         std::string recovery_error;
@@ -577,7 +743,11 @@ void adjudication_never_submitted_and_unknown_input() {
         }) : sessions.end();
         const auto input_effect = original == sessions.end() ? std::vector<ControlCleanupResource>::const_iterator{} :
             std::find_if(original->resources.begin(), original->resources.end(), [](const auto& resource) { return resource.id == 3; });
-        if (!unknown_input) {
+        const auto receipts = coordinator.control_role_receipts(std::string(32, 'f'));
+        const auto receipt = std::find_if(receipts.begin(), receipts.end(), [](const auto& item) {
+            return item.subject == "alice" && item.policy_serial == 17;
+        });
+        if (unknown_effect == 0) {
             const size_t never_submitted = claimant == sessions.end() ? 0 : std::count_if(claimant->resources.begin(), claimant->resources.end(), [](const auto& resource) {
                 return resource.prepared.size() >= 4 && std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CNP1") &&
                     resource.disposition == ControlCleanupDisposition::Verified && resource.retirement_evidence.size() == 36 &&
@@ -586,21 +756,61 @@ void adjudication_never_submitted_and_unknown_input() {
             const bool certificates = claimant != sessions.end() && std::count_if(claimant->resources.begin(), claimant->resources.end(), [](const auto& resource) {
                 return resource.prepared.size() >= 4 && std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CJR1") &&
                     resource.disposition == ControlCleanupDisposition::Verified;
-            }) == 4;
-            check(claim && tree && sources && tree->status().complete && sources->status().complete && replayed && never_submitted == 3 && certificates &&
+            }) == 14;
+            check(claim && tree && sources && tree->status().complete && sources->status().complete && replayed && never_submitted == 13 && certificates &&
                 std::all_of(sessions.begin(), sessions.end(), [](const auto& session) { return session.ended && session.verified(); }) &&
-                !claim->current(*f.security, now, nullptr),
-                "CIP1, untouched CIP2 and exact-kind CSP1 settle only through durable zero-effect proofs bound to producer exit evidence");
-        } else {
+                !claim->current(*f.security, now, nullptr) && receipt != receipts.end() && receipt->state == "complete" &&
+                std::all_of(receipt->resources.begin(), receipt->resources.end(), [](const auto& resource) { return resource.state == "verified"; }),
+                "all 11 CSP1 application kinds, CIP1, untouched CIP2 and transport settle only through exact durable zero-effect proofs bound to producer exit evidence");
+        } else if (unknown_input) {
             check(claim && tree && sources && tree->status().complete && sources->status().complete && replayed && original != sessions.end() &&
                 input_effect != original->resources.end() && input_effect->effect_pending && input_effect->effect_sequence == 1 &&
                 input_effect->effect_intent == Bytes({'C','I','N','1'}) && input_effect->effect_result.empty() &&
                 claimant != sessions.end() && claim->current(*f.security, now, nullptr) &&
+                receipt != receipts.end() && receipt->state == "cleanup_pending" &&
+                std::any_of(receipt->resources.begin(), receipt->resources.end(), [](const auto& resource) { return resource.state == "pending"; }) &&
                 std::none_of(claimant->resources.begin(), claimant->resources.end(), [](const auto& resource) {
                     return resource.prepared.size() >= 4 && std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CNP1") &&
                         resource.id == ControlCleanupAdjudicationClaim::participant_resource_id(std::string(32, '2'), 3, 15);
                 }) && std::all_of(sessions.begin(), sessions.end(), [](const auto& session) { return !session.ended; }),
-                "a lost input result remains byte-for-byte pending and blocks transaction finalization despite producer exit");
+                "an unknown Input effect remains pending and blocks finalization despite exact producer exit evidence");
+        } else {
+            std::vector<uint64_t> expected_exit_only_ids;
+            for (uint8_t raw = static_cast<uint8_t>(ControlCleanupResourceKind::BlockInput);
+                 raw <= static_cast<uint8_t>(ControlCleanupResourceKind::Power); ++raw) {
+                if (raw == static_cast<uint8_t>(ControlCleanupResourceKind::Transport)) continue;
+                expected_exit_only_ids.push_back(ControlCleanupAdjudicationClaim::participant_resource_id(
+                    root, 100 + raw, 15));
+            }
+            const auto unresolved_application_effects = original == sessions.end() ? 0 :
+                std::count_if(original->resources.begin(), original->resources.end(), [](const auto& resource) {
+                    return resource.id >= 102 && resource.id <= 113 && resource.id != 105 && resource.effect_pending &&
+                        resource.effect_sequence == 1 && resource.effect_intent.size() == 4 &&
+                        std::equal(resource.effect_intent.begin(), resource.effect_intent.begin() + 3, "CEF") &&
+                        resource.effect_result.empty();
+                });
+            const auto pending_receipt_resources = receipt == receipts.end() ? 0 :
+                std::count_if(receipt->resources.begin(), receipt->resources.end(), [&](const auto& resource) {
+                    return resource.session == root && resource.id >= 102 && resource.id <= 113 &&
+                        resource.id != 105 && resource.state == "pending";
+                });
+            const auto matching_exit_only_participants = claimant == sessions.end() ? 0 :
+                std::count_if(claimant->resources.begin(), claimant->resources.end(), [&](const auto& resource) {
+                    return resource.prepared.size() >= 4 && std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CNP1") &&
+                        std::find(expected_exit_only_ids.begin(), expected_exit_only_ids.end(), resource.id) != expected_exit_only_ids.end();
+                });
+            if (unresolved_application_effects != 11 || pending_receipt_resources != 11)
+                std::printf("unknown CSP1 diagnostics: source-pending=%lld receipt-pending=%lld CNP1=%lld receipt-state=%s\n",
+                    static_cast<long long>(unresolved_application_effects), static_cast<long long>(pending_receipt_resources),
+                    static_cast<long long>(matching_exit_only_participants), receipt == receipts.end() ? "missing" : receipt->state.c_str());
+            check(claim && tree && sources && tree->status().complete && sources->status().complete && replayed && original != sessions.end() &&
+                unresolved_application_effects == 11 &&
+                claimant != sessions.end() && claim->current(*f.security, now, nullptr) &&
+                receipt != receipts.end() && receipt->state == "cleanup_pending" &&
+                pending_receipt_resources == 11 &&
+                matching_exit_only_participants == 0 &&
+                std::all_of(sessions.begin(), sessions.end(), [](const auto& session) { return !session.ended; }),
+                "unknown effects on all 11 CSP1 application kinds remain pending, create no exit-only participant and block finalization");
         }
         if (!claim || !tree || !sources) std::printf("never-submitted recovery: %s %s\n", f.error.c_str(), recovery_error.c_str());
     }

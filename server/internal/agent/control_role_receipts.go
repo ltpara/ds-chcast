@@ -99,8 +99,13 @@ func (sp *controlRoleReceiptSpool) drain(ctx context.Context) {
 			sp.report(fmt.Errorf("validate %s: %w", name, err))
 			continue
 		}
-		if err := sp.forward(ctx, receipt, canonical); err != nil {
+		acknowledgement, ackName, err := sp.forwardAcknowledgement(ctx, receipt, canonical)
+		if err != nil {
 			sp.report(fmt.Errorf("forward %s: %w", name, err))
+			return
+		}
+		if err := writeControlRoleReceiptAcknowledgement(filepath.Join(sp.dir, ackName), acknowledgement); err != nil {
+			sp.report(fmt.Errorf("publish acknowledgment for %s: %w", name, err))
 			return
 		}
 		// Each immutable snapshot has its own file. A concurrently published
@@ -146,10 +151,10 @@ func readControlRoleReceiptFile(path string) ([]byte, error) {
 	return data, nil
 }
 
-func (sp *controlRoleReceiptSpool) forward(ctx context.Context, receipt controlrole.Receipt, canonical []byte) error {
+func (sp *controlRoleReceiptSpool) forwardAcknowledgement(ctx context.Context, receipt controlrole.Receipt, canonical []byte) ([]byte, string, error) {
 	digest, err := controlrole.ReceiptDigest(receipt)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	timestamp := time.Now().Unix()
 	request := struct {
@@ -163,7 +168,7 @@ func (sp *controlRoleReceiptSpool) forward(ctx context.Context, receipt controlr
 	}
 	body, err := json.Marshal(request)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	var acknowledgement struct {
 		Subject      string `json:"subject"`
@@ -174,16 +179,73 @@ func (sp *controlRoleReceiptSpool) forward(ctx context.Context, receipt controlr
 		SourceHead   string `json:"source_head"`
 		State        string `json:"state"`
 		Digest       string `json:"digest"`
+		ReportedAtMS int64  `json:"reported_at_ms"`
+		Current      bool   `json:"current"`
 	}
 	if err := sp.api.do(ctx, http.MethodPost,
 		"/v1/hosts/"+url.PathEscape(sp.hostID)+"/control-role/receipt", body, &acknowledgement); err != nil {
-		return err
+		return nil, "", err
 	}
 	if acknowledgement.Subject != receipt.Subject || acknowledgement.Revision != receipt.Revision ||
 		acknowledgement.PolicySerial != receipt.PolicySerial || acknowledgement.RuntimeID != receipt.RuntimeID ||
 		acknowledgement.Sequence != receipt.Sequence || acknowledgement.SourceHead != receipt.SourceHead ||
 		acknowledgement.State != receipt.State || acknowledgement.Digest != digest {
-		return errors.New("server acknowledgment does not match the submitted control receipt")
+		return nil, "", errors.New("server acknowledgment does not match the submitted control receipt")
+	}
+	if acknowledgement.ReportedAtMS <= 0 {
+		return nil, "", errors.New("server acknowledgment has no persisted report timestamp")
+	}
+	acknowledgementBytes, keyFingerprint, err := controlrole.SignReceiptAcknowledgement(controlrole.ReceiptAcknowledgement{
+		DeviceID: sp.hostID, PublicKey: sp.priv.Public().(ed25519.PublicKey),
+		Subject: receipt.Subject, Revision: receipt.Revision, PolicySerial: receipt.PolicySerial,
+		RuntimeID: receipt.RuntimeID, Sequence: receipt.Sequence, SourceHead: receipt.SourceHead,
+		State: receipt.State, Digest: digest, ReportedAtMS: acknowledgement.ReportedAtMS,
+		Current: acknowledgement.Current,
+	}, sp.priv)
+	if err != nil {
+		return nil, "", err
+	}
+	return acknowledgementBytes, digest + "." + keyFingerprint + ".ack", nil
+}
+
+func writeControlRoleReceiptAcknowledgement(path string, contents []byte) error {
+	if len(contents) < 4+64 || len(contents) > 4096 {
+		return errors.New("receipt acknowledgment is outside its size bound")
+	}
+	if existing, err := os.ReadFile(path); err == nil {
+		if string(existing) != string(contents) {
+			return errors.New("existing receipt acknowledgment has conflicting bytes")
+		}
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	temporary, err := os.CreateTemp(filepath.Dir(path), ".receipt-ack-*.tmp")
+	if err != nil {
+		return err
+	}
+	temporaryPath := temporary.Name()
+	defer os.Remove(temporaryPath)
+	if err := temporary.Chmod(0600); err != nil {
+		_ = temporary.Close()
+		return err
+	}
+	if _, err := temporary.Write(contents); err != nil {
+		_ = temporary.Close()
+		return err
+	}
+	if err := temporary.Sync(); err != nil {
+		_ = temporary.Close()
+		return err
+	}
+	if err := temporary.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(temporaryPath, path); err != nil {
+		if existing, readErr := os.ReadFile(path); readErr == nil && string(existing) == string(contents) {
+			return nil
+		}
+		return err
 	}
 	return nil
 }

@@ -244,11 +244,17 @@ void main() {
       final AccountSession account = _account(
         server: serverUrl,
       ).copyWith(token: 'alice-token');
+      AccountSession activeReceiptAccount = account;
+      String expectedReceiptToken = 'alice-token';
       final List<ServerSettings> tunnelSettings = <ServerSettings>[];
       final List<Map<Object?, Object?>> starts = <Map<Object?, Object?>>[];
       final List<String> uploads = <String>[];
       bool recordingLive = true;
       bool inputEnabled = false;
+      String receiptState = 'cleanup_pending';
+      bool receiptCurrent = true;
+      bool receiptMissing = false;
+      bool receiptFailure = false;
       final Completer<void> receiptSent = Completer<void>();
       final messenger = tester.binding.defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(gpu, (MethodCall call) async => 1);
@@ -314,7 +320,7 @@ void main() {
               expect(settings.url, serverUrl);
               return identity;
             },
-            accountResolver: () async => account,
+            accountResolver: () async => activeReceiptAccount,
             hostLookup:
                 ({
                   required ServerSettings settings,
@@ -327,6 +333,31 @@ void main() {
                   expect(accountToken, 'alice-token');
                   expect(clientPublicKey, _clientKey);
                   return _hostInfo(_delivery(defaultViewOnly: false));
+                },
+            controlRoleReceiptLoader:
+                ({
+                  required ServerSettings settings,
+                  required String hostId,
+                  required String accountToken,
+                }) async {
+                  expect(settings.url, serverUrl);
+                  expect(hostId, 'devbox');
+                  expect(accountToken, expectedReceiptToken);
+                  if (receiptFailure) {
+                    throw StateError('receipt unavailable');
+                  }
+                  if (receiptMissing) return null;
+                  return ControlRoleReceiptStatus(
+                    state: receiptState,
+                    current: receiptCurrent,
+                    policySerial: 19,
+                    sequence: 42,
+                    reportedAtMs: 1796800000000,
+                    resourceCount: 1,
+                    pendingResourceCount: receiptState == 'cleanup_pending'
+                        ? 1
+                        : 0,
+                  );
                 },
             tunnelStarter:
                 ({
@@ -414,6 +445,76 @@ void main() {
         isFalse,
       );
       await receiptSent.future.timeout(const Duration(seconds: 2));
+
+      await tester.tap(find.byTooltip('远控清理状态'));
+      await tester.pump();
+      await _waitFor(
+        tester,
+        () => find.text('设备回报：有 1 项资源待清理').evaluate().isNotEmpty,
+      );
+      expect(find.text('当前策略版本匹配'), findsOneWidget);
+      expect(find.text('资源状态：0/1 已确认'), findsOneWidget);
+      expect(find.text('这是设备最近的签名回执；不代表原始 journal 已归档。'), findsOneWidget);
+      await tester.tap(find.text('关闭'));
+      await tester.pump();
+
+      receiptCurrent = false;
+      await tester.tap(find.byTooltip('远控清理状态'));
+      await tester.pump();
+      await _waitFor(
+        tester,
+        () => find.text('回执对应的是旧策略版本').evaluate().isNotEmpty,
+      );
+      expect(find.text('设备回报：有 1 项资源待清理'), findsOneWidget);
+      await tester.tap(find.text('关闭'));
+      await tester.pump();
+
+      receiptMissing = true;
+      await tester.tap(find.byTooltip('远控清理状态'));
+      await tester.pump();
+      await _waitFor(
+        tester,
+        () => find.text('设备尚未上报远控角色状态。').evaluate().isNotEmpty,
+      );
+      expect(find.text('这是设备最近的签名回执；不代表原始 journal 已归档。'), findsOneWidget);
+      await tester.tap(find.text('关闭'));
+      await tester.pump();
+
+      receiptMissing = false;
+      receiptCurrent = true;
+      receiptState = 'complete';
+      await tester.tap(find.byTooltip('远控清理状态'));
+      await tester.pump();
+      await _waitFor(
+        tester,
+        () => find.text('设备回报：清理已完成').evaluate().isNotEmpty,
+      );
+      expect(find.text('资源状态：1/1 已确认'), findsOneWidget);
+      await tester.tap(find.text('关闭'));
+      await tester.pump();
+
+      activeReceiptAccount = _account(
+        username: 'bob',
+        server: serverUrl,
+      ).copyWith(token: 'bob-token');
+      expectedReceiptToken = 'bob-token';
+      await tester.tap(find.byTooltip('远控清理状态'));
+      await tester.pump();
+      await _waitFor(
+        tester,
+        () => find.text('设备回报：清理已完成').evaluate().isNotEmpty,
+      );
+      expect(find.text('资源状态：1/1 已确认'), findsOneWidget);
+      await tester.tap(find.text('关闭'));
+      await tester.pump();
+      activeReceiptAccount = account;
+      expectedReceiptToken = 'alice-token';
+
+      receiptFailure = true;
+      await tester.tap(find.byTooltip('远控清理状态'));
+      await tester.pump();
+      expect(find.textContaining('receipt unavailable'), findsOneWidget);
+      expect(find.byType(AlertDialog), findsNothing);
 
       recordingLive = false;
       await tester.pump(const Duration(milliseconds: 250));

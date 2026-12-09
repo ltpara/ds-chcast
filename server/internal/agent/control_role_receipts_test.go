@@ -38,6 +38,16 @@ func TestControlRoleReceiptSpoolSignsRetriesAndConsumesOnlyAcknowledgedSnapshots
 		t.Fatal(err)
 	}
 	priv := identity.PrivateKeyFromSecret("control-receipt-spool-device")
+	expectedAck, keyFingerprint, err := controlrole.SignReceiptAcknowledgement(controlrole.ReceiptAcknowledgement{
+		DeviceID: "device-1", PublicKey: priv.Public().(ed25519.PublicKey),
+		Subject: receipt.Subject, Revision: receipt.Revision, PolicySerial: receipt.PolicySerial,
+		RuntimeID: receipt.RuntimeID, Sequence: receipt.Sequence, SourceHead: receipt.SourceHead,
+		State: receipt.State, Digest: digest, ReportedAtMS: 1765300000123, Current: true,
+	}, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ackPath := filepath.Join(dir, digest+"."+keyFingerprint+".ack")
 	var calls int
 	acknowledge := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -76,6 +86,7 @@ func TestControlRoleReceiptSpoolSignsRetriesAndConsumesOnlyAcknowledgedSnapshots
 			"policy_serial": receipt.PolicySerial, "runtime_id": receipt.RuntimeID,
 			"sequence": receipt.Sequence, "source_head": receipt.SourceHead,
 			"state": receipt.State, "digest": digest,
+			"reported_at_ms": int64(1765300000123), "current": true,
 		}
 		if acknowledge == 1 {
 			ack["digest"] = strings.Repeat("0", 64)
@@ -105,6 +116,9 @@ func TestControlRoleReceiptSpoolSignsRetriesAndConsumesOnlyAcknowledgedSnapshots
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("snapshot with mismatched acknowledgment was consumed: %v", err)
 	}
+	if _, err := os.Stat(ackPath); !os.IsNotExist(err) {
+		t.Fatalf("mismatched acknowledgment created a native handoff: %v", err)
+	}
 
 	acknowledge = 2
 	spool.drain(context.Background())
@@ -113,6 +127,9 @@ func TestControlRoleReceiptSpoolSignsRetriesAndConsumesOnlyAcknowledgedSnapshots
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("acknowledged snapshot remains: %v", err)
+	}
+	if got, err := os.ReadFile(ackPath); err != nil || string(got) != string(expectedAck) {
+		t.Fatalf("durable native acknowledgment handoff differs: len=%d err=%v", len(got), err)
 	}
 
 	// A lost local delete after a server commit is safe: the same immutable
@@ -127,6 +144,9 @@ func TestControlRoleReceiptSpoolSignsRetriesAndConsumesOnlyAcknowledgedSnapshots
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("replayed acknowledged snapshot remains: %v", err)
+	}
+	if got, err := os.ReadFile(ackPath); err != nil || string(got) != string(expectedAck) {
+		t.Fatalf("idempotent retry changed native acknowledgment bytes: len=%d err=%v", len(got), err)
 	}
 }
 
@@ -192,7 +212,9 @@ func TestControlRoleReceiptNativeGoldenFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.TrimSuffix(string(data), "\n") != string(canonical) {
+	fixture := strings.TrimSuffix(string(data), "\n")
+	fixture = strings.TrimSuffix(fixture, "\r")
+	if fixture != string(canonical) {
 		t.Fatal("native receipt serializer fixture differs from the signed Go canonical form")
 	}
 	digest, err := controlrole.ReceiptDigest(receipt)

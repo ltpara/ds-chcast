@@ -76,6 +76,13 @@ typedef SessionHostLookup =
       required String clientPublicKey,
     });
 
+typedef SessionControlRoleReceiptLoader =
+    Future<ControlRoleReceiptStatus?> Function({
+      required ServerSettings settings,
+      required String hostId,
+      required String accountToken,
+    });
+
 typedef SessionViewerStrategyReceiptReporter =
     Future<void> Function({
       required ServerSettings settings,
@@ -116,6 +123,7 @@ class SessionPage extends StatefulWidget {
     this.recordingUploader,
     this.recordingUploadQueue,
     this.hostLookup,
+    this.controlRoleReceiptLoader,
     this.serverIdentityLoader,
     this.viewerStrategyReceiptReporter,
     this.tunnelStarter,
@@ -165,6 +173,7 @@ class SessionPage extends StatefulWidget {
   recordingUploader;
   final RecordingUploadQueueStore? recordingUploadQueue;
   final SessionHostLookup? hostLookup;
+  final SessionControlRoleReceiptLoader? controlRoleReceiptLoader;
   final SessionServerIdentityLoader? serverIdentityLoader;
   final SessionViewerStrategyReceiptReporter? viewerStrategyReceiptReporter;
   final SessionTunnelStarter? tunnelStarter;
@@ -1775,11 +1784,19 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     }
     ControlRoleReceiptStatus? receipt;
     try {
-      receipt = await ServerApi.controlRoleReceipt(
-        ServerSettings(url: account.server),
-        widget.target.hostId,
-        accountToken: account.token,
-      );
+      final SessionControlRoleReceiptLoader? injected =
+          widget.controlRoleReceiptLoader;
+      receipt = injected == null
+          ? await ServerApi.controlRoleReceipt(
+              ServerSettings(url: account.server),
+              widget.target.hostId,
+              accountToken: account.token,
+            )
+          : await injected(
+              settings: ServerSettings(url: account.server),
+              hostId: widget.target.hostId,
+              accountToken: account.token,
+            );
     } catch (error) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(

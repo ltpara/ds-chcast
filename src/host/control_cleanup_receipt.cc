@@ -2,11 +2,13 @@
 #include "chast/control_cleanup_receipt.h"
 
 #include <windows.h>
+#include <openssl/evp.h>
 #include <openssl/sha.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <set>
@@ -35,6 +37,80 @@ bool lower_hex(std::string_view value, size_t length) {
     return std::all_of(value.begin(), value.end(), [](char c) {
         return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
     });
+}
+
+bool utf8_text(std::string_view value, size_t limit, bool allow_empty = false) {
+    return value.size() <= limit && (allow_empty || !value.empty()) &&
+        value.find('\0') == std::string_view::npos &&
+        (value.empty() || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+            value.data(), static_cast<int>(value.size()), nullptr, 0) > 0);
+}
+
+bool hex_decode(std::string_view text, uint8_t* output, size_t size) {
+    if (output == nullptr || !lower_hex(text, size * 2)) return false;
+    const auto nibble = [](char c) -> uint8_t {
+        return static_cast<uint8_t>(c <= '9' ? c - '0' : c - 'a' + 10);
+    };
+    for (size_t i = 0; i < size; ++i)
+        output[i] = static_cast<uint8_t>((nibble(text[i * 2]) << 4) | nibble(text[i * 2 + 1]));
+    return true;
+}
+
+std::string hex_encode(const uint8_t* data, size_t size) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string output;
+    output.reserve(size * 2);
+    for (size_t i = 0; i < size; ++i) {
+        output.push_back(digits[data[i] >> 4]);
+        output.push_back(digits[data[i] & 0x0f]);
+    }
+    return output;
+}
+
+uint64_t read_le(const uint8_t* data, size_t width) {
+    uint64_t value = 0;
+    for (size_t i = 0; i < width; ++i) value |= static_cast<uint64_t>(data[i]) << (8 * i);
+    return value;
+}
+
+void append_le(std::vector<uint8_t>* output, uint64_t value, size_t width) {
+    for (size_t i = 0; i < width; ++i) output->push_back(static_cast<uint8_t>(value >> (8 * i)));
+}
+
+void append_text16(std::vector<uint8_t>* output, const std::string& value) {
+    append_le(output, value.size(), 2);
+    output->insert(output->end(), value.begin(), value.end());
+}
+
+bool receipt_ack_body(const ControlRoleReceiptAcknowledgement& ack,
+                      std::vector<uint8_t>* output, std::string* error) {
+    if (output == nullptr || !utf8_text(ack.device_id, 128) || !utf8_text(ack.subject, 128) ||
+        !lower_hex(ack.revision, 64) || !lower_hex(ack.runtime_id, 32) ||
+        !lower_hex(ack.source_head, 64) || !lower_hex(ack.digest, 64) ||
+        ack.policy_serial == 0 || ack.policy_serial > kMaxSafeInteger || ack.sequence == 0 ||
+        ack.sequence > kMaxSafeInteger || ack.reported_at_ms == 0 ||
+        ack.reported_at_ms > static_cast<uint64_t>((std::numeric_limits<int64_t>::max)()) ||
+        (ack.state != "applied" && ack.state != "cleanup_pending" && ack.state != "complete"))
+        return fail(error, "receipt acknowledgment fields are invalid or outside their canonical bounds");
+    std::array<uint8_t, 32> revision{}, source_head{}, digest{};
+    if (!hex_decode(ack.revision, revision.data(), revision.size()) ||
+        !hex_decode(ack.source_head, source_head.data(), source_head.size()) ||
+        !hex_decode(ack.digest, digest.data(), digest.size()))
+        return fail(error, "receipt acknowledgment contains noncanonical hexadecimal fields");
+    output->assign({'C', 'R', 'A', '1'});
+    append_text16(output, ack.device_id);
+    output->insert(output->end(), ack.public_key.begin(), ack.public_key.end());
+    append_text16(output, ack.subject);
+    output->insert(output->end(), revision.begin(), revision.end());
+    append_le(output, ack.policy_serial, 8);
+    output->insert(output->end(), ack.runtime_id.begin(), ack.runtime_id.end());
+    append_le(output, ack.sequence, 8);
+    output->insert(output->end(), source_head.begin(), source_head.end());
+    output->push_back(ack.state == "applied" ? 1 : ack.state == "cleanup_pending" ? 2 : 3);
+    output->insert(output->end(), digest.begin(), digest.end());
+    append_le(output, ack.reported_at_ms, 8);
+    output->push_back(ack.current ? 1 : 0);
+    return true;
 }
 
 bool utf8_codepoint(std::string_view text, size_t offset, size_t* length,
@@ -298,12 +374,13 @@ bool publish_one(const std::filesystem::path& directory,
         temporary = directory / (L"." + widen_ascii(digest) + L"." +
             std::to_wstring(GetCurrentProcessId()) + L"." +
             std::to_wstring(nonce.fetch_add(1, std::memory_order_relaxed)) + L".tmp");
-        staged = Handle(CreateFileW(temporary.c_str(), GENERIC_WRITE | READ_CONTROL | FILE_READ_ATTRIBUTES,
+        staged = Handle(CreateFileW(temporary.c_str(), GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES,
             0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr));
         if (staged.valid() || GetLastError() != ERROR_FILE_EXISTS) break;
     }
     if (!staged.valid()) return fail(error, "cannot create an exclusive control receipt staging file");
-    if (!machine_state_file_handle_trusted(staged.get(), error)) {
+    if (!harden_machine_state_file_handle(staged.get(), temporary.wstring(), error) ||
+        !machine_state_file_handle_trusted(staged.get(), error)) {
         staged = Handle();
         DeleteFileW(temporary.c_str());
         return false;
@@ -339,6 +416,166 @@ bool publish_one(const std::filesystem::path& directory,
 }
 
 }  // namespace
+
+bool control_role_receipt_acknowledgement_bytes(
+    const ControlRoleReceiptAcknowledgement& acknowledgement,
+    std::vector<uint8_t>* output, std::string* error) {
+    if (error) error->clear();
+    if (output == nullptr) return fail(error, "receipt acknowledgment output is missing");
+    std::vector<uint8_t> body;
+    if (!receipt_ack_body(acknowledgement, &body, error)) return false;
+    output->swap(body);
+    output->insert(output->end(), acknowledgement.signature.begin(), acknowledgement.signature.end());
+    return true;
+}
+
+bool decode_control_role_receipt_acknowledgement(
+    const std::vector<uint8_t>& bytes, const std::string& expected_device_id,
+    const std::string& current_device_secret,
+    ControlRoleReceiptAcknowledgement* output, std::string* error) {
+    if (error) error->clear();
+    constexpr size_t kSignatureBytes = 64;
+    constexpr size_t kMinimumBytes = 260;
+    constexpr size_t kMaximumBytes = 4096;
+    if (output == nullptr || bytes.size() < kMinimumBytes || bytes.size() > kMaximumBytes ||
+        !utf8_text(expected_device_id, 128) || current_device_secret.empty())
+        return fail(error, "receipt acknowledgment size or current device identity is invalid");
+    size_t at = 0;
+    auto take = [&](size_t size, const uint8_t** value) {
+        if (size > bytes.size() - at) return false;
+        *value = bytes.data() + at;
+        at += size;
+        return true;
+    };
+    const uint8_t* field = nullptr;
+    if (!take(4, &field) || std::memcmp(field, "CRA1", 4) != 0)
+        return fail(error, "receipt acknowledgment magic is invalid");
+    auto text16 = [&](std::string* value, size_t limit) {
+        const uint8_t* length_bytes = nullptr;
+        if (!take(2, &length_bytes)) return false;
+        const size_t length = static_cast<size_t>(read_le(length_bytes, 2));
+        const uint8_t* text = nullptr;
+        if (!length || length > limit || !take(length, &text)) return false;
+        value->assign(reinterpret_cast<const char*>(text), length);
+        return utf8_text(*value, limit);
+    };
+    ControlRoleReceiptAcknowledgement parsed;
+    if (!text16(&parsed.device_id, 128) || !take(parsed.public_key.size(), &field))
+        return fail(error, "receipt acknowledgment device identity is malformed");
+    std::copy(field, field + parsed.public_key.size(), parsed.public_key.begin());
+    if (!text16(&parsed.subject, 128) || !take(32, &field))
+        return fail(error, "receipt acknowledgment subject or revision is malformed");
+    parsed.revision = hex_encode(field, 32);
+    if (!take(8, &field)) return fail(error, "receipt acknowledgment policy serial is truncated");
+    parsed.policy_serial = read_le(field, 8);
+    if (!take(32, &field)) return fail(error, "receipt acknowledgment runtime ID is truncated");
+    parsed.runtime_id.assign(reinterpret_cast<const char*>(field), 32);
+    if (!take(8, &field)) return fail(error, "receipt acknowledgment sequence is truncated");
+    parsed.sequence = read_le(field, 8);
+    if (!take(32, &field)) return fail(error, "receipt acknowledgment source head is truncated");
+    parsed.source_head = hex_encode(field, 32);
+    if (!take(1, &field) || field[0] < 1 || field[0] > 3)
+        return fail(error, "receipt acknowledgment state is invalid");
+    parsed.state = field[0] == 1 ? "applied" : field[0] == 2 ? "cleanup_pending" : "complete";
+    if (!take(32, &field)) return fail(error, "receipt acknowledgment digest is truncated");
+    parsed.digest = hex_encode(field, 32);
+    if (!take(8, &field)) return fail(error, "receipt acknowledgment timestamp is truncated");
+    parsed.reported_at_ms = read_le(field, 8);
+    if (!take(1, &field) || field[0] > 1)
+        return fail(error, "receipt acknowledgment current flag is invalid");
+    parsed.current = field[0] == 1;
+    if (bytes.size() - at != kSignatureBytes)
+        return fail(error, "receipt acknowledgment has trailing or missing bytes");
+    std::copy(bytes.begin() + at, bytes.end(), parsed.signature.begin());
+    parsed.signed_payload.assign(bytes.begin(), bytes.begin() + at);
+    if (parsed.device_id != expected_device_id)
+        return fail(error, "receipt acknowledgment belongs to another device");
+
+    std::vector<uint8_t> canonical_body;
+    if (!receipt_ack_body(parsed, &canonical_body, error) || canonical_body != parsed.signed_payload)
+        return fail(error, "receipt acknowledgment payload is not canonical");
+
+    const std::string seed_input = "chast-host-identity-v1\n" + current_device_secret;
+    std::array<uint8_t, SHA256_DIGEST_LENGTH> seed{};
+    SHA256(reinterpret_cast<const unsigned char*>(seed_input.data()), seed_input.size(), seed.data());
+    EVP_PKEY* current_key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, seed.data(), seed.size());
+    SecureZeroMemory(seed.data(), seed.size());
+    if (!current_key) return fail(error, "cannot derive the current control receipt device key");
+    std::array<uint8_t, 32> current_public{};
+    size_t public_size = current_public.size();
+    const bool derived = EVP_PKEY_get_raw_public_key(current_key, current_public.data(), &public_size) == 1 &&
+        public_size == current_public.size();
+    EVP_PKEY_free(current_key);
+    if (!derived || current_public != parsed.public_key)
+        return fail(error, "receipt acknowledgment signer is not the current device key");
+
+    EVP_PKEY* public_key = EVP_PKEY_new_raw_public_key(
+        EVP_PKEY_ED25519, nullptr, parsed.public_key.data(), parsed.public_key.size());
+    EVP_MD_CTX* verify_context = EVP_MD_CTX_new();
+    static constexpr char domain[] = "chast-control-role-receipt-ack-v1\n";
+    std::vector<uint8_t> signed_message;
+    signed_message.reserve(sizeof(domain) - 1 + parsed.signed_payload.size());
+    signed_message.insert(signed_message.end(), domain, domain + sizeof(domain) - 1);
+    signed_message.insert(signed_message.end(), parsed.signed_payload.begin(), parsed.signed_payload.end());
+    const bool signature_valid = public_key && verify_context &&
+        EVP_DigestVerifyInit(verify_context, nullptr, nullptr, nullptr, public_key) == 1 &&
+        EVP_DigestVerify(verify_context, parsed.signature.data(), parsed.signature.size(),
+            signed_message.data(), signed_message.size()) == 1;
+    EVP_MD_CTX_free(verify_context);
+    EVP_PKEY_free(public_key);
+    if (!signature_valid) return fail(error, "receipt acknowledgment signature is invalid");
+    std::array<uint8_t, SHA256_DIGEST_LENGTH> fingerprint{};
+    SHA256(parsed.public_key.data(), parsed.public_key.size(), fingerprint.data());
+    parsed.key_fingerprint = hex_encode(fingerprint.data(), fingerprint.size());
+    *output = std::move(parsed);
+    return true;
+}
+
+bool read_control_role_receipt_acknowledgement(
+    const std::wstring& path, const std::string& expected_device_id,
+    const std::string& current_device_secret,
+    ControlRoleReceiptAcknowledgement* output, std::string* error) {
+    if (error) error->clear();
+    Handle file(CreateFileW(path.c_str(), GENERIC_READ | READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!file.valid()) {
+        if (error) *error = "cannot open control receipt acknowledgment (Windows error " +
+            std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    FILE_ATTRIBUTE_TAG_INFO tag{};
+    LARGE_INTEGER size{};
+    if (!GetFileInformationByHandleEx(file.get(), FileAttributeTagInfo, &tag, sizeof(tag)) ||
+        (tag.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        !GetFileSizeEx(file.get(), &size) || size.QuadPart < 260 || size.QuadPart > 4096 ||
+        !machine_state_file_handle_trusted(file.get(), error)) {
+        if (error && error->empty()) *error = "control receipt acknowledgment is not a trusted bounded regular file";
+        return false;
+    }
+    std::vector<uint8_t> bytes(static_cast<size_t>(size.QuadPart));
+    size_t offset = 0;
+    while (offset < bytes.size()) {
+        DWORD got = 0;
+        const DWORD wanted = static_cast<DWORD>((std::min)(bytes.size() - offset, size_t{4096}));
+        if (!ReadFile(file.get(), bytes.data() + offset, wanted, &got, nullptr) || got == 0)
+            return fail(error, "cannot read complete control receipt acknowledgment");
+        offset += got;
+    }
+    ControlRoleReceiptAcknowledgement parsed;
+    if (!decode_control_role_receipt_acknowledgement(
+            bytes, expected_device_id, current_device_secret, &parsed, error)) return false;
+    const std::wstring leaf = std::filesystem::path(path).filename().wstring();
+    if (!std::all_of(leaf.begin(), leaf.end(), [](wchar_t c) { return c >= 0 && c <= 0x7f; }))
+        return fail(error, "control receipt acknowledgment filename is not canonical ASCII");
+    parsed.file_name.reserve(leaf.size());
+    for (const wchar_t c : leaf) parsed.file_name.push_back(static_cast<char>(c));
+    const std::string expected_name = parsed.digest + "." + parsed.key_fingerprint + ".ack";
+    if (parsed.file_name != expected_name)
+        return fail(error, "control receipt acknowledgment filename does not match its signed content");
+    *output = std::move(parsed);
+    return true;
+}
 
 bool encode_control_role_receipt(const ControlRoleReceiptSnapshot& receipt,
                                  std::string* canonical,

@@ -1285,7 +1285,7 @@ std::vector<ControlRoleReceiptSnapshot> ControlCleanupCoordinator::control_role_
         struct Group {
             ControlRoleReceiptSnapshot receipt;
             bool active = false;
-            bool unresolved_ended = false;
+            bool unresolved_cleanup = false;
         };
         std::map<Key, Group> groups;
         const std::string source_head = hex_bytes(history->head().data(), history->head().size());
@@ -1302,8 +1302,16 @@ std::vector<ControlRoleReceiptSnapshot> ControlCleanupCoordinator::control_role_
             receipt.policy_serial = context.policy_serial;
             receipt.sequence = history->sequence();
             receipt.source_head = source_head;
-            if (!session.ended) group.active = true;
-            else if (!session.verified()) group.unresolved_ended = true;
+            // A recovery fence keeps the source transaction unresolved even
+            // when its producer did not append End before crashing. Resource
+            // verification alone must not promote this group to complete.
+            if (!session.adjudication_session.empty()) {
+                group.unresolved_cleanup = true;
+            } else if (!session.ended) {
+                group.active = true;
+            } else if (!session.verified()) {
+                group.unresolved_cleanup = true;
+            }
             for (const auto& resource : session.resources) {
                 ControlRoleReceiptResourceSnapshot item;
                 item.session = context.session_id;
@@ -1322,8 +1330,14 @@ std::vector<ControlRoleReceiptSnapshot> ControlCleanupCoordinator::control_role_
         for (auto& [key, group] : groups) {
             (void)key;
             auto& receipt = group.receipt;
-            receipt.state = group.unresolved_ended ? "cleanup_pending" :
-                group.active ? "applied" : "complete";
+            const bool pending = std::any_of(receipt.resources.begin(), receipt.resources.end(),
+                [](const auto& resource) { return resource.state == "pending"; });
+            // Recovery under a newer policy can leave an older group with
+            // verified resources but an unfinished transaction. The v1 wire
+            // format requires a pending resource for cleanup_pending; retain
+            // applied until finalization without fabricating resource state.
+            receipt.state = group.unresolved_cleanup && pending ? "cleanup_pending" :
+                group.active || group.unresolved_cleanup ? "applied" : "complete";
             std::sort(receipt.resources.begin(), receipt.resources.end(), [](const auto& left, const auto& right) {
                 return left.session == right.session ? left.id < right.id : left.session < right.session;
             });

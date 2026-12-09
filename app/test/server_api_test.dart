@@ -10,6 +10,37 @@ import 'package:chast_viewer/server_settings.dart';
 
 const String _serverKey = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8';
 
+Map<String, Object?> _controlRoleReceiptResource({
+  required String state,
+  int id = 1,
+}) => <String, Object?>{
+  'session': 'e' * 32,
+  'revision': 'a' * 64,
+  'policy_serial': 19,
+  'id': id,
+  'kind': 2,
+  'state': state,
+  'evidence_digest': 'f' * 64,
+};
+
+Map<String, Object?> _controlRoleReceipt({
+  required String state,
+  required List<Object?> resources,
+}) => <String, Object?>{
+  'version': 1,
+  'subject': 'alice',
+  'revision': 'a' * 64,
+  'policy_serial': 19,
+  'runtime_id': 'b' * 32,
+  'sequence': 42,
+  'source_head': 'c' * 64,
+  'state': state,
+  'resources': resources,
+  'digest': 'd' * 64,
+  'reported_at_ms': 1796800000000,
+  'current': true,
+};
+
 void main() {
   late HttpServer server;
   late ServerSettings settings;
@@ -109,17 +140,13 @@ void main() {
         request.response.headers.contentType = ContentType.json;
         request.response.write(
           jsonEncode(<String, Object?>{
-            'receipt': <String, Object?>{
-              'state': 'cleanup_pending',
-              'current': true,
-              'policy_serial': 19,
-              'sequence': 42,
-              'reported_at_ms': 1796800000000,
-              'resources': <Object?>[
-                <String, Object?>{'state': 'verified'},
-                <String, Object?>{'state': 'pending'},
+            'receipt': _controlRoleReceipt(
+              state: 'cleanup_pending',
+              resources: <Object?>[
+                _controlRoleReceiptResource(state: 'verified'),
+                _controlRoleReceiptResource(state: 'pending', id: 2),
               ],
-            },
+            ),
           }),
         );
         await request.response.close();
@@ -160,6 +187,94 @@ void main() {
             accountToken: 'account-token',
           );
       expect(receipt, isNull);
+    },
+  );
+
+  test('control role receipt rejects malformed or contradictory resources', () {
+    Map<String, Object?> response(String state, List<Object?> resources) =>
+        <String, Object?>{
+          'receipt': _controlRoleReceipt(state: state, resources: resources),
+        };
+
+    expect(
+      () => ControlRoleReceiptStatus.fromJson(
+        response('cleanup_pending', <Object?>[null]),
+      ),
+      throwsA(isA<ServerApiException>()),
+    );
+    expect(
+      () => ControlRoleReceiptStatus.fromJson(
+        response('cleanup_pending', <Object?>[
+          _controlRoleReceiptResource(state: 'unknown'),
+        ]),
+      ),
+      throwsA(isA<ServerApiException>()),
+    );
+    expect(
+      () => ControlRoleReceiptStatus.fromJson(
+        response('complete', <Object?>[
+          _controlRoleReceiptResource(state: 'pending'),
+        ]),
+      ),
+      throwsA(isA<ServerApiException>()),
+    );
+    expect(
+      () => ControlRoleReceiptStatus.fromJson(
+        response('cleanup_pending', <Object?>[
+          _controlRoleReceiptResource(state: 'verified'),
+        ]),
+      ),
+      throwsA(isA<ServerApiException>()),
+    );
+  });
+
+  test('applied receipt may still contain pending resources', () {
+    final ControlRoleReceiptStatus? receipt = ControlRoleReceiptStatus.fromJson(
+      <String, Object?>{
+        'receipt': _controlRoleReceipt(
+          state: 'applied',
+          resources: <Object?>[
+            _controlRoleReceiptResource(state: 'pending'),
+            _controlRoleReceiptResource(state: 'verified', id: 2),
+          ],
+        ),
+      },
+    );
+
+    expect(receipt, isNotNull);
+    expect(receipt!.state, 'applied');
+    expect(receipt.resourceCount, 2);
+    expect(receipt.pendingResourceCount, 1);
+  });
+
+  test(
+    'control role receipt rejects missing or duplicate resource identities',
+    () {
+      final Map<String, Object?> missingIdentity = _controlRoleReceiptResource(
+        state: 'pending',
+      )..remove('id');
+      expect(
+        () => ControlRoleReceiptStatus.fromJson(<String, Object?>{
+          'receipt': _controlRoleReceipt(
+            state: 'cleanup_pending',
+            resources: <Object?>[missingIdentity],
+          ),
+        }),
+        throwsA(isA<ServerApiException>()),
+      );
+
+      expect(
+        () => ControlRoleReceiptStatus.fromJson(<String, Object?>{
+          'receipt': _controlRoleReceipt(
+            state: 'cleanup_pending',
+            resources: <Object?>[
+              _controlRoleReceiptResource(state: 'pending'),
+              _controlRoleReceiptResource(state: 'verified'),
+            ],
+          ),
+        }),
+        throwsA(isA<ServerApiException>()),
+      );
     },
   );
 

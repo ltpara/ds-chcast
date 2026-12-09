@@ -566,7 +566,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-clean-adjudication-lineage") return produce_clean_adjudication_lineage(argv[2]) ? 0 : 2;
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-unended-verified-adjudication-lineage") return produce_unended_verified_adjudication_lineage(argv[2]) ? 0 : 2;
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-never-submitted-lineage")
-        return produce_never_submitted_adjudication_lineage(argv[2], _wtoi(argv[3]) != 0) ? 0 : 2;
+        return produce_never_submitted_adjudication_lineage(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-verified-receiver") return produce_adjudication_verified_receiver(argv[2]) ? 0 : 2;
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-open-final-receiver") return produce_adjudication_open_final_receiver(argv[2]) ? 0 : 2;
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-cancelled-receiver") return produce_adjudication_cancelled_receiver(argv[2]) ? 0 : 2;
@@ -587,6 +587,9 @@ int wmain(int argc, wchar_t** argv) {
         WSADATA wsa{}; if (WSAStartup(MAKEWORD(2, 2), &wsa)) return 2;
         resumed_host_flow(); WSACleanup(); return failures ? 1 : 0;
     }
+    if (argc == 2 && std::wstring(argv[1]) == L"--receipt-ack-tests") {
+        control_role_receipt_acknowledgement_golden(); return failures ? 1 : 0;
+    }
     if (argc == 2 && std::wstring(argv[1]) == L"--publication-tests") {
         resumed_receiver_publication(); resumed_publication_faults(); resumed_publication_refusals();
         retirement_confirmation_retries(); resumed_intent_cancellation(); return failures ? 1 : 0;
@@ -602,9 +605,11 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (argc == 2 && std::wstring(argv[1]) == L"--adjudication-tests") {
         control_role_receipt_canonical_encoding();
+        control_role_receipt_acknowledgement_golden();
         adjudication_authority(); adjudication_claims(); adjudication_finalization(); adjudication_finalization_with_tree_certificates();
         adjudication_worker_coordinator_finalizes_complete_lineage();
-        adjudication_never_submitted_and_unknown_input();
+        adjudication_receipts_across_policy_change();
+        adjudication_never_submitted_and_unknown_effects();
         adjudication_faults_and_stale(); adjudication_departed_successors();
         adjudication_barrier_departed_producer_outcomes(); adjudication_verified_receiver_successor();
         adjudication_multiple_receiver_generations(); adjudication_borrow_terminal_successor_reuse();
