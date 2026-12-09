@@ -286,7 +286,7 @@ public:
         if (direction != DATADIR_GET) return E_NOTIMPL;
         FORMATETC formats[] = {
             {static_cast<CLIPFORMAT>(descriptor_format()), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL},
-            {static_cast<CLIPFORMAT>(contents_format()), nullptr, DVASPECT_CONTENT, -1, TYMED_ISTREAM},
+            {static_cast<CLIPFORMAT>(contents_format()), nullptr, DVASPECT_CONTENT, 0, TYMED_ISTREAM},
             {static_cast<CLIPFORMAT>(effect_format()), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL},
             {static_cast<CLIPFORMAT>(marker_format()), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL}};
         return SHCreateStdEnumFmtEtc(static_cast<UINT>(std::size(formats)), formats, out);
