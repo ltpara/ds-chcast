@@ -352,6 +352,21 @@ void published_data_object_checks() {
     check(object != nullptr, "a remote file offer creates the production Windows IDataObject");
     if (!object) return;
 
+    IEnumFORMATETC* enumerator = nullptr;
+    bool indexed_contents_enumerated = false;
+    if (SUCCEEDED(object->EnumFormatEtc(DATADIR_GET, &enumerator)) && enumerator) {
+        FORMATETC item{};
+        ULONG fetched = 0;
+        while (enumerator->Next(1, &item, &fetched) == S_OK) {
+            if (item.cfFormat == contents_format())
+                indexed_contents_enumerated = item.lindex == 0 && (item.tymed & TYMED_ISTREAM);
+            if (item.ptd) CoTaskMemFree(item.ptd);
+        }
+        enumerator->Release();
+    }
+    check(indexed_contents_enumerated,
+        "the format enumerator advertises FileContents with the required zero-based file index");
+
     FORMATETC descriptor_format_etc{descriptor_format(), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
     STGMEDIUM descriptor_medium{};
     const HRESULT descriptor_result = object->GetData(&descriptor_format_etc, &descriptor_medium);
