@@ -456,6 +456,21 @@ void test_wallpaper_lease_result_failure(bool release, ControlCleanupWritePoint 
     check(found != states[0].resources.end() && found->effect_result.size() == 29 && found->effect_result[5] == 1 &&
         found->effect_result[13] == 0 && found->effect_result[21] == 2,
         "final original release records exactly count 1 to 0 and generation 2 after the original acquisition");
+    const auto finalized_resource = found == states[0].resources.end() ? ControlCleanupResource{} : *found;
+    const auto sequence_before_extra_effect = f.journal->sequence();
+    uint64_t extra_sequence = 0;
+    const bool reacquire_after_release = record->prepare_effect(true, 0, 3, extra_sequence, &error);
+    const bool release_after_release = record->prepare_effect(false, 1, 3, extra_sequence, &error);
+    const auto after_extra_effect = f.journal->sessions();
+    const ControlCleanupResource* after_extra_resource = nullptr;
+    if (!after_extra_effect.empty()) {
+        const auto resource = std::find_if(after_extra_effect[0].resources.begin(), after_extra_effect[0].resources.end(),
+            [&](const auto& item) { return item.id == record->resource_id(); });
+        if (resource != after_extra_effect[0].resources.end()) after_extra_resource = &*resource;
+    }
+    check(!reacquire_after_release && !release_after_release && f.journal->sequence() == sequence_before_extra_effect &&
+        after_extra_resource && *after_extra_resource == finalized_resource,
+        "the production lease journal rejects acquire/release after its verified release without appending history");
 }
 void test_wallpaper_membership_retention_acknowledgment() {
     for (const bool retained : {false, true}) {

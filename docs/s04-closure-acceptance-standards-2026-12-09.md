@@ -1,6 +1,6 @@
 # S04 五项闭环工作与验收标准
 
-更新日期：2026-12-09。本文将 S04 剩余工作收敛为五个可逐项判定的交付门。代码存在、局部单测通过或文档声称已接线，均不单独构成完成证据。状态只在对应实现、负向/故障测试和所需目标环境验收均具备后更新。
+更新日期：2026-12-10。本文将 S04 剩余工作收敛为五个可逐项判定的交付门。代码存在、局部单测通过或文档声称已接线，均不单独构成完成证据。状态只在对应实现、负向/故障测试和所需目标环境验收均具备后更新。
 
 ## 总体判定规则
 
@@ -62,6 +62,10 @@
 **2026-12-10 Wallpaper baseline successor 阶段**：完整、结果已知的 Capture/Remove 历史现在可在 fenced successor 中查询当前桌面；只在当前壁纸为空时恢复 baseline 并复查，已有非空外部壁纸不覆盖。Capture 成功且 Remove 持久记录为 `CIV1` NotSubmitted 时可直接生成 proof。查询/恢复 intent 与结果持久化为 `CWO1`，role 18 `CWP3/CWE3` 绑定 baseline 历史、桌面身份、producer exit 和全部 successor 操作尝试；已知终态可 replay 重建，已知 NotSubmitted 尝试可在 replay 后安全地创建新 intent，未知 query/setter 保持 pending 且不会重放 setter。Coordinator 最终化重试已接入该流程，并支持注入 API/桌面 provider。合成 provider 定向测试 `--wallpaper-baseline-tests` **10/10**、`--wallpaper-lease-history-tests` **5/5**；当时源码 Release CTest `control_cleanup_adjudication` **1/1（105.52 秒通过）**。未调用真实 Wallpaper API，真实桌面/session 验收未完成；PostgreSQL 实测按要求跳过。sequence 3+、未知 baseline/query/setter 边界、重叠 claim/subject 额外负例及其他资源/effect 矩阵仍待。
 
 **2026-12-10 未知 Wallpaper release owner 结算**：新增 role 19 `CWP4/CWE4`，只在精确 `CWS1` 有完整 acquisition 与 sequence 2 pending release intent、producer exit 已验证、且同一 claim 中 baseline 已通过 role 18 `CWP3/CWE3` 并有匹配 `CJR1` 时，结算进程内 lease owner。原 `CWS1` sequence 2 intent 保持 pending、结果为空，receipt 仍报告 pending；没有将 release 改写为成功或 `NotSubmitted`。Replay 重算 source/history digest、exit、baseline terminal digest，并要求精确绑定同一 claim 的 role 18 certificate。Role 16 scope inventory 允许带独立 `CJR1` proof 的 pending child，直接 terminal child 仍要求自身无 pending effect。负例让 baseline Remove 结果未知，确认不生成 role 18/19、不调用 Wallpaper API，finalization 不推进。Release recovery test 构建成功，`--wallpaper-lease-history-tests` **8/8**，完整 CTest `control_cleanup_adjudication` **1/1（111.18 秒通过）**。所有 Wallpaper API 测试使用合成 provider；PostgreSQL 实测按要求跳过。Sequence 3+、未知 baseline/query/setter、重叠 claim/subject 边界及真实桌面/session 验收仍未完成。
+
+**2026-12-10 Wallpaper 越界序列与授权边界 fail-closed 回归**：lease history 新增 sequence 3 intent 已提交但结果丢失，以及结果已知的 sequence 4 历史；journal replay 后两者都不能生成 lease terminal participant、resolution 或成功回执。finalization 尝试不推进 journal sequence，且完整 source resource 与重放前快照相等。生产 admission 集成测试验证正常 acquire/release 后拒绝再次 acquire 或 release，且不追加历史。claim 测试进一步验证异 subject 授权拒绝不改变 head/sequence，第二个已授权重叠 claim 不能覆盖胜者或推进日志。Release 构建两个受影响测试目标成功；`--wallpaper-lease-history-tests` **10/10**、admission 测试可执行文件通过，最新 Release CTest `control_cleanup_adjudication` **1/1（108.40 秒）通过**，`git diff --check` 通过。测试使用合成历史/provider，未调用真实 Wallpaper API。下一步是完成未知 baseline/query/setter 与 release 前提负例的矩阵盘点，再逐 kind 核对 source/effect、连续 successor 和未知结果路径；真实桌面/session 验收仍需独立执行。不支持或授权不完整的路径必须继续 pending。
+
+**2026-12-10 Wallpaper 多代 successor 未知操作阻断**：修复新 successor 只检查本代 `CWO1`、遗漏 claim lineage 中前代同一 `CWL1` 未决操作的问题。恢复前遍历前代操作绑定，验证已终态记录的 intent、结果及 terminal proof；任何未知或非终态操作都阻止桌面 API、role 18 participant 和 `CJR1` resolution 写入。跨进程回归覆盖前代未知初始查询、Restore 结果和恢复后验证查询；第二代保持原操作和 source 快照不变、不调用 API、不生成 baseline 证明，第三代仍阻止 finalization。Release `chast-service`、recovery test 和 admission test 目标构建成功；`--wallpaper-baseline-tests` **13/13**，CTest `control_cleanup_adjudication` **1/1（109.83 秒）**、`control_cleanup_admission` **1/1（23.73 秒）通过**。Wallpaper API 使用合成 provider；真实桌面/session 验收、其他 resource kind/effect 矩阵及 S04 其他交付门仍待。
 
 ## 2. 服务端确认与本地 journal 归档协议
 
@@ -129,7 +133,7 @@
 
 | 项目 | 状态 | 已有证据 | 下一条完成门槛 |
 |---|---|---|---|
-| 1. 资源恢复与原事务最终处置 | 进行中 | file-tree/CFO6 successor、零副作用 participant、Wallpaper sequence 1/2 lease proof、role 18 baseline successor 与 role 19 条件式未知 release owner 结算 replay；跨 session baseline 与全部共享 lease owner 的 lineage/fence/replay 闭包 | sequence 3+；未知 baseline/query/setter 边界；未满足 role 18 前提的 release 仍 pending；重叠 claim 与 subject/授权边界负例；全 resource-kind source/effect 裁决及未知效果矩阵 |
+| 1. 资源恢复与原事务最终处置 | 进行中 | file-tree/CFO6 successor、零副作用 participant、Wallpaper sequence 1/2 lease proof、sequence 3 未知结果及 sequence 4 越界 fail-closed 回归、role 18/19 的成功与缺失前提 replay；跨 session baseline 与共享 lease owner 的 lineage/fence/replay 闭包；异 subject 拒绝和重叠 claim 原子性负例 | Wallpaper baseline/query/setter 全部未知结果与连续 successor 故障矩阵；全 resource-kind source/effect 裁决及未知效果矩阵；真实桌面/session 验收 |
 | 2. 回执确认与 journal 归档 | 进行中 | 签名回执、服务端幂等写入、CRA1 agent/native handoff 与 native 验签定向测试 | native 消费接线、receipt source/ACK journal event、同源崩溃重放及归档/压缩哈希证据 |
 | 3. SYSTEM/SCM/跨 SID 验收 | 进行中 | service worker/broker 接线、同用户协议测试 | 目标 Windows 环境 SCM、SYSTEM、跨 SID、再崩溃、ACL 和容量实测 |
 | 4. UI 与真实剪贴板联测 | 进行中 | 管理台和 Flutter 实现；系统 OLE/CF_HDROP 受控 fixture | 浏览器 E2E、Flutter 集成、第三方应用和归档状态联测 |

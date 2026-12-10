@@ -585,6 +585,8 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-lineage") return produce_lineage(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-adjudication") return produce_adjudication(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-wallpaper-baseline") return produce_wallpaper_baseline(argv[2], _wtoi(argv[3])) ? 0 : 2;
+    if (argc == 4 && std::wstring(argv[1]) == L"--produce-wallpaper-baseline-successor")
+        return produce_wallpaper_baseline_successor(argv[2], _wtoi(argv[3])) ? 0 : 2;
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-clean-adjudication-lineage") return produce_clean_adjudication_lineage(argv[2]) ? 0 : 2;
     if (argc == 3 && std::wstring(argv[1]) == L"--produce-unended-verified-adjudication-lineage") return produce_unended_verified_adjudication_lineage(argv[2]) ? 0 : 2;
     if (argc == 4 && std::wstring(argv[1]) == L"--produce-never-submitted-lineage")
@@ -646,7 +648,7 @@ int wmain(int argc, wchar_t** argv) {
         adjudication_never_submitted_and_unknown_effects({11}); return failures ? 1 : 0;
     }
     if (argc == 2 && std::wstring(argv[1]) == L"--wallpaper-lease-history-tests") {
-        adjudication_never_submitted_and_unknown_effects({12, 13, 14, 15, 16, 17, 18, 19}); return failures ? 1 : 0;
+        adjudication_never_submitted_and_unknown_effects({12, 13, 14, 15, 16, 17, 18, 19, 20, 21}); return failures ? 1 : 0;
     }
     if (argc == 2 && std::wstring(argv[1]) == L"--wallpaper-baseline-tests") {
         wallpaper_baseline_successor_recovery(); return failures ? 1 : 0;

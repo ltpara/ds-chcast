@@ -296,6 +296,86 @@ bool ControlCleanupAdjudicationClaim::recover_wallpaper_baselines(HostSecurity& 
             for (unsigned index = 0; index < width; ++index) value |= uint64_t(bytes[at++]) << (8 * index);
             return true;
         };
+        // A later generation cannot replace an unresolved predecessor intent
+        // with a fresh query; first prove every inherited attempt is terminal.
+        bool prior_operations_terminal = true;
+        for (const auto* prior_session : lineage().sessions()) {
+            for (const auto& resource : prior_session->resources) {
+                if (resource.prepared.size() < 4 || !std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CWO1")) continue;
+                const auto& prepared = resource.prepared;
+                size_t at = 4; uint64_t source_length = 0, source_resource_id = 0;
+                if (!read_number(prepared, at, 4, source_length) || source_length > 32 ||
+                    at > prepared.size() || prepared.size() - at < source_length + 8)
+                    return fail(error, "Wallpaper predecessor operation binding is malformed");
+                const std::string operation_source(prepared.begin() + at,
+                    prepared.begin() + at + static_cast<std::ptrdiff_t>(source_length));
+                at += static_cast<size_t>(source_length);
+                if (!read_number(prepared, at, 8, source_resource_id))
+                    return fail(error, "Wallpaper predecessor operation binding is malformed");
+                if (operation_source != key.first || source_resource_id != source.id) continue;
+
+                uint64_t bound_api = 0;
+                if (source_length != key.first.size() || prepared.size() - at != 97) {
+                    prior_operations_terminal = false;
+                    break;
+                }
+                const Bytes bound_source_digest(prepared.begin() + at, prepared.begin() + at + 32); at += 32;
+                const Bytes bound_history_digest(prepared.begin() + at, prepared.begin() + at + 32); at += 32;
+                if (!read_number(prepared, at, 1, bound_api) || prepared.size() - at != 32 ||
+                    bound_source_digest != Bytes(source_digest.begin(), source_digest.end()) ||
+                    bound_history_digest != original.digest || resource.kind != ControlCleanupResourceKind::Wallpaper ||
+                    resource.disposition != ControlCleanupDisposition::Verified || resource.effect_pending ||
+                    resource.effect_sequence != 1) {
+                    prior_operations_terminal = false;
+                    break;
+                }
+                const auto api_kind = static_cast<WallpaperApi>(bound_api);
+                WallpaperIntent intent; WallpaperResult result;
+                std::array<uint8_t, 32> intent_digest{};
+                SHA256(resource.effect_intent.data(), resource.effect_intent.size(), intent_digest.data());
+                if ((api_kind != WallpaperApi::QueryCurrent && api_kind != WallpaperApi::Restore) ||
+                    !std::equal(intent_digest.begin(), intent_digest.end(), prepared.begin() + at) ||
+                    !decode_control_cleanup_wallpaper_intent(resource.effect_intent, intent, nullptr) ||
+                    intent.object_id != original.object_id || intent.sequence != 1 || !intent.cleanup || intent.api != api_kind ||
+                    intent.desktop.process_id != prior_session->context.process_id ||
+                    intent.desktop.os_session_id != prior_session->context.os_session_id ||
+                    intent.desktop.process_created != prior_session->context.process_created ||
+                    intent.desktop.owner_sid != prior_session->context.store.owner_sid ||
+                    intent.desktop.os_session_id != original.desktop.session || intent.desktop.owner_sid != original.desktop.sid ||
+                    intent.desktop.window_station != original.desktop.station || intent.desktop.desktop != original.desktop.desktop ||
+                    (api_kind == WallpaperApi::QueryCurrent && !intent.target.empty()) ||
+                    (api_kind == WallpaperApi::Restore && intent.target != original.baseline)) {
+                    prior_operations_terminal = false;
+                    break;
+                }
+                Bytes operation_proof;
+                if (resource.effect_not_submitted) {
+                    if (resource.effect_result != Bytes{'C','I','V','1'}) {
+                        prior_operations_terminal = false;
+                        break;
+                    }
+                    operation_proof = Bytes{'C','W','O','N','1'};
+                    hash(operation_proof, prepared); hash(operation_proof, resource.effect_intent);
+                } else {
+                    if (resource.effect_result.empty() ||
+                        !decode_control_cleanup_wallpaper_result(resource.effect_result, result, nullptr) ||
+                        result.sequence != 1 || result.api != api_kind) {
+                        prior_operations_terminal = false;
+                        break;
+                    }
+                    operation_proof = Bytes{'C','W','O','E','1'};
+                    hash(operation_proof, prepared); hash(operation_proof, resource.effect_intent);
+                    hash(operation_proof, resource.effect_result);
+                }
+                if (resource.retirement_evidence != operation_proof) {
+                    prior_operations_terminal = false;
+                    break;
+                }
+            }
+            if (!prior_operations_terminal) break;
+        }
+        if (!prior_operations_terminal) { all_attempts_recorded = false; continue; }
+
         std::vector<const ControlCleanupResource*> prior_operations;
         for (const auto& resource : claimant->resources) {
             if (resource.prepared.size() < 4 || !std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CWO1")) continue;
