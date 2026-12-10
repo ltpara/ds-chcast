@@ -28,16 +28,29 @@ bool produce_native_file(const std::filesystem::path& base, unsigned mode) {
     }
     ExitProcess(0);
 }
-enum class NativeSourceCase : unsigned { Hashed, UnknownRead, CancelHash, CancelRead, CancelSeek, FailedReadDigest, UnknownReadReleased };
+enum class NativeSourceCase : unsigned {
+    Hashed, UnknownRead, CancelHash, CancelRead, CancelSeek, FailedReadDigest, UnknownReadReleased,
+    UnknownSeek, UnknownRelease, MultipleSources, UnknownScopeRestore,
+};
 bool produce_native_source(const std::filesystem::path& base, unsigned mode) {
     const auto scenario = static_cast<NativeSourceCase>(mode);
-    bool armed = false; ControlCleanupJournalOptions options;
-    options.write_checkpoint = [&](auto point) { if (armed && point == ControlCleanupWritePoint::Written) { armed = false; return false; } return true; };
+    std::atomic<bool> armed{false}; std::atomic<size_t> commits{0}; std::atomic<size_t> fail_commit{SIZE_MAX}; ControlCleanupJournalOptions options;
+    options.store_observer = [&](auto point) { if (point == ControlCleanupStorePoint::Commit) ++commits; };
+    options.write_checkpoint = [&](auto point) {
+        if (point == ControlCleanupWritePoint::Written && (armed.exchange(false) || commits.load() == fail_commit.load())) {
+            fail_commit = SIZE_MAX; return false;
+        }
+        return true;
+    };
     chast_test_receive::Fixture f(options, base / "producer"); if (!f.admission) return false;
     const auto path = f.resources / "departed-source.bin"; { std::ofstream out(path, std::ios::binary); out << payload; }
     auto task = std::make_shared<FileSendCleanup>(79, "departed-source.bin"); std::string error;
     bool fault_enabled = false, read_submitted = false; FileSourceCallObservation source;
-    auto reader = open_durable_file_source(f.admission, task, path, {}, &error, {}, {}, [&](const auto& i) -> std::optional<FileObjectResult> {
+    const auto scope_api = [&](const FileAccessScopeIntent& i) -> std::optional<FileAccessScopeResult> {
+        if (scenario == NativeSourceCase::UnknownScopeRestore && i.api == FileAccessScopeApi::Restore) armed = true;
+        return {};
+    };
+    auto reader = open_durable_file_source(f.admission, task, path, {}, &error, {}, scope_api, [&](const auto& i) -> std::optional<FileObjectResult> {
         if (i.api == FileObjectApi::Read) {
             read_submitted = true;
             if (scenario == NativeSourceCase::UnknownRead || scenario == NativeSourceCase::UnknownReadReleased) armed = true;
@@ -51,9 +64,13 @@ bool produce_native_source(const std::filesystem::path& base, unsigned mode) {
                 return r;
             }
         }
+        if (scenario == NativeSourceCase::UnknownRead || scenario == NativeSourceCase::UnknownReadReleased) {
+            if (i.api == FileObjectApi::Read) armed = true;
+        }
         if (fault_enabled && scenario == NativeSourceCase::CancelSeek && i.api == FileObjectApi::Seek) source.close_admission();
         return {};
     });
+    if (!reader && scenario == NativeSourceCase::UnknownScopeRestore) ExitProcess(0);
     if (!reader) return false;
     source = reader->observe_source();
     uint64_t size = 0; std::array<uint8_t, 32> digest{};
@@ -61,6 +78,49 @@ bool produce_native_source(const std::filesystem::path& base, unsigned mode) {
     const bool fail_hash = scenario == NativeSourceCase::UnknownRead || scenario == NativeSourceCase::UnknownReadReleased ||
         scenario == NativeSourceCase::CancelHash || scenario == NativeSourceCase::FailedReadDigest;
     if (fail_hash ? hashed || size || digest != std::array<uint8_t, 32>{} : !hashed || size != payload.size()) return false;
+    if (scenario == NativeSourceCase::MultipleSources) {
+        const auto second_directory = f.resources / L"second-source-parent";
+        if (!std::filesystem::create_directory(second_directory)) return false;
+        const auto second_path = second_directory / path.filename();
+        { std::ofstream out(second_path, std::ios::binary); out << payload; }
+        auto second_task = std::make_shared<FileSendCleanup>(80, "departed-source-second.bin");
+        auto second = open_durable_file_source(f.admission, second_task, second_path, {}, &error);
+        if (!second) { std::printf("second source open: %s\n", error.c_str()); return false; }
+        uint64_t second_size = 0; std::array<uint8_t, 32> second_digest{};
+        if (!second->hash(second_size, second_digest, &error) || second_size != payload.size() || second_digest != digest) return false;
+        // Same leaf in separate pinned parents is a distinct namespace entry;
+        // transfer IDs and generated generations remain independently bound.
+        ExitProcess(0);
+    }
+    if (scenario == NativeSourceCase::UnknownSeek) {
+        // One logical Seek commits its source intent, native file intent and
+        // native file result before the source result. Fail only that final
+        // commit so the native seek is known while the CFO6 effect stays pending.
+        fail_commit = commits.load() + 4;
+        const bool moved = reader->seek(1, &error);
+        const auto status = source.status();
+        if (moved || status.effects_known || !status.ordinary_closed || status.position != 1) {
+            std::printf("unknown Seek setup: moved=%d known=%d closed=%d position=%llu error=%s\n", moved,
+                status.effects_known, status.ordinary_closed, static_cast<unsigned long long>(status.position), error.c_str());
+            return false;
+        }
+        ExitProcess(0);
+    }
+    if (scenario == NativeSourceCase::UnknownRelease) {
+        // Release commits its logical intent, drops the local hash/source
+        // references, then commits its result. Lose only that result frame.
+        // close_source first retires the logical resource, then commits the
+        // Release intent before executing the local release action.
+        fail_commit = commits.load() + 3;
+        const bool closed = reader->close(&error);
+        const auto status = source.status();
+        if (closed || status.effects_known || !status.ordinary_closed || !status.source_released || !status.hash_released) {
+            std::printf("unknown Release setup: closed=%d known=%d ordinary_closed=%d source_released=%d hash_released=%d error=%s\n",
+                closed, status.effects_known, status.ordinary_closed, status.source_released, status.hash_released, error.c_str());
+            return false;
+        }
+        ExitProcess(0);
+    }
     if (scenario == NativeSourceCase::CancelRead || scenario == NativeSourceCase::CancelSeek) {
         if (!reader->seek(0, &error)) return false;
         fault_enabled = true; read_submitted = false;
@@ -319,7 +379,9 @@ void native_directory_disposition() {
 
 void native_source_reconstruction() {
     for (const auto scenario : {NativeSourceCase::Hashed, NativeSourceCase::UnknownRead, NativeSourceCase::CancelHash,
-        NativeSourceCase::CancelRead, NativeSourceCase::CancelSeek, NativeSourceCase::FailedReadDigest, NativeSourceCase::UnknownReadReleased}) {
+        NativeSourceCase::CancelRead, NativeSourceCase::CancelSeek, NativeSourceCase::FailedReadDigest,
+        NativeSourceCase::UnknownReadReleased, NativeSourceCase::UnknownSeek, NativeSourceCase::UnknownRelease,
+        NativeSourceCase::MultipleSources, NativeSourceCase::UnknownScopeRestore}) {
         const auto mode = static_cast<unsigned>(scenario);
         std::printf("     departed source scenario=%u\n", mode);
         NativeAdjudicationFixture f; DWORD code = 99;
@@ -327,15 +389,52 @@ void native_source_reconstruction() {
             WaitForSingleObject(f.child.value.hProcess, 15000) != WAIT_OBJECT_0 || !GetExitCodeProcess(f.child.value.hProcess, &code) || code || !f.source()) {
             std::printf("departed source: %s\n", f.error.c_str()); check(false, "actual departed CFO6 producer reconstructs"); continue;
         }
-        const auto lineage = f.request.producers->lineage(); uint64_t resource = 0;
-        for (const auto& r : lineage->original().resources) if (r.prepared.size() >= 4 && std::equal(r.prepared.begin(), r.prepared.begin() + 4, "CFO6")) resource = r.id;
-        f.history = ControlCleanupFileHistory::read(lineage, lineage->original().context.session_id, resource, &f.error);
+        const auto lineage = f.request.producers->lineage(); uint64_t source_resource = 0;
+        for (const auto& r : lineage->original().resources) if (r.prepared.size() >= 4 && std::equal(r.prepared.begin(), r.prepared.begin() + 4, "CFO6")) source_resource = r.id;
+        f.history = ControlCleanupFileHistory::read(lineage, lineage->original().context.session_id, source_resource, &f.error);
         if (!f.history) std::printf("CFO6 reconstruction: %s\n", f.error.c_str());
+        const bool unknown_native = scenario == NativeSourceCase::UnknownRead || scenario == NativeSourceCase::UnknownReadReleased;
         check(f.history && f.history->source_resources().size() == 5 && f.history->preparation().source_binding &&
-            f.history->unknown_effects() == (scenario == NativeSourceCase::UnknownRead || scenario == NativeSourceCase::UnknownReadReleased),
+            f.history->unknown_effects() == unknown_native,
             "departed source retains exact reader/token/thread/lifetime and unknown native outcomes");
         if (!f.history) continue;
-        if (scenario >= NativeSourceCase::CancelHash) {
+        if (scenario == NativeSourceCase::UnknownScopeRestore) {
+            const auto& restore = f.history->source_resources()[3]->resource();
+            check(restore.effect_pending && restore.effect_sequence == 1 && restore.effect_result.empty() &&
+                restore.effect_intent.size() > 46 && std::equal(restore.effect_intent.begin(), restore.effect_intent.begin() + 4, "CXI1") &&
+                restore.effect_intent[46] == static_cast<uint8_t>(FileAccessScopeApi::Restore),
+                "lost original-thread Restore result remains the exact pending scope intent without a fabricated outcome");
+        }
+        if (scenario == NativeSourceCase::MultipleSources) {
+            size_t sources = 0; bool all_reconstructed = true;
+            std::vector<FileSourceBinding> bindings;
+            std::vector<std::wstring> parents;
+            for (const auto& resource : lineage->original().resources) {
+                if (resource.kind != ControlCleanupResourceKind::FileSource || resource.prepared.size() < 4 ||
+                    !std::equal(resource.prepared.begin(), resource.prepared.begin() + 4, "CFO6")) continue;
+                ++sources;
+                const auto each = ControlCleanupFileHistory::read(lineage, lineage->original().context.session_id, resource.id, &f.error);
+                all_reconstructed &= each && each->source_resources().size() == 5 && each->preparation().source_binding &&
+                    each->identity_known() && !each->unknown_effects();
+                if (each && each->preparation().source_binding) {
+                    bindings.push_back(*each->preparation().source_binding); parents.push_back(each->preparation().parent);
+                }
+            }
+            check(sources == 2 && all_reconstructed && bindings.size() == 2 &&
+                bindings[0].request.transfer_id != bindings[1].request.transfer_id &&
+                bindings[0].request.generation != bindings[1].request.generation &&
+                bindings[0].request.final_leaf == bindings[1].request.final_leaf &&
+                bindings[0].file_object != bindings[1].file_object && parents.size() == 2 && parents[0] != parents[1],
+                "CFO6 history reconstructs every same-leaf source under distinct pinned parents and transfer generations");
+        } else if (scenario == NativeSourceCase::UnknownSeek || scenario == NativeSourceCase::UnknownRelease) {
+            const auto& logical = f.history->source_resources().front()->resource();
+            const auto api = scenario == NativeSourceCase::UnknownSeek ? FileSourceApi::Seek : FileSourceApi::Release;
+            check(logical.effect_pending && logical.effect_sequence && logical.effect_result.empty() && logical.effect_intent.size() > 46 &&
+                std::equal(logical.effect_intent.begin(), logical.effect_intent.begin() + 4, "CSI2") &&
+                logical.effect_intent[46] == static_cast<uint8_t>(api),
+                "unknown CFO6 Seek/Release remains the exact pending logical intent with no fabricated result");
+        } else if (scenario >= NativeSourceCase::CancelHash && scenario != NativeSourceCase::MultipleSources &&
+            scenario != NativeSourceCase::UnknownScopeRestore) {
             const auto& logical = *f.history->source_resources().front();
             const auto failed_api = scenario == NativeSourceCase::CancelRead ? FileSourceApi::Read :
                 scenario == NativeSourceCase::CancelSeek ? FileSourceApi::Seek : FileSourceApi::HashChunk;
@@ -362,14 +461,18 @@ bool produce_file_source_successor(const std::filesystem::path& base, unsigned m
     if (!recovery) { std::printf("CFO6 successor allocate: %s\n", f.error.c_str()); return false; }
     const bool complete = recovery->reconcile(&f.error);
     const auto status = recovery->status();
-    const bool unknown_read = mode == static_cast<unsigned>(NativeSourceCase::UnknownRead);
-    if (unknown_read) {
+    const bool unknown_effect = mode == static_cast<unsigned>(NativeSourceCase::UnknownRead) ||
+        mode == static_cast<unsigned>(NativeSourceCase::UnknownSeek) ||
+        mode == static_cast<unsigned>(NativeSourceCase::UnknownRelease) ||
+        mode == static_cast<unsigned>(NativeSourceCase::UnknownScopeRestore);
+    if (unknown_effect) {
         if (complete || status.unknown != 1 || status.pending != 1 || status.complete) {
             std::printf("CFO6 unknown successor state: complete=%u unknown=%zu pending=%zu error=%s\n",
                 static_cast<unsigned>(complete), status.unknown, status.pending, f.error.c_str());
             return false;
         }
-    } else if (!complete || status.sources != 1 || status.unknown || status.pending || !status.complete) {
+    } else if (!complete || status.sources != (mode == static_cast<unsigned>(NativeSourceCase::MultipleSources) ? 2u : 1u) ||
+        status.unknown || status.pending || !status.complete) {
         std::printf("CFO6 confirmed successor state: complete=%u unknown=%zu pending=%zu error=%s\n",
             static_cast<unsigned>(complete), status.unknown, status.pending, f.error.c_str());
         return false;
@@ -379,7 +482,9 @@ bool produce_file_source_successor(const std::filesystem::path& base, unsigned m
 
 void native_source_successor_recovery() {
     for (const auto mode : {static_cast<unsigned>(NativeSourceCase::Hashed),
-            static_cast<unsigned>(NativeSourceCase::UnknownRead)}) {
+            static_cast<unsigned>(NativeSourceCase::UnknownRead), static_cast<unsigned>(NativeSourceCase::UnknownSeek),
+            static_cast<unsigned>(NativeSourceCase::UnknownRelease), static_cast<unsigned>(NativeSourceCase::MultipleSources),
+            static_cast<unsigned>(NativeSourceCase::UnknownScopeRestore)}) {
         NativeAdjudicationFixture f;
         const auto command = L"--produce-file-source-successor \"" + f.scratch.base.wstring() + L"\" " + std::to_wstring(mode);
         DWORD code = 99;
@@ -414,28 +519,110 @@ void native_source_successor_recovery() {
         const bool complete = recovery->reconcile(&f.error);
         const auto status = recovery->status();
         const auto after = f.request.journal->store_history(&f.error);
-        const bool unknown_read = mode == static_cast<unsigned>(NativeSourceCase::UnknownRead);
+        const bool unknown_effect = mode == static_cast<unsigned>(NativeSourceCase::UnknownRead) ||
+            mode == static_cast<unsigned>(NativeSourceCase::UnknownSeek) ||
+            mode == static_cast<unsigned>(NativeSourceCase::UnknownRelease) ||
+            mode == static_cast<unsigned>(NativeSourceCase::UnknownScopeRestore);
         const auto current_sessions = f.request.journal->sessions();
         const auto current = claim ? std::find_if(current_sessions.begin(), current_sessions.end(), [&](const auto& session) {
             return session.context == claim->owner();
         }) : current_sessions.end();
-        const auto original_id = history ? history->original().resource_id() : 0;
-        const auto participant_id = original_id ? ControlCleanupAdjudicationClaim::participant_resource_id(
-            lineage->original().context.session_id, original_id, 12) : 0;
-        const ControlCleanupResource* source_participant = nullptr;
-        if (current != current_sessions.end()) for (const auto& resource : current->resources)
-            if (resource.id == participant_id) source_participant = &resource;
-        const bool disposition_recorded = source_participant && source_participant->retirement_evidence.size() >= 4 &&
-            source_participant->disposition == (unknown_read ? ControlCleanupDisposition::Abandoned : ControlCleanupDisposition::Verified);
-        const bool passed = (unknown_read ? !complete && status.unknown == 1 && status.pending == 1 :
-                complete && status.complete && status.sources == 1) && disposition_recorded &&
-            before_calls != SIZE_MAX && native_calls(after) == before_calls;
+        size_t source_count = 0, terminal_participants = 0;
+        for (const auto& source : lineage->original().resources) {
+            if (source.kind != ControlCleanupResourceKind::FileSource || source.prepared.size() < 4 ||
+                !std::equal(source.prepared.begin(), source.prepared.begin() + 4, "CFO6")) continue;
+            ++source_count;
+            if (current == current_sessions.end()) continue;
+            const auto participant_id = ControlCleanupAdjudicationClaim::participant_resource_id(
+                lineage->original().context.session_id, source.id, 12);
+            const auto participant = std::find_if(current->resources.begin(), current->resources.end(),
+                [&](const auto& resource) { return resource.id == participant_id; });
+            if (participant != current->resources.end() && participant->retirement_evidence.size() >= 4 &&
+                participant->disposition == (unknown_effect ? ControlCleanupDisposition::Abandoned : ControlCleanupDisposition::Verified))
+                ++terminal_participants;
+        }
+        const size_t expected_sources = mode == static_cast<unsigned>(NativeSourceCase::MultipleSources) ? 2u : 1u;
+        const bool disposition_recorded = source_count == expected_sources && terminal_participants == source_count;
+        // The normal coordinator settles the ClipboardStaging inventory before
+        // it records process-exit-only resources such as the CTS1 transport
+        // placeholder. This fixture has no staging entries, but still needs
+        // that same coordinator step before whole-lineage finalization.
+        std::string tree_error;
+        const auto file_tree = ControlCleanupFileTreeRecovery::allocate(claim, f.security, [] { return now; }, &tree_error);
+        const bool tree_complete = file_tree && file_tree->reconcile(&tree_error) && file_tree->status().complete;
+        bool transport_exit_certified = false;
+        const auto after_exit_participants = f.request.journal->sessions();
+        const auto claimant_after_exit = std::find_if(after_exit_participants.begin(), after_exit_participants.end(),
+            [&](const auto& session) { return session.context == claim->owner(); });
+        if (claimant_after_exit != after_exit_participants.end()) for (const auto& source : lineage->original().resources) {
+            if (source.kind != ControlCleanupResourceKind::Transport || source.prepared != std::vector<uint8_t>{'C','T','S','1'}) continue;
+            const auto participant_id = ControlCleanupAdjudicationClaim::participant_resource_id(
+                lineage->original().context.session_id, source.id, 14);
+            const auto participant = std::find_if(claimant_after_exit->resources.begin(), claimant_after_exit->resources.end(),
+                [&](const auto& resource) { return resource.id == participant_id; });
+            transport_exit_certified = participant != claimant_after_exit->resources.end() &&
+                participant->prepared.size() >= 4 && std::equal(participant->prepared.begin(), participant->prepared.begin() + 4, "CTP1") &&
+                participant->disposition == ControlCleanupDisposition::Verified && participant->retirement_evidence.size() >= 4 &&
+                std::equal(participant->retirement_evidence.begin(), participant->retirement_evidence.begin() + 4, "CTE1");
+            break;
+        }
+        bool finalization_state_valid = true;
+        if (unknown_effect) {
+            const auto before_finalize = f.request.journal->store_history(&f.error);
+            std::string finalization_error;
+            const bool finalized = claim->finalize(*f.security, now, &finalization_error);
+            const auto after_finalize = f.request.journal->store_history(&f.error);
+            bool same_sessions = before_finalize && after_finalize &&
+                before_finalize->sessions().size() == after_finalize->sessions().size();
+            if (same_sessions) for (size_t n = 0; n < before_finalize->sessions().size(); ++n) {
+                const auto& before_session = before_finalize->sessions()[n];
+                const auto& after_session = after_finalize->sessions()[n];
+                same_sessions &= before_session.context == after_session.context && before_session.ended == after_session.ended &&
+                    before_session.recovery_root == after_session.recovery_root &&
+                    before_session.adjudication_session == after_session.adjudication_session &&
+                    before_session.resources == after_session.resources;
+            }
+            finalization_state_valid = tree_complete && transport_exit_certified && !finalized && !finalization_error.empty() && same_sessions &&
+                before_finalize->sequence() == after_finalize->sequence() && before_finalize->head() == after_finalize->head();
+        } else {
+            const auto before_finalize = f.request.journal->store_history(&f.error);
+            const auto sequence_before = f.request.journal->sequence();
+            std::string finalization_error;
+            const bool finalized = claim->finalize(*f.security, now, &finalization_error);
+            const bool replayed = finalized && f.request.journal->reconcile(&finalization_error);
+            const auto after_finalize = replayed ? f.request.journal->store_history(&finalization_error) : nullptr;
+            std::vector<std::vector<uint8_t>> original_frames_before, original_frames_after;
+            const auto original_session = lineage->original().context.session_id;
+            if (before_finalize) for (const auto& record : before_finalize->records())
+                if (record.session == original_session) original_frames_before.push_back(record.frame);
+            if (after_finalize) for (const auto& record : after_finalize->records())
+                if (record.session == original_session) original_frames_after.push_back(record.frame);
+            const bool all_terminal = after_finalize && !after_finalize->sessions().empty() &&
+                std::all_of(after_finalize->sessions().begin(), after_finalize->sessions().end(), [](const auto& session) {
+                    return session.ended && session.verified();
+                });
+            const bool finalize_recorded = after_finalize && std::any_of(after_finalize->records().begin(),
+                after_finalize->records().end(), [](const auto& record) {
+                    return record.operation.kind == ControlCleanupRecordKind::AdjudicationFinalize;
+                });
+            finalization_state_valid = tree_complete && transport_exit_certified && finalized && replayed && before_finalize && after_finalize && all_terminal && finalize_recorded &&
+                after_finalize->sequence() == sequence_before + 1 && original_frames_before == original_frames_after;
+            if (!finalization_state_valid) std::printf("CFO6 finalization detail: tree=%u transport_certificate=%u finalized=%u replayed=%u before=%u after=%u all_terminal=%u record=%u sequence=%llu/%llu frames=%zu/%zu error=%s tree_error=%s\n",
+                static_cast<unsigned>(tree_complete), static_cast<unsigned>(transport_exit_certified),
+                static_cast<unsigned>(finalized), static_cast<unsigned>(replayed), static_cast<unsigned>(!!before_finalize),
+                static_cast<unsigned>(!!after_finalize), static_cast<unsigned>(all_terminal), static_cast<unsigned>(finalize_recorded),
+                static_cast<unsigned long long>(sequence_before), static_cast<unsigned long long>(after_finalize ? after_finalize->sequence() : 0),
+                original_frames_before.size(), original_frames_after.size(), finalization_error.c_str(), tree_error.c_str());
+        }
+        const bool passed = (unknown_effect ? !complete && status.unknown == source_count && status.pending == source_count :
+                complete && status.complete && status.sources == source_count) && disposition_recorded &&
+            before_calls != SIZE_MAX && native_calls(after) == before_calls && finalization_state_valid;
         if (!passed) std::printf("CFO6 successor result: mode=%u complete=%u current=%u sources=%zu inspected=%zu resolved=%zu cleaned=%zu unknown=%zu pending=%zu blocked=%zu calls=%zu/%zu error=%s\n",
             mode, static_cast<unsigned>(complete), static_cast<unsigned>(status.source_current), status.sources, status.inspected,
             status.resolved, status.cleaned, status.unknown, status.pending, status.blocked, before_calls, native_calls(after), status.error.c_str());
         check(passed,
-            unknown_read ? "successor reuses an explicit unknown Read disposition without replaying any native source action" :
-                "successor reuses the confirmed CFO6 source proof without repeating native inspection or file operations");
+            unknown_effect ? "successor preserves unknown CFO6 effects as Abandoned without replay and finalization leaves the source journal unchanged" :
+                "successor reuses confirmed CFO6 proofs and AdjudicationFinalize replays with unchanged original operation frames");
     }
 }
 

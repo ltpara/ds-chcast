@@ -57,6 +57,7 @@ struct Fixture {
     FileSourceCallObservation source;
     FileSourceObserver logical_observer;
     std::atomic<bool> caller_exited{false}, exact{true};
+    bool duplicate_identity_rejected = false;
     std::map<FileObjectApi, unsigned> calls;
     std::mutex mutex;
     bool impersonation;
@@ -91,7 +92,7 @@ struct Fixture {
         borrow = admission->borrow_file_access(access_record, access, barrier, &error);
     }
     bool open(const std::function<void(FileObjectObserver&, FileSourceObserver&)>& adjust = {},
-        FileObjectApiProvider extra = {}, const std::function<void()>& before = {}) {
+        FileObjectApiProvider extra = {}, const std::function<void()>& before = {}, bool duplicate_identity = false) {
         if (!borrow || !borrow->ready()) return false;
         FileAccessScopeObserver observer;
         if (!admission->prepare_file_access_scope(borrow, observer, scope_record, &error)) return false;
@@ -113,6 +114,21 @@ struct Fixture {
             FileObjectObserver native; FileSourceObserver logical;
             FileSourceRequest request{77, generate_control_cleanup_id(), path.filename().wstring()};
             if (!admission->prepare_file_source(request, use, native, file_record, logical, source_record, e)) return false;
+            if (duplicate_identity) {
+                const auto sequence = journal->sequence();
+                FileObjectObserver duplicate_native; FileSourceObserver duplicate_logical;
+                std::shared_ptr<ControlCleanupFileJournal> duplicate_file;
+                std::shared_ptr<ControlCleanupSourceJournal> duplicate_source;
+                std::string duplicate_error;
+                const bool accepted = admission->prepare_file_source(request, use, duplicate_native, duplicate_file,
+                    duplicate_logical, duplicate_source, &duplicate_error);
+                duplicate_identity_rejected = !accepted && !duplicate_error.empty() && !duplicate_file && !duplicate_source &&
+                    !duplicate_native.prepare && !duplicate_logical.prepare && journal->sequence() == sequence;
+                if (!duplicate_identity_rejected) {
+                    if (e) *e = "duplicate transfer/generation was not rejected without journal writes";
+                    return false;
+                }
+            }
             if (adjust) adjust(native, logical);
             logical_observer = logical;
             file = create_observed_file_object(base, FileObjectMode::Source, path.filename().wstring(), native, e,
@@ -152,6 +168,17 @@ struct Fixture {
         if (!base.empty()) { std::error_code ec; std::filesystem::remove_all(base, ec); }
     }
 };
+void duplicate_transfer_generation() {
+    Fixture f;
+    const bool opened = f.open({}, {}, {}, true);
+    check(opened && f.duplicate_identity_rejected,
+        "one admission rejects a duplicate FileSource transfer/generation before writing or allocating another resource");
+    if (opened) {
+        uint64_t size = 0; std::array<uint8_t, 32> digest{};
+        check(f.reader->hash(size, digest, &f.error) && size > 0 && f.finish(),
+            "duplicate binding rejection leaves the original source usable and finitely cleanable");
+    }
+}
 void basic(bool fake, size_t length) {
     Fixture f(fake, {}, length); if (!f.open()) { std::printf("     open: %s\n", f.error.c_str()); check(false, "original source opens inside its access scope"); return; }
     auto replacement = FileReader::open_observed(f.file, f.logical_observer, &f.error);
@@ -360,7 +387,8 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc == 2 && std::string(argv[1]) == "--cancelled-history") { cancelled_history_bindings(); return failures ? 1 : 0; }
     if (argc == 2) { fault(ControlCleanupWritePoint::Written, static_cast<Stage>(std::stoi(argv[1]))); return failures ? 1 : 0; }
-    basic(false, 0); basic(false, 2 * kFileObjectChunk + 37); basic(true, 2 * kFileObjectChunk + 37); unauthorized(); oversize(); held_read(); cancelled_history_bindings();
+    basic(false, 0); basic(false, 2 * kFileObjectChunk + 37); basic(true, 2 * kFileObjectChunk + 37);
+    duplicate_transfer_generation(); unauthorized(); oversize(); held_read(); cancelled_history_bindings();
     for (auto point : {ControlCleanupWritePoint::Written, ControlCleanupWritePoint::Published})
         for (unsigned n = 0; n <= static_cast<unsigned>(Stage::ReleaseResult); ++n) fault(point, static_cast<Stage>(n));
     return failures ? 1 : 0;

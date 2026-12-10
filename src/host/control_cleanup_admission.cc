@@ -719,6 +719,21 @@ bool ControlCleanupAdmission::prepare_file_source(const FileSourceRequest& reque
     if(!use.ready()||!impl_->application_started||impl_->retiring||impl_->next_resource_id>UINT64_MAX-2||scope==impl_->access_scopes.end()||
         scope->second->journal->binding()!=use.preparation().binding||barrier==impl_->barriers.end()||barrier->second.first!=Kind::FileSource||
         barrier->second.second->reference()!=use.preparation().binding.borrow.call){if(error)*error="source lacks its active original admission/access/call";return false;}
+    if (!request.transfer_id || request.generation.size() != 32 ||
+        !std::all_of(request.generation.begin(), request.generation.end(), [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        }) || !valid_file_object_leaf(request.final_leaf)) {
+        if (error) *error = "source lacks its exact safe transfer/generation/name binding";
+        return false;
+    }
+    for (const auto& [source_id, owner] : impl_->sources) {
+        (void)source_id;
+        const auto& existing = owner->journal->binding().request;
+        if (existing.transfer_id == request.transfer_id && existing.generation == request.generation) {
+            if (error) *error = "original source already exists for this transfer/generation";
+            return false;
+        }
+    }
     auto native=std::make_shared<Impl::FileOwner>();native->kind=Kind::FileSource;const auto id=impl_->next_resource_id++;
     native->journal=ControlCleanupFileJournal::allocate(impl_->journal,impl_->context,id,Kind::FileSource,FileObjectMode::Source,error);if(!native->journal)return false;
     impl_->files.emplace(id,native);file=native->journal;
