@@ -1,17 +1,21 @@
-# S04 五项闭环工作与验收标准
+# S04 五项技术状态与复启验收标准
 
-更新日期：2026-12-10。本文将 S04 剩余工作收敛为五个可逐项判定的交付门。代码存在、局部单测通过或文档声称已接线，均不单独构成完成证据。状态只在对应实现、负向/故障测试和所需目标环境验收均具备后更新。
+更新日期：2026-12-10。**当前决策：暂停 S04 的扩展投入，暂不追求五项全部通过，也不开放生产持久恢复。**本文保留五项技术状态和验收条件，供将来有明确产品理由时重新评估；它们不是当前排期或继续编码的承诺。投资边界与复启条件见 [S04 投资决策](s04-investment-decision-2026-12-10.md)。
 
-## 总体判定规则
+本次暂停不等于技术闭环完成或生产就绪。既有未知效果仍须保持 pending，不能伪报成功、重复执行未知副作用或据此归档来源日志。历史测试记录用于说明已验证范围，不构成继续投入的理由。
 
-- 五项分别记录为 `未开始`、`进行中`、`代码完成待验收` 或 `完成`；不能用总体百分比代替逐项结论。
+## 将来复启后的生产验收规则
+
+- 只有产品负责人按复启条件明确恢复投入后，以下五项才作为生产开放门；不能用总体百分比代替逐项结论。
 - 每项必须保存源码 revision、构建配置、实际测试命令及原始结果。环境验收另记录 Windows 版本、进程身份/SID、服务配置、权限、设备/应用条件和时间。
 - 测试必须覆盖成功、拒绝和崩溃/确认丢失路径。未知系统效果必须继续可见，不能被报告成 `Verified`、成功回执或已归档。
-- 一个门的未完成条件不会被其他门的测试抵消。只有五门全部完成，且生产入口门明确通过，才可将 S04 标为完成。
+- 一个门的未完成条件不会被其他门的测试抵消。将来若决定开放生产恢复，五门必须全部完成且生产入口门明确通过；在此之前保持受限。
+
+## 暂停时的技术状态
 
 ## 1. 原生资源恢复与原事务最终处置
 
-**当前状态：进行中。** ClipboardStaging/file tree、部分 CFO6 FileSource 和严格零副作用资源已有 participant/successor 阶段实现；未知 native `Read`、逻辑 `Seek`/`Release`、scope `Restore` 结果丢失，以及其他 native resource 和全局 source/effect 裁决仍可能阻止最终化。
+**投入状态：冻结；仅处理已部署路径的安全性缺陷。** ClipboardStaging/file tree、部分 CFO6 FileSource 和严格零副作用资源已有 participant/successor 阶段实现；未知 native `Read`、逻辑 `Seek`/`Release`、scope `Restore` 结果丢失，以及其他 native resource 和全局 source/effect 裁决仍可能阻止最终化。上述缺口不作为当前待办自动继续扩展。
 
 **完成标准**
 
@@ -71,7 +75,7 @@
 
 ## 2. 服务端确认与本地 journal 归档协议
 
-**当前状态：进行中。** 规范回执、设备签名、服务端持久幂等写入、离线重试和 agent 匹配确认后消费 JSON spool 已实现；Go agent 已输出 CRA1 签名 handoff，native 已实现当前设备密钥验签/规范解码及受保护文件读取接口。native 尚未扫描消费 handoff，也没有把 receipt source 与 ACK 作为可重放事件写回原生 journal，更没有确认后的归档/压缩流程。
+**投入状态：冻结。** 规范回执、设备签名、服务端持久幂等写入、离线重试和 agent 匹配确认后消费 JSON spool 已实现；Go agent 已输出 CRA1 签名 handoff，native 已实现当前设备密钥验签/规范解码及受保护文件读取接口。native 尚未扫描消费 handoff，也没有把 receipt source 与 ACK 作为可重放事件写回原生 journal，更没有确认后的归档/压缩流程；除非复启决策明确纳入范围，否则不继续补齐。
 
 **完成标准**
 
@@ -87,7 +91,7 @@
 
 ## 3. SYSTEM/SCM、跨 SID 和 publisher ACL 实机验收
 
-**当前状态：代码完成待验收/部分进行中。** 固定机器根、service worker producer factory、只读扫描、broker claim 和同用户协议夹具已有；真实 SYSTEM/SCM 故障接管与跨 SID 证据缺失。
+**投入状态：冻结，环境验收未完成。** 固定机器根、service worker producer factory、只读扫描、broker claim 和同用户协议夹具已有；真实 SYSTEM/SCM 故障接管与跨 SID 证据缺失。
 
 **完成标准**
 
@@ -101,7 +105,7 @@
 
 ## 4. Web 管理台、Flutter 与真实剪贴板使用联测
 
-**当前状态：代码完成待验收。** 管理台角色/绑定/回执页与 Flutter 当前账号回执入口已实现，API/Flutter 定向测试通过；缺管理台浏览器端到端和外部剪贴板应用联测。
+**投入状态：冻结，环境联测未完成。** 管理台角色/绑定/回执页与 Flutter 当前账号回执入口已实现，API/Flutter 定向测试通过；缺管理台浏览器端到端和外部剪贴板应用联测。
 
 **完成标准**
 
@@ -119,7 +123,7 @@
 
 ## 5. 生产恢复入口与分阶段开放门
 
-**当前状态：受限策略仍是正确状态，S04 整体开放门未通过。** 生产持久恢复必须继续默认关闭或受启动角色/可信 producer 条件限制；本项不是通过文档声明就可开放。
+**投入状态：维持受限，不开放。** 生产持久恢复继续默认关闭或受启动角色/可信 producer 条件限制；本项不是通过文档声明就可开放。
 
 **完成标准**
 
@@ -131,16 +135,16 @@
 
 **验收证据**：默认配置检查、权限/授权负例、canary/暂停/回滚演练、审计记录、release gate checklist 和签名产物 hash。第 1–4 项任一未通过时，本项结论保持“受限且未开放”，不得标记为 S04 完成。
 
-## 当前五项状态
+## 暂停时五项状态与复启门槛
 
-| 项目 | 状态 | 已有证据 | 下一条完成门槛 |
+| 项目 | 当前决策 | 已有证据 | 若复启，首先需要 |
 |---|---|---|---|
-| 1. 资源恢复与原事务最终处置 | 进行中 | file-tree/CFO6 successor、零副作用 participant、Wallpaper sequence 1/2 lease proof、sequence 3 未知结果及 sequence 4 越界 fail-closed 回归、role 18/19 的成功与缺失前提 replay；跨 session baseline 与共享 lease owner 的 lineage/fence/replay 闭包；异 subject 拒绝和重叠 claim 原子性负例 | Wallpaper baseline/query/setter 全部未知结果与连续 successor 故障矩阵；全 resource-kind source/effect 裁决及未知效果矩阵；真实桌面/session 验收 |
-| 2. 回执确认与 journal 归档 | 进行中 | 签名回执、服务端幂等写入、CRA1 agent/native handoff 与 native 验签定向测试 | native 消费接线、receipt source/ACK journal event、同源崩溃重放及归档/压缩哈希证据 |
-| 3. SYSTEM/SCM/跨 SID 验收 | 进行中 | service worker/broker 接线、同用户协议测试 | 目标 Windows 环境 SCM、SYSTEM、跨 SID、再崩溃、ACL 和容量实测 |
-| 4. UI 与真实剪贴板联测 | 进行中 | 管理台和 Flutter 实现；系统 OLE/CF_HDROP 受控 fixture | 浏览器 E2E、Flutter 集成、第三方应用和归档状态联测 |
-| 5. 生产入口门禁 | 受限，开放门未通过 | 当前恢复受可信启动/producer 条件限制 | 负向门禁测试；前四项通过后才能 canary，当前不得开放 |
+| 1. 资源恢复与原事务最终处置 | 冻结 | file-tree/CFO6 successor、零副作用 participant、Wallpaper proof 与 fail-closed 回归、跨 session lineage/fence/replay 闭包、异 subject 拒绝和重叠 claim 原子性负例 | 先证明存在具体用户/生产问题，再重新裁定支持的资源范围；不要默认追求全 resource-kind 覆盖 |
+| 2. 回执确认与 journal 归档 | 冻结 | 签名回执、服务端幂等写入、CRA1 agent/native handoff 与 native 验签定向测试 | 证明归档是实际用户/运维需求，并评估简单保留策略能否满足；再决定是否建设 ACK journal 与归档协议 |
+| 3. SYSTEM/SCM/跨 SID 验收 | 冻结，未实机验收 | service worker/broker 接线、同用户协议测试 | 只有生产部署决定依赖该恢复路径时，才安排目标 Windows 环境验收 |
+| 4. UI 与真实剪贴板联测 | 冻结，未完成联测 | 管理台和 Flutter 实现；系统 OLE/CF_HDROP 受控 fixture | 只有该能力进入发布范围时，才安排浏览器、第三方应用及真实会话联测 |
+| 5. 生产入口门禁 | 保持受限 | 当前恢复受可信启动/producer 条件限制 | 未有明确重新立项和完整证据前，不开放、不 canary |
 
 ## 完成签核
 
-签核记录必须逐项包含：结论、代码 revision、构建/配置、测试命令和原始日志位置、环境信息、遗留缺陷、证据文件 SHA-256、执行人及日期。缺失字段视为未完成。S04 完成需要 1–5 均满足各自标准；第 5 项明确记录开放或维持受限的机器级决定。若第 1–4 项未通过，最终结论必须为“实现阶段交付，生产恢复仍受限”。
+将来若复启生产开放，签核记录必须逐项包含：结论、代码 revision、构建/配置、测试命令和原始日志位置、环境信息、遗留缺陷、证据文件 SHA-256、执行人及日期。当前项目结论为“暂停投入，生产恢复保持受限”，不以补齐本表作为当前工作目标。

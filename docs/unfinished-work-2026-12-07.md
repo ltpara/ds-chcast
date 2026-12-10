@@ -1,10 +1,10 @@
-# 未完成工作与继续推进顺序
+# 未完成工作记录与继续推进顺序
 
-更新日期：2026-12-10。范围限定 Windows；分支 `codex/s04-recovery-receipts-2026-12-07`，本轮起始基于 `8bec9ca`。最新 broker 与恢复裁决接线见[受保护 broker 验证记录](control-role-broker-2026-12-08.md)，只读扫描阶段见[worker 恢复扫描记录](control-role-recovery-scan-2026-12-08.md)。
+更新日期：2026-12-10。范围限定 Windows；分支 `codex/s04-recovery-receipts-2026-12-07`，本轮起始基于 `8bec9ca`。最新 broker 与恢复裁决接线见[受保护 broker 验证记录](control-role-broker-2026-12-08.md)，只读扫描阶段见[worker 恢复扫描记录](control-role-recovery-scan-2026-12-08.md)。当前 S04 投资决策见[暂停当前范围的决策记录](s04-investment-decision-2026-12-10.md)。
 
-S04 五项闭环工作的严格退出标准见[五项闭环工作与验收标准](s04-closure-acceptance-standards-2026-12-09.md)。下方阶段记录用于追溯实现，不替代其中的完整性、故障注入及目标环境验收要求。
+**2026-12-10 决策更新：S04 暂停新增投入。**下文的 S04 技术待办和阶段日志是冻结的工作记录，不是当前开发顺序。生产持久恢复入口继续受限；仅已部署路径上的安全/数据完整性缺陷可独立立项。若未来复启，再依据[五项技术状态与复启验收标准](s04-closure-acceptance-standards-2026-12-09.md)评估，不自动恢复整张清单。
 
-代码修复继续推进。**S04 与 H02 整体尚未完成，默认生产持久恢复入口仍按启动角色和可信 producer 条件限制。**服务 worker 已完成机器 producer 的固定根 provisioning、factory 接线、只读恢复扫描，以及基于当前授权和完整 producer 退出证据发布原子 recovery claim 的 broker 接线。ClipboardStaging/file tree coordinator 已补足已确认摘要/发布场景下 receiver 与 lifetime barrier 的独立恢复 proof、borrow-before-barrier 次序及 successor 重建；CFO6 来源恢复也新增了跨 successor proof 复用和未知 `Read` 保持 pending 的阶段验证。2026-12-10 又把跨 session Wallpaper baseline owner 与全部共享 lease owner 纳入 claim lineage/fence 和 finalization replay；真实 baseline 桌面恢复、其他 native 资源、跨 SID 服务验收、确认后的 journal 归档及完整 UI/真实环境验收仍未完成；设备回执上报确认、管理台和 Flutter 状态入口已有实现。本清单依据当前工作区、阶段测试日志及[总体功能台账](remaining-features-and-plan-2026-12-05.md)，不代表重新做过全仓或 RustDesk 对照审计。
+**S04/H02 技术上仍有未完成项，当前不继续按原计划推进。**生产持久恢复入口仍按启动角色和可信 producer 条件限制。分支已有机器 producer、只读扫描、原子 recovery claim、部分 ClipboardStaging/file tree 与 CFO6 successor proof，以及跨 session Wallpaper baseline lineage/fence/finalization replay；未知效果继续 pending。真实 baseline 桌面恢复、其他 native 资源、跨 SID 服务验收、确认后的 journal 归档及完整 UI/真实环境验收仍未完成；设备回执上报确认、管理台和 Flutter 状态入口已有实现。本清单依据分支阶段测试日志和[总体功能台账](remaining-features-and-plan-2026-12-05.md)记录实现边界；不把实现规模或历史测试作为继续投入的依据。
 
 **2026-12-09 本轮恢复推进：**修复 worker coordinator 将带签名尾部的 ticket 直接交给 envelope decoder、从而拒绝真实签名 v2 ticket 的问题；签名完整字节仍交给 HostSecurity 验证。原事务协调器现在在 file-tree 与 CFO6 source 两阶段均 complete 后尝试原子 finalization。新增 `CNP1/CNE1` 退出 participant：仅认可精确 `CIP1/CIP2/CSP1` 格式、effect sequence/intent/result 全为零且原 producer 的 `CPE1` 退出观察精确匹配的资源；有任何未决 Input intent 的来源保持原样并阻止结案。Release `chast-service` 与恢复测试构建成功；CTest `control_cleanup_adjudication`、`control_cleanup_file_adjudication` **2/2（198.66 秒）**通过，覆盖 finalization 日志重放和未知 Input 结果保留。该结果只关闭这组受支持的无副作用/树/source 场景，其他 native resource、真实 SYSTEM/SCM 与跨 SID、签名回执/服务端确认/归档及 UI 仍未完成。
 
@@ -52,11 +52,11 @@ S04 五项闭环工作的严格退出标准见[五项闭环工作与验收标准
 
 2026-12-08 更新：CFO6 来源读取、文件/目录 native participant、ClipboardStaging participant discovery 和 successor claim 的阶段组件已经实现。coordinator 能从同一 sealed lineage 发现 payload、sidecar、目录、receiver、borrow 和 barrier；已确认的 predecessor terminal proof 可以在 successor worker 中重建，未确认 native effect 则继续 blocked/unknown。续接修复后，完整摘要和实际发布已确认、但原 worker 在 receiver/barrier terminal 前退出的场景可由 successor 依据精确 producer exit 与 child proof 终态化；新增同一 source lineage 两个 transfer ID/generation（一代已 terminal、一代已发布未 terminal）、已确认半文件取消/未确认取消拒绝终态化，以及双 successor worker完整 file tree 后复用 borrow `CBE3` proof 的回归。恢复别名和 successor claim 会阻止旧取消被误判为最终状态。旧记录中 `control_cleanup_adjudication` **1/1（44.85 秒）**是单独批次；另一次联测批次实际包含 `control_cleanup_receive_history`、`control_cleanup_adjudication`、`control_cleanup_file_adjudication` **3/3（120.71 秒）**，其中 adjudication 是重复运行，两个批次不合并计数。后续修复 receive/barrier successor 核验；复审再关闭旧 `CTRE4`/`CTE4` 的差异宽松兼容，仅保留精确字节复用，并升级 `CTRE5`/`CTE5` 保存和核验稳定 `CPE1` 原生退出观察字段。新格式下 source/preparation/child proof 与 OS 退出结果必须一致，旧 proof 的退出 session 必须匹配当前 lineage 的有序前缀；伪造 terminal 与无效状态组合保持 pending。Release recovery-test 构建及 `--adjudication-tests` 全部通过；上一轮 CTest `control_cleanup_file_adjudication` **1/1（69.72 秒）**通过，旧批次保持独立，不视为本格式迭代的全量验收。详细范围与限制见[ClipboardStaging/file tree participant recovery](control-role-file-tree-recovery-2026-12-08.md)。
 
-## 当前修复主线：S04
+## 当前修复主线：S04（已冻结，仅供复启评审）
 
-以下是继续实施的顺序与完成条件，均尚未形成完整产品闭环。
+以下是暂停时的技术待办快照，均尚未形成完整产品闭环；表中顺序仅在未来通过复启评审后作为依赖参考，不代表当前排期。
 
-| 顺序 | 未完成工作 | 下一交付与完成条件 |
+| 复启依赖顺序 | 冻结的未完成工作 | 若复启时需评估的交付 |
 | --- | --- | --- |
 | 1 | CFO6 原 reader/source/hash/access 的生产闭环 | 真实 HostServer/QUIC 生命周期、offset resume、原 owner 的确认丢失对账及两个连续 successor 的阶段恢复已有 fixture；第二个 successor 复用前代 proof，不重复 native 文件操作。未知 `Read` 保持 `Abandoned`/pending。原事务最终化协议现已落地，但未知 `Read` 仍会阻止它；仍待 source namespace/effect 全局裁决、所有来源资源的最终 disposition，以及签名回执/服务端确认后的完整闭环。不采用日志里的旧数值 HANDLE |
 | 2 | 原目录树、父子次序、借用与寿命屏障 | coordinator 已覆盖 native 文件/目录、子到父顺序及 borrow-before-barrier；已确认摘要/发布后的 receiver、缺少原 barrier terminal 的 successor exit proof，以及 borrow `CBE3` proof 的跨 successor 字节复用已完成受控阶段验证。2026-12-08 新增按精确 `CBI1` generation 成员重建的 `CTE6` barrier proof 和只绑定精确 child 的 `CBE4` proof；独立 generation 可在另一代 receiver 未决时终态化，并有 root/subdirectory fixture。逐列表在线退役已有持久 HostServer fixture，完成代次现在释放 retry/backend 引用且保留精确终态快照；16 代回归与 4,096 resource/65,536 record 硬配额拒绝已验证。生产长期运行容量、服务端归档设计和原事务最终处置仍未完成。身份不明、外部占用或残留对象必须保留明确状态 |
@@ -129,4 +129,4 @@ S04 五项闭环工作的严格退出标准见[五项闭环工作与验收标准
 
 跨平台完整客户端、官方 RustDesk 无修改协议兼容、远程打印、Switch Sides、软件 VP8/AV1、AV1 4:4:4、MaxMind 自动选路及 LDAP 组同步沿用原规划的条件或范围外状态；在线自动更新仍暂停，不列为本轮修复阻断项。
 
-后续顺序更新为：**S04 扩展 receiver 多列表/代次/取消等生产场景 → 原事务最终 disposition、全部 participant/session 退役和归档约束 → 其他资源 participant → SYSTEM/SCM/跨 SID 真实服务验收 → 持久签名回执、服务端确认及绑定/UI → H02 精确重建和全部源事务归档 → C03 历史退出。**已完成的 participant terminal proof 只覆盖其列明的阶段场景，不能替代原事务最终处置、完整产品路径或真实服务验收。其他产品事项按上述依赖及[总体规划](remaining-features-and-plan-2026-12-05.md)安排。
+**当前没有 S04 后续开发顺序。**2026-12-10 的暂停决策取代此前“S04 全闭环后继续 H02”的安排。若有证据触发复启，再限定场景、预算和退出条件；已有 participant terminal proof 只证明其列明的测试场景，不表示原事务完整处置、生产恢复或真实服务验收已经完成。其他产品事项按[总体规划](remaining-features-and-plan-2026-12-05.md)的独立优先级评估。
