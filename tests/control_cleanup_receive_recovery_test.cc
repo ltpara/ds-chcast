@@ -33,6 +33,12 @@ using Bytes = std::vector<uint8_t>;
 using Outcome = ControlCleanupProducerExit::Outcome;
 int failures = 0;
 void check(bool value, const char* message) { std::printf("%s %s\n", value ? "PASS" : "FAIL", message); if (!value) ++failures; }
+bool rename_fixture(const std::filesystem::path& source, const std::filesystem::path& destination) {
+    std::error_code error;
+    std::filesystem::rename(source, destination, error);
+    if (error) std::fprintf(stderr, "fixture rename failed: %s\n", error.message().c_str());
+    return !error;
+}
 int64_t now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 constexpr uint32_t permissions = kPermissionFileTransfer | kPermissionClipboard;
 const std::string payload = "actual departed producer checkpoint body";
@@ -62,7 +68,7 @@ struct Process {
 struct Scratch {
     std::filesystem::path base;
     explicit Scratch(std::filesystem::path supplied = {}) : base(supplied.empty() ?
-        chast_test::scratch_directory("receive-recovery-" + generate_control_cleanup_id()) : std::move(supplied)) {}
+        chast_test::scratch_directory("rr-" + generate_control_cleanup_id()) : std::move(supplied)) {}
     ~Scratch() { if (!base.empty()) { std::error_code error; std::filesystem::remove_all(base, error); } }
 };
 ControlCleanupContext context_for(const Process& child) {
@@ -310,12 +316,20 @@ void actual_file_verification() {
         const auto metadata = std::filesystem::path(h.sidecar_parent()) / h.sidecar_leaf();
         if (change == 0 || change == 1) { std::fstream out(change ? metadata : body, std::ios::in | std::ios::out | std::ios::binary); out.put('X'); }
         if (change == 2) std::filesystem::resize_file(body, 12);
-        if (change == 3) { std::filesystem::rename(body, body.wstring() + L".original"); std::ofstream out(body, std::ios::binary); out << payload.substr(0, 13); }
+        if (change == 3) {
+            if (!rename_fixture(body, body.wstring() + L".original")) {
+                check(false, "actual payload replacement fixture renames the original file");
+                continue;
+            }
+            std::ofstream out(body, std::ios::binary);
+            out << payload.substr(0, 13);
+        }
         if (change == 4 && !CreateHardLinkW((body.wstring() + L".other").c_str(), body.c_str(), nullptr)) { check(false, "own body hardlink fixture creates"); continue; }
         if (change == 5) { std::ofstream out(body, std::ios::binary | std::ios::app); out << "tail"; }
-        if (change == 6) { const auto parent = body.parent_path(); std::filesystem::rename(parent, parent.wstring() + L".original");
+        if (change == 6) { const auto parent = body.parent_path();
+            if (!rename_fixture(parent, parent.wstring() + L".original")) { check(false, "actual payload parent replacement fixture renames the original directory"); continue; }
             std::filesystem::create_directory(parent); std::ofstream out(body, std::ios::binary); out << payload.substr(0, 13); }
-        if (change == 7) std::filesystem::rename(metadata, metadata.wstring() + L".missing");
+        if (change == 7 && !rename_fixture(metadata, metadata.wstring() + L".missing")) { check(false, "missing sidecar fixture renames the original metadata"); continue; }
         DWORD handles_before = 0, handles_after = 0; GetProcessHandleCount(GetCurrentProcess(), &handles_before);
         auto verifier = ControlCleanupReceiveVerification::allocate(claim, f.security, [] { return now; }, &f.error);
         if (!verifier) { check(false, "file-change verifier allocates"); continue; }
@@ -440,7 +454,10 @@ void resume_authority_and_changes() {
             const auto metadata = std::filesystem::path(f.request.history->sidecar_parent()) / f.request.history->sidecar_leaf();
             std::fstream out(metadata, std::ios::binary | std::ios::in | std::ios::out); out << 'X';
         }
-        if (change == 7) { std::filesystem::rename(body, body.wstring() + L".old"); std::ofstream out(body, std::ios::binary); out << payload.substr(0, 13); }
+        if (change == 7) {
+            if (!rename_fixture(body, body.wstring() + L".old")) { check(false, "resume fixture renames the old payload"); continue; }
+            std::ofstream out(body, std::ios::binary); out << payload.substr(0, 13);
+        }
         if (change == 8 && !CreateHardLinkW((body.wstring() + L".other").c_str(), body.c_str(), nullptr)) { check(false, "resume hardlink fixture creates"); continue; }
         int64_t clock = now;
         auto value = ControlCleanupReceiveResume::allocate(claim, f.security, [&] { return clock; }, &f.error);
